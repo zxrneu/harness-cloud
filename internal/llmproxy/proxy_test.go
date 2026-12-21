@@ -346,3 +346,74 @@ func TestUpdateLegacyUpstreamHotReload(t *testing.T) {
 		t.Fatalf("expected 200 with reloaded key, got status=%d auth=%q", rec2.Code, seenKey)
 	}
 }
+
+func TestLLMProxyBlocksPathTraversalAndScrubsMultiKeyQuery(t *testing.T) {
+	var seenRawQuery string
+	upstreamHits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		seenRawQuery = r.URL.RawQuery
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "trav.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	_, _ = st.EnsureTenant(context.Background(), store.TenantRecord{
+		TenantID: "alice", NodeID: "n1", Driver: "local", VolumePath: t.TempDir(),
+	})
+	_, _ = st.UpsertLLMProvider(context.Background(), store.LLMProviderRecord{
+		ProviderID: "corp-openai", DisplayName: "OpenAI", Protocol: "openai-completions",
+		BaseURL: upstream.URL + "/scoped/v1", APIKey: "sk-secret", Enabled: true,
+		Models: []store.LLMModelSpec{{ID: "gpt-4o"}},
+	})
+
+	proxy, err := New(upstream.URL+"/scoped", "sk-master", st)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = proxy.ReloadProviders(context.Background())
+	vtok, _ := proxy.IssueVirtualToken("alice", time.Hour)
+
+	for _, badPath := range []string{
+		"/internal/llm/p/corp-openai/../../admin/keys",
+		"/internal/llm/p/corp-openai/%2e%2e/admin/keys",
+		"/internal/llm/../../admin/keys",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, badPath, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+vtok)
+		proxy.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for traversal path %q, got %d: %s", badPath, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Request outside /internal/llm must return 404.
+	recOutside := httptest.NewRecorder()
+	reqOutside := httptest.NewRequest(http.MethodGet, "/admin/keys", nil)
+	reqOutside.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(recOutside, reqOutside)
+	if recOutside.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for non-/internal/llm path, got %d", recOutside.Code)
+	}
+	if upstreamHits != 0 {
+		t.Fatalf("expected 0 upstream hits for rejected paths, got %d", upstreamHits)
+	}
+
+	// Multi-value ?key=... query must scrub virtual tokens while preserving other values.
+	recMulti := httptest.NewRecorder()
+	reqMulti := httptest.NewRequest(http.MethodPost, "/internal/llm/p/corp-openai/chat/completions?key=keepme&key="+vtok, strings.NewReader(`{}`))
+	reqMulti.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(recMulti, reqMulti)
+	if recMulti.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid managed call, got %d", recMulti.Code)
+	}
+	if strings.Contains(seenRawQuery, "dsh_vt_") || !strings.Contains(seenRawQuery, "key=keepme") {
+		t.Fatalf("expected virtual token scrubbed and safe key preserved, got query=%q", seenRawQuery)
+	}
+}

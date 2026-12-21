@@ -92,7 +92,7 @@ type LogReader interface {
 ```text
 dsh-cloud (Host)
   ├─ EnsureVolume  ──► 创建 <dataDir>/tenants/<tenant>/home/{.dsh, workspaces/default}
-  ├─ 写临时密钥     ──► <dataDir>/runtime-secrets/<tenant>/gateway-secret (0600)
+  ├─ 写临时密钥     ──► <dataDir>/runtime-secrets/<tenant>/secret/gateway-secret (0600，每次启动清理重建且拒绝跟随符号链接)
   ├─ 软链云插件     ──► .dsh/profiles/web/node_modules/@deepseek-ai/dsh-cloud-guest -> <cloudRoot>/guest-plugin
   ├─ 分配端口       ──► net.Listen("tcp", "127.0.0.1:0") 抢占一个空闲回环端口
   └─ exec.Command  ──► node <repo>/apps/cli/lib/bin.js --profile web --no-open --host 127.0.0.1 --port <P>
@@ -143,9 +143,10 @@ Gateway (Host 127.0.0.1)
 │  - 内层沙箱: dsh-sandbox-local (Landlock)          │
 │                                                   │
 │  dsh --profile web (:3080)                        │
-│     ├─ /home/dsh       ◄─ bind mount (租户持久化卷) │
-│     ├─ /run/dsh-cloud  ◄─ bind mount (启动密钥/补丁)│
-│     └─ LLM 请求 ──► host.containers.internal:18091│
+│     ├─ /home/dsh          ◄─ bind mount (:rw 租户持久化卷)       │
+│     ├─ /run/dsh-cloud     ◄─ bind mount (:rw 一次性启动密钥)     │
+│     ├─ /run/dsh-cloud-llm ◄─ bind mount (:ro 统一 LLM 补丁)      │
+│     └─ LLM 请求 ──► host.containers.internal:18091               │
 └──────────────────────────┬────────────────────────┘
                            │ pasta:--map-gw (独立用户态网络，无共享网桥)
                            ▼

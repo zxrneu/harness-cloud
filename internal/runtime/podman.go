@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,28 +58,38 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 	// Clean up any stale exited container with the same deterministic name.
 	_ = d.runPodman(ctx, "rm", "-f", containerName)
 
-	secretDir := filepath.Join(d.cfg.DataDir, "runtime-secrets", spec.TenantID)
-	if err := os.MkdirAll(secretDir, 0o700); err != nil {
-		return nil, fmt.Errorf("podman: create secret dir: %w", err)
+	// Wipe and recreate per-boot secret/llm directories so a container cannot plant
+	// symlinks inside the :rw /run/dsh-cloud mount to overwrite host files on next boot.
+	tenantSecretsRoot := filepath.Join(d.cfg.DataDir, "runtime-secrets", spec.TenantID)
+	secretDir := filepath.Join(tenantSecretsRoot, "secret")
+	if err := resetCleanDir(secretDir); err != nil {
+		return nil, fmt.Errorf("podman: reset secret dir: %w", err)
 	}
 	secretHostFile := filepath.Join(secretDir, "gateway-secret")
-	if err := os.WriteFile(secretHostFile, []byte(spec.GatewaySecret+"\n"), 0o600); err != nil {
+	if err := writeFileNoFollow(secretHostFile, []byte(spec.GatewaySecret+"\n"), 0o600); err != nil {
 		return nil, fmt.Errorf("podman: write secret file: %w", err)
 	}
 
+	llmDir := filepath.Join(tenantSecretsRoot, "llm")
 	llmPatchContainerPath := ""
 	if spec.LLMPatchFile != "" {
-		patchDest := filepath.Join(secretDir, "cloud-llm.patch.yml")
-		if filepath.Clean(spec.LLMPatchFile) != filepath.Clean(patchDest) {
-			patchBytes, err := os.ReadFile(spec.LLMPatchFile)
-			if err != nil {
-				return nil, fmt.Errorf("podman: read llm patch file: %w", err)
-			}
-			if err := os.WriteFile(patchDest, patchBytes, 0o600); err != nil {
-				return nil, fmt.Errorf("podman: write llm patch file: %w", err)
-			}
+		if err := resetCleanDir(llmDir); err != nil {
+			_ = os.RemoveAll(secretDir)
+			return nil, fmt.Errorf("podman: reset llm patch dir: %w", err)
 		}
-		llmPatchContainerPath = "/run/dsh-cloud/cloud-llm.patch.yml"
+		patchBytes, err := os.ReadFile(spec.LLMPatchFile)
+		if err != nil {
+			_ = os.RemoveAll(secretDir)
+			return nil, fmt.Errorf("podman: read llm patch file: %w", err)
+		}
+		patchDest := filepath.Join(llmDir, "cloud-llm.patch.yml")
+		if err := writeFileNoFollow(patchDest, patchBytes, 0o600); err != nil {
+			_ = os.RemoveAll(secretDir)
+			return nil, fmt.Errorf("podman: write llm patch file: %w", err)
+		}
+		llmPatchContainerPath = "/run/dsh-cloud-llm/cloud-llm.patch.yml"
+	} else {
+		_ = os.RemoveAll(llmDir)
 	}
 
 	hostPort, err := pickFreeLoopbackPort()
@@ -114,14 +125,19 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 	}
 
 	if llmPatchContainerPath != "" {
-		args = append(args, "-e", "DSH_CLOUD_LLM_PATCH="+llmPatchContainerPath)
+		args = append(args,
+			"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", llmDir),
+			"-e", "DSH_CLOUD_LLM_PATCH="+llmPatchContainerPath,
+		)
 	}
 
 	if spec.Network.OutboundHTTPProxy != "" {
+		noProxy := buildNoProxyValue(spec.LLMProxyBaseURL)
 		args = append(args,
 			"-e", "HTTP_PROXY="+spec.Network.OutboundHTTPProxy,
 			"-e", "HTTPS_PROXY="+spec.Network.OutboundHTTPProxy,
-			"-e", "NO_PROXY=localhost,127.0.0.1,host.containers.internal",
+			"-e", "NO_PROXY="+noProxy,
+			"-e", "no_proxy="+noProxy,
 		)
 	}
 
@@ -152,7 +168,7 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 
 	out, err := d.runPodmanOutput(ctx, args...)
 	if err != nil {
-		_ = os.Remove(secretHostFile)
+		_ = os.RemoveAll(secretDir)
 		return nil, fmt.Errorf("podman: run container %s: %w", containerName, err)
 	}
 	runtimeID := strings.TrimSpace(out)
@@ -171,7 +187,7 @@ func (d *PodmanDriver) Stop(ctx context.Context, tenantID string, runtimeID stri
 		sec = 1
 	}
 	err := d.runPodman(ctx, "stop", "--time", strconv.Itoa(sec), target)
-	_ = os.Remove(filepath.Join(d.cfg.DataDir, "runtime-secrets", tenantID, "gateway-secret"))
+	_ = os.RemoveAll(filepath.Join(d.cfg.DataDir, "runtime-secrets", tenantID, "secret"))
 	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such container") {
 		return fmt.Errorf("podman: stop %s: %w", target, err)
 	}
@@ -312,6 +328,48 @@ func (d *PodmanDriver) runPodmanOutput(ctx context.Context, args ...string) (str
 
 func containerNameForTenant(tenantID string) string {
 	return "dsh-cloud-" + tenantID
+}
+
+func buildNoProxyValue(llmProxyBaseURL string) string {
+	entries := []string{"localhost", "127.0.0.1", "host.containers.internal"}
+	if u, err := url.Parse(strings.TrimSpace(llmProxyBaseURL)); err == nil {
+		if host := strings.TrimSpace(u.Hostname()); host != "" {
+			seen := false
+			for _, e := range entries {
+				if strings.EqualFold(e, host) {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				entries = append(entries, host)
+			}
+		}
+	}
+	return strings.Join(entries, ",")
+}
+
+func resetCleanDir(dir string) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return os.MkdirAll(dir, 0o700)
+}
+
+func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	return f.Close()
 }
 
 func pickFreeLoopbackPort() (int, error) {

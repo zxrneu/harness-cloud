@@ -357,16 +357,16 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 	}
 	if norm.ContainerImage != nil {
 		v := strings.TrimSpace(*norm.ContainerImage)
-		if v == "" || strings.ContainsAny(v, " \t\r\n") {
-			return DynamicOverrides{}, Config{}, errors.New("containerImage must be a non-empty OCI image reference without whitespace")
+		if v == "" || strings.HasPrefix(v, "-") || strings.ContainsAny(v, " \t\r\n") {
+			return DynamicOverrides{}, Config{}, errors.New("containerImage must be a non-empty OCI image reference without leading '-' or whitespace")
 		}
 		*norm.ContainerImage = v
 		merged.ContainerImage = v
 	}
 	if norm.LLMProxyContainerHost != nil {
 		v := strings.TrimSpace(*norm.LLMProxyContainerHost)
-		if v == "" || strings.ContainsAny(v, " \t\r\n/:") {
-			return DynamicOverrides{}, Config{}, errors.New("llmProxyContainerHost must be a valid hostname without scheme or port")
+		if v == "" || strings.HasPrefix(v, "-") || strings.ContainsAny(v, " \t\r\n/:") {
+			return DynamicOverrides{}, Config{}, errors.New("llmProxyContainerHost must be a valid hostname without leading '-', scheme, or port")
 		}
 		*norm.LLMProxyContainerHost = v
 		merged.LLMProxyContainerHost = v

@@ -108,8 +108,10 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	// Restrict SQLite DB file permissions because llm_providers stores upstream API keys.
+	// Restrict SQLite DB and WAL/SHM sidecar permissions because llm_providers stores upstream API keys.
 	_ = os.Chmod(dbPath, 0o600)
+	_ = os.Chmod(dbPath+"-wal", 0o600)
+	_ = os.Chmod(dbPath+"-shm", 0o600)
 	return &Store{db: db}, nil
 }
 

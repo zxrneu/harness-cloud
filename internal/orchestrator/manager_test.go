@@ -627,3 +627,122 @@ func TestAdminInstanceLifecycleQuotasDiskLogsAndDelete(t *testing.T) {
 		t.Fatalf("expected bob tenant dir removed, stat err=%v (vol=%s)", err, bobView.VolumePath)
 	}
 }
+
+func TestSecurityHardeningSymlinkProbeSSRFAndDeleteNoResurrect(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.BootTimeout = 5 * time.Second
+	_ = cfg.Validate()
+
+	st, err := store.Open(filepath.Join(dir, "sec.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	_, _ = st.UpsertLLMProvider(context.Background(), store.LLMProviderRecord{
+		ProviderID: "corp-openai", DisplayName: "OpenAI", Protocol: "openai-completions",
+		BaseURL: "https://api.openai.com/v1", APIKey: "sk-secret", Enabled: true,
+		Models: []store.LLMModelSpec{{ID: "gpt-4o"}},
+	})
+
+	proxy, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+
+	// 1. Symlink planted in runtime-secrets/<tenant>/cloud-llm.patch.yml MUST NOT overwrite host target file.
+	hostVictim := filepath.Join(dir, "host-victim.txt")
+	if err := os.WriteFile(hostVictim, []byte("do-not-overwrite"), 0o600); err != nil {
+		t.Fatalf("write host victim: %v", err)
+	}
+	secretDir := filepath.Join(dir, "runtime-secrets", "alice")
+	if err := os.MkdirAll(secretDir, 0o700); err != nil {
+		t.Fatalf("mkdir secretDir: %v", err)
+	}
+	if err := os.Symlink(hostVictim, filepath.Join(secretDir, "cloud-llm.patch.yml")); err != nil {
+		t.Fatalf("symlink patch: %v", err)
+	}
+
+	drv := &fakeDriver{dataDir: dir}
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	defer mgr.Shutdown(context.Background())
+
+	if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+		t.Fatalf("EnsureRunning alice: %v", err)
+	}
+	gotVictim, _ := os.ReadFile(hostVictim)
+	if string(gotVictim) != "do-not-overwrite" {
+		t.Fatalf("host file was overwritten through symlink in runtime-secrets! got %q", string(gotVictim))
+	}
+
+	// 2. probeGuest MUST NOT follow HTTP redirects (blocks host SSRF + gateway secret leak)
+	//    and MUST bound body size (blocks OOM DoS).
+	var ssrfHits atomic.Int32
+	ssrfTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		ssrfHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ready":true}`))
+	}))
+	defer ssrfTarget.Close()
+
+	redirectGuest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Redirect(w, httptest.NewRequest(http.MethodGet, GuestStatusPath, nil), ssrfTarget.URL, http.StatusFound)
+	}))
+	defer redirectGuest.Close()
+
+	if _, err := probeGuest(context.Background(), &runtime.InstanceHandle{
+		Endpoint:  redirectGuest.URL,
+		Transport: redirectGuest.Client().Transport,
+	}, "secret-value"); err == nil {
+		t.Fatal("expected probeGuest to reject 302 redirect")
+	}
+	if ssrfHits.Load() != 0 {
+		t.Fatalf("probeGuest followed redirect to SSRF target (%d hits)", ssrfHits.Load())
+	}
+
+	hugeGuest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ready":true,"pad":"` + strings.Repeat("A", 128*1024) + `"}`))
+	}))
+	defer hugeGuest.Close()
+	if _, err := probeGuest(context.Background(), &runtime.InstanceHandle{
+		Endpoint:  hugeGuest.URL,
+		Transport: hugeGuest.Client().Transport,
+	}, "secret-value"); err == nil {
+		t.Fatal("expected probeGuest to reject oversized (>64 KiB) status payload")
+	}
+
+	// 3. Concurrent EnsureRunning waiting during DeleteTenant MUST fail with ErrTenantDeleted instead of resurrecting.
+	stopEntered := make(chan struct{})
+	stopRelease := make(chan struct{})
+	var stopOnce atomic.Bool
+	stopOnce.Store(true)
+	drv.onStop = func() {
+		if stopOnce.CompareAndSwap(true, false) {
+			close(stopEntered)
+			<-stopRelease
+		}
+	}
+
+	delDone := make(chan error, 1)
+	go func() {
+		delDone <- mgr.DeleteTenant(context.Background(), "alice", true, true)
+	}()
+	<-stopEntered
+
+	wakeErrCh := make(chan error, 1)
+	go func() {
+		_, err := mgr.EnsureRunning(context.Background(), "alice")
+		wakeErrCh <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+	close(stopRelease)
+
+	if err := <-delDone; err != nil {
+		t.Fatalf("DeleteTenant: %v", err)
+	}
+	if err := <-wakeErrCh; !errors.Is(err, ErrTenantDeleted) {
+		t.Fatalf("expected concurrent EnsureRunning to fail with ErrTenantDeleted, got %v", err)
+	}
+	if _, err := st.GetTenant(context.Background(), "alice"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected deleted tenant alice to remain deleted, got err=%v", err)
+	}
+}

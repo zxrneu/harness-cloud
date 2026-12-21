@@ -3,6 +3,8 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -79,5 +81,43 @@ func TestLogRingBufferAndLocalReadLogs(t *testing.T) {
 	tailed := capBuf.Tail(1)
 	if len(tailed) > 17*1024 {
 		t.Fatalf("expected giant line to be capped near 16 KiB, got %d bytes", len(tailed))
+	}
+}
+
+func TestSymlinkHardeningAndNoProxyHelper(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("original-secret"), 0o600); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+
+	// writeFileNoFollow must never overwrite the target of a pre-existing symlink.
+	linkPath := filepath.Join(dir, "gateway-secret")
+	if err := os.Symlink(victim, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := writeFileNoFollow(linkPath, []byte("new-secret"), 0o600); err != nil {
+		t.Fatalf("writeFileNoFollow: %v", err)
+	}
+	gotVictim, _ := os.ReadFile(victim)
+	if string(gotVictim) != "original-secret" {
+		t.Fatalf("symlink target was overwritten! got %q", string(gotVictim))
+	}
+
+	// ensureContainedDirPath must reject a symlinked .dsh escaping the tenant volume.
+	outside := t.TempDir()
+	vol := filepath.Join(dir, "tenant-home")
+	_ = os.MkdirAll(vol, 0o700)
+	if err := os.Symlink(outside, filepath.Join(vol, ".dsh")); err != nil {
+		t.Fatalf("symlink .dsh: %v", err)
+	}
+	if _, err := ensureContainedDirPath(vol, ".dsh", "profiles", "web"); err == nil {
+		t.Fatal("expected ensureContainedDirPath to reject symlinked .dsh component")
+	}
+
+	// buildNoProxyValue must include custom LLM proxy hostnames alongside defaults.
+	noProxy := buildNoProxyValue("http://host.docker.internal:18091/internal/llm")
+	if !strings.Contains(noProxy, "host.docker.internal") || !strings.Contains(noProxy, "host.containers.internal") {
+		t.Fatalf("unexpected NO_PROXY value: %q", noProxy)
 	}
 }

@@ -189,11 +189,19 @@ func main() {
 	<-rootCtx.Done()
 	logger.Info("shutting down dsh-cloud...")
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	_ = publicSrv.Shutdown(shutdownCtx)
-	_ = llmSrv.Shutdown(shutdownCtx)
-	manager.Shutdown(shutdownCtx)
+	// Stop accepting new public gateway requests first, then gracefully stop tenant instances
+	// with a dedicated budget, and finally shut down the internal LLM egress proxy.
+	pubCtx, pubCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = publicSrv.Shutdown(pubCtx)
+	pubCancel()
+
+	mgrCtx, mgrCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	manager.Shutdown(mgrCtx)
+	mgrCancel()
+
+	llmCtx, llmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = llmSrv.Shutdown(llmCtx)
+	llmCancel()
 	logger.Info("dsh-cloud shutdown complete")
 }
 

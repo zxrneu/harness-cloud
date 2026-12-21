@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -434,9 +435,25 @@ func (a *Authenticator) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/auth/login", http.StatusFound)
 }
 
-// IsCrossSiteRequest reports whether a browser marked the request as cross-site via Fetch Metadata.
+// IsCrossSiteRequest reports whether a browser marked the request as cross-site via Fetch Metadata
+// or sent a cross-origin Origin header (covering plain HTTP deployments where browsers omit Sec-Fetch-Site
+// and sibling-subdomain requests where Sec-Fetch-Site is "same-site").
 func IsCrossSiteRequest(r *http.Request) bool {
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site")
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return true
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return false
+	}
+	if strings.EqualFold(origin, "null") {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return true
+	}
+	return !strings.EqualFold(u.Host, strings.TrimSpace(r.Host))
 }
 
 type jwksDocument struct {

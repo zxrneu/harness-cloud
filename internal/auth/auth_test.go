@@ -132,3 +132,42 @@ func TestUpdateDynamicAuthTogglesDevLoginAndResetsJWKS(t *testing.T) {
 		t.Fatalf("expected 404 after disabling dev login dynamically, got %d", rec2.Code)
 	}
 }
+
+func TestIsCrossSiteRequestChecksOriginAndFetchMetadata(t *testing.T) {
+	// Cross-site Fetch Metadata is rejected.
+	r1 := httptest.NewRequest(http.MethodPost, "http://dsh.example.com/cloud-api/v1/admin/config", nil)
+	r1.Header.Set("Sec-Fetch-Site", "cross-site")
+	if !IsCrossSiteRequest(r1) {
+		t.Fatal("expected Sec-Fetch-Site: cross-site to be rejected")
+	}
+
+	// Plain HTTP request with no Sec-Fetch-Site but cross-origin Origin header must be rejected.
+	r2 := httptest.NewRequest(http.MethodPost, "http://10.0.0.5:8090/cloud-api/v1/admin/config", nil)
+	r2.Header.Set("Origin", "http://evil.example.com")
+	if !IsCrossSiteRequest(r2) {
+		t.Fatal("expected cross-origin Origin without Sec-Fetch-Site to be rejected")
+	}
+
+	// Sibling subdomain (same-site Fetch Metadata, different Origin host) must be rejected.
+	r3 := httptest.NewRequest(http.MethodPost, "https://dsh.example.com/cloud-api/v1/admin/config", nil)
+	r3.Header.Set("Sec-Fetch-Site", "same-site")
+	r3.Header.Set("Origin", "https://other.example.com")
+	if !IsCrossSiteRequest(r3) {
+		t.Fatal("expected sibling-subdomain Origin to be rejected")
+	}
+
+	// Origin: null must be rejected.
+	r4 := httptest.NewRequest(http.MethodPost, "https://dsh.example.com/cloud-api/v1/admin/config", nil)
+	r4.Header.Set("Origin", "null")
+	if !IsCrossSiteRequest(r4) {
+		t.Fatal("expected Origin: null to be rejected")
+	}
+
+	// Same-origin request is allowed.
+	r5 := httptest.NewRequest(http.MethodPost, "https://dsh.example.com/cloud-api/v1/admin/config", nil)
+	r5.Header.Set("Sec-Fetch-Site", "same-origin")
+	r5.Header.Set("Origin", "https://dsh.example.com")
+	if IsCrossSiteRequest(r5) {
+		t.Fatal("expected same-origin request to be allowed")
+	}
+}

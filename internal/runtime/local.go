@@ -61,12 +61,12 @@ func (d *LocalProcessDriver) EnsureVolume(_ context.Context, tenantID string, _ 
 
 // Start spawns one standard `dsh --profile web --no-open` child process isolated to spec.VolumePath.
 func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*InstanceHandle, error) {
-	secretDir := filepath.Join(d.cfg.DataDir, "runtime-secrets", spec.TenantID)
-	if err := os.MkdirAll(secretDir, 0o700); err != nil {
-		return nil, fmt.Errorf("local: create secret dir: %w", err)
+	secretDir := filepath.Join(d.cfg.DataDir, "runtime-secrets", spec.TenantID, "secret")
+	if err := resetCleanDir(secretDir); err != nil {
+		return nil, fmt.Errorf("local: reset secret dir: %w", err)
 	}
 	secretFile := filepath.Join(secretDir, "gateway-secret")
-	if err := os.WriteFile(secretFile, []byte(spec.GatewaySecret+"\n"), 0o600); err != nil {
+	if err := writeFileNoFollow(secretFile, []byte(spec.GatewaySecret+"\n"), 0o600); err != nil {
 		return nil, fmt.Errorf("local: write secret file: %w", err)
 	}
 
@@ -78,15 +78,17 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	}
 
 	dshHome := filepath.Join(spec.VolumePath, ".dsh")
-	profileScope := filepath.Join(dshHome, "profiles", "web", "node_modules", "@deepseek-ai")
+	profileScope, err := ensureContainedDirPath(spec.VolumePath, ".dsh", "profiles", "web", "node_modules", "@deepseek-ai")
+	if err != nil {
+		_ = os.RemoveAll(secretDir)
+		return nil, fmt.Errorf("local: verify profile scope dir: %w", err)
+	}
 	cloudGuestLink := filepath.Join(profileScope, "dsh-cloud-guest")
 	cloudGuestSrc := filepath.Join(cloudRoot, "guest-plugin")
 	if target, err := os.Readlink(cloudGuestLink); err != nil || target != cloudGuestSrc {
 		_ = os.Remove(cloudGuestLink)
-		if err := os.MkdirAll(profileScope, 0o700); err != nil {
-			return nil, fmt.Errorf("local: create profile scope dir: %w", err)
-		}
 		if err := os.Symlink(cloudGuestSrc, cloudGuestLink); err != nil {
+			_ = os.RemoveAll(secretDir)
 			return nil, fmt.Errorf("local: symlink cloud-guest: %w", err)
 		}
 	}
@@ -135,7 +137,7 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	cmd.Stderr = logWriter
 
 	if err := cmd.Start(); err != nil {
-		_ = os.Remove(secretFile)
+		_ = os.RemoveAll(secretDir)
 		return nil, fmt.Errorf("local: spawn dsh web: %w", err)
 	}
 
@@ -157,7 +159,7 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 
 // Stop sends SIGTERM to the local tenant child process and escalates to SIGKILL after grace.
 func (d *LocalProcessDriver) Stop(_ context.Context, tenantID string, runtimeID string, grace time.Duration) error {
-	_ = os.Remove(filepath.Join(d.cfg.DataDir, "runtime-secrets", tenantID, "gateway-secret"))
+	_ = os.RemoveAll(filepath.Join(d.cfg.DataDir, "runtime-secrets", tenantID, "secret"))
 	d.mu.Lock()
 	cmd, ok := d.procs[runtimeID]
 	d.mu.Unlock()
@@ -178,6 +180,32 @@ func (d *LocalProcessDriver) Stop(_ context.Context, tenantID string, runtimeID 
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	return nil
+}
+
+// ensureContainedDirPath creates each subdirectory segment under root while verifying that
+// no intermediate path component is a symlink escaping root.
+func ensureContainedDirPath(root string, segments ...string) (string, error) {
+	cur := filepath.Clean(root)
+	for _, seg := range segments {
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("refusing symlink path component %s", cur)
+			}
+			if !fi.IsDir() {
+				return "", fmt.Errorf("expected directory at %s", cur)
+			}
+			continue
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		if err := os.Mkdir(cur, 0o700); err != nil {
+			return "", err
+		}
+	}
+	return cur, nil
 }
 
 // filteredHostEnv strips control-plane secrets and overrides before inheriting host environment variables.

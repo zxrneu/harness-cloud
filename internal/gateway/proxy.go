@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httputil"
@@ -109,6 +110,23 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Block external browser access to the internal orchestrator status probe route.
+	if strippedPath == orchestrator.GuestStatusPath {
+		http.NotFound(w, r)
+		return
+	}
+
+	if isWebSocketUpgrade(r) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "websocket upgrade requires GET", http.StatusMethodNotAllowed)
+			return
+		}
+		if auth.IsCrossSiteRequest(r) {
+			http.Error(w, "cross-origin websocket rejected", http.StatusForbidden)
+			return
+		}
+	}
+
 	inst, running := p.manager.GetRunning(tenantID)
 	if !running {
 		// Top-level HTML navigation gets an instant waking screen while boot starts asynchronously.
@@ -129,8 +147,6 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
-	p.manager.TouchTraffic(tenantID)
 
 	if isWebSocketUpgrade(r) {
 		p.proxyWebSocket(w, r, tenantID, strippedPath, inst)
@@ -160,11 +176,15 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 			prepareUpstreamHeaders(out.Header, inst.GatewaySecret)
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			p.manager.TouchTraffic(tenantID)
 			rewriteSetCookies(resp.Header, prefix, p.isPublicHTTPS)
 			rewriteLocationHeader(resp.Header, prefix)
 			return nil
 		},
-		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
+			if !errors.Is(proxyErr, context.Canceled) && req.Context().Err() == nil {
+				go p.manager.EvictIfUnhealthy(tenantID, inst)
+			}
 			http.Error(rw, "upstream instance unavailable", http.StatusBadGateway)
 		},
 	}
@@ -174,10 +194,14 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID, strippedPath string, inst *orchestrator.ActiveInstance) {
 	upstreamConn, err := inst.Handle.DialRaw(r.Context())
 	if err != nil {
+		if r.Context().Err() == nil {
+			go p.manager.EvictIfUnhealthy(tenantID, inst)
+		}
 		http.Error(w, "upstream websocket dial failed", http.StatusBadGateway)
 		return
 	}
 	defer upstreamConn.Close()
+	p.manager.TouchTraffic(tenantID)
 
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -195,6 +219,12 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID,
 	outReq.URL.RawPath = ""
 	outReq.RequestURI = ""
 	outReq.Host = r.Host
+	// Never read from r.Body after Hijack(); WebSocket handshakes are bodyless GET requests.
+	outReq.Body = nil
+	outReq.ContentLength = 0
+	outReq.TransferEncoding = nil
+	outReq.Header.Del("Content-Length")
+	outReq.Header.Del("Transfer-Encoding")
 	prepareUpstreamHeaders(outReq.Header, inst.GatewaySecret)
 
 	if err := outReq.Write(upstreamConn); err != nil {
@@ -292,7 +322,8 @@ func rewriteLocationHeader(h http.Header, tenantPrefix string) {
 	h.Set("Location", trimmedPrefix+loc)
 }
 
-// rewriteSetCookies scopes any upstream Path=/ cookie to /u/<tenant>/ and adds Secure on HTTPS.
+// rewriteSetCookies drops platform session cookies, strips Domain attributes (preventing subdomain
+// cookie tossing), scopes Path to /u/<tenant>/, and enforces Secure on HTTPS.
 func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
 	raw := h.Values("Set-Cookie")
 	if len(raw) == 0 {
@@ -301,25 +332,43 @@ func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
 	h.Del("Set-Cookie")
 	for _, entry := range raw {
 		parts := strings.Split(entry, ";")
+		if len(parts) == 0 {
+			continue
+		}
+		cookieName, _, _ := strings.Cut(strings.TrimSpace(parts[0]), "=")
+		cookieName = strings.TrimSpace(cookieName)
+		if cookieName == "" || cookieName == auth.SessionCookieName || cookieName == auth.AdminCookieName {
+			continue
+		}
+		filtered := make([]string, 0, len(parts)+2)
+		filtered = append(filtered, parts[0])
 		hasPath := false
 		hasSecure := false
 		for i := 1; i < len(parts); i++ {
 			trimmed := strings.TrimSpace(parts[i])
 			lower := strings.ToLower(trimmed)
+			if strings.HasPrefix(lower, "domain=") {
+				continue
+			}
 			if strings.HasPrefix(lower, "path=") {
-				parts[i] = " Path=" + tenantPrefix
-				hasPath = true
-			} else if lower == "secure" {
+				if !hasPath {
+					filtered = append(filtered, " Path="+tenantPrefix)
+					hasPath = true
+				}
+				continue
+			}
+			if lower == "secure" {
 				hasSecure = true
 			}
+			filtered = append(filtered, parts[i])
 		}
 		if !hasPath {
-			parts = append(parts, " Path="+tenantPrefix)
+			filtered = append(filtered, " Path="+tenantPrefix)
 		}
 		if secure && !hasSecure {
-			parts = append(parts, " Secure")
+			filtered = append(filtered, " Secure")
 		}
-		h.Add("Set-Cookie", strings.Join(parts, ";"))
+		h.Add("Set-Cookie", strings.Join(filtered, ";"))
 	}
 }
 

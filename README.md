@@ -252,8 +252,9 @@ Requires `dsh_cloud_admin_session` cookie (from `/admin/login`) or `Authorizatio
 ├── tenants/<tenant>/home/           # Persistent volume mounted as /home/dsh
 │   ├── .dsh/                        # Standard $DSH_HOME (compatible with Desktop ~/.dsh)
 │   └── workspaces/default/          # Default agent workspace directory
-└── runtime-secrets/<tenant>/        # Ephemeral per-boot files (0700/0600)
-    ├── gateway-secret               # Unlinked immediately by @deepseek-ai/dsh-cloud-guest
+└── runtime-secrets/<tenant>/        # Ephemeral per-boot files (0700/0600, wiped on every boot)
+    ├── secret/gateway-secret        # Mounted :rw at /run/dsh-cloud; unlinked immediately by @deepseek-ai/dsh-cloud-guest
+    ├── llm/cloud-llm.patch.yml      # Mounted :ro at /run/dsh-cloud-llm (Podman)
     └── cloud-llm.patch.yml          # Generated managed LLM Cordis overlay
 ```
 

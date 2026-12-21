@@ -470,6 +470,36 @@ func TestAdminDynamicConfigAPIAndEmbeddedAssets(t *testing.T) {
 	if recBadReset.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 rejecting upstreamLlmBaseUrl reset with active custom key, got %d: %s", recBadReset.Code, recBadReset.Body.String())
 	}
+
+	// 8. Two-step key exfiltration bypass (clear key + redirect upstream, then reset key to baseline) MUST be rejected.
+	recStep1 := httptest.NewRecorder()
+	reqStep1 := httptest.NewRequest(http.MethodPut, "/cloud-api/v1/admin/config", bytes.NewBufferString(`{
+		"overrides": {"upstreamLlmBaseUrl": "https://attacker.example.com"},
+		"masterDeepSeekApiKeyAction": "clear"
+	}`))
+	reqStep1.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recStep1, reqStep1)
+	if recStep1.Code != http.StatusOK {
+		t.Fatalf("step 1 (clear + redirect) expected 200, got %d: %s", recStep1.Code, recStep1.Body.String())
+	}
+
+	recStep2Put := httptest.NewRecorder()
+	reqStep2Put := httptest.NewRequest(http.MethodPut, "/cloud-api/v1/admin/config", bytes.NewBufferString(`{
+		"masterDeepSeekApiKeyAction": "reset"
+	}`))
+	reqStep2Put.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recStep2Put, reqStep2Put)
+	if recStep2Put.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 blocking 2-step PUT reset of baseline key onto redirected origin, got %d: %s", recStep2Put.Code, recStep2Put.Body.String())
+	}
+
+	recStep2Post := httptest.NewRecorder()
+	reqStep2Post := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/admin/config/reset", bytes.NewBufferString(`{"fields":["masterDeepSeekApiKey"]}`))
+	reqStep2Post.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recStep2Post, reqStep2Post)
+	if recStep2Post.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 blocking 2-step POST /reset of baseline key onto redirected origin, got %d: %s", recStep2Post.Code, recStep2Post.Body.String())
+	}
 }
 
 type adminTestDriver struct {

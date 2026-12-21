@@ -179,8 +179,19 @@ func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request) {
 	headersWritten := false
 	err = h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
 		dshHome := filepath.Join(volumePath, ".dsh")
-		if err := os.MkdirAll(dshHome, 0o700); err != nil {
-			return err
+		if fi, statErr := os.Lstat(dshHome); statErr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return errors.New("refusing to export symlinked .dsh directory")
+			}
+			if !fi.IsDir() {
+				return errors.New(".dsh path is not a directory")
+			}
+		} else if errors.Is(statErr, os.ErrNotExist) {
+			if err := os.MkdirAll(dshHome, 0o700); err != nil {
+				return err
+			}
+		} else {
+			return statErr
 		}
 		w.Header().Set("Content-Type", "application/gzip")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "dsh-home-"+principal.TenantID+".tar.gz"))
@@ -259,7 +270,8 @@ func archiveDshHome(dshHome string, dst io.Writer) error {
 			}
 			return nil
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		// Export only regular files and directories; skip symlinks, sockets, FIFOs, and device nodes.
+		if !info.Mode().IsRegular() && !info.IsDir() {
 			return nil
 		}
 		hdr, err := tar.FileInfoHeader(info, "")
@@ -350,7 +362,7 @@ func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBy
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 			return err
 		}
-		if hdr.Size < 0 || totalBytes+hdr.Size > maxUncompressedBytes {
+		if hdr.Size < 0 || hdr.Size > maxUncompressedBytes-totalBytes {
 			return fmt.Errorf("%w: uncompressed size exceeds limit", errInvalidArchive)
 		}
 		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)

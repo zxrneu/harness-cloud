@@ -127,4 +127,19 @@ func TestDesktopDshHomeExportImportAndTraversalRejection(t *testing.T) {
 	if recCSRF.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross-site export request, got %d", recCSRF.Code)
 	}
+
+	// Symlinked .dsh directory must be refused on export.
+	outside := t.TempDir()
+	_ = os.WriteFile(filepath.Join(outside, "host-secret.txt"), []byte("top-secret"), 0o600)
+	_ = os.RemoveAll(filepath.Join(vol, ".dsh"))
+	if err := os.Symlink(outside, filepath.Join(vol, ".dsh")); err != nil {
+		t.Fatalf("symlink .dsh: %v", err)
+	}
+	recSym := httptest.NewRecorder()
+	reqSym := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/dsh-home/export", nil)
+	reqSym.Header.Set("Authorization", "Bearer "+tok)
+	mux.ServeHTTP(recSym, reqSym)
+	if recSym.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 refusing symlinked .dsh export, got %d", recSym.Code)
+	}
 }

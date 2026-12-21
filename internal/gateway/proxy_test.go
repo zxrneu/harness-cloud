@@ -246,4 +246,69 @@ func TestGatewayRoutingTenantIsolationCookieRewriteAndWebSocket(t *testing.T) {
 	if err != nil || echo != "echo:/api/remote.mux:auth=:cookie=dsh_inner=ws1:hello\n" {
 		t.Fatalf("unexpected websocket tunnel echo: %q err=%v", echo, err)
 	}
+
+	// 6. Direct browser access to internal /_dsh_cloud/status probe is blocked (404).
+	reqProbe := httptest.NewRequest(http.MethodGet, "/u/alice/_dsh_cloud/status", nil)
+	reqProbe.Header.Set("Authorization", "Bearer "+aliceTok)
+	recProbe := httptest.NewRecorder()
+	mux.ServeHTTP(recProbe, reqProbe)
+	if recProbe.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 blocking /u/alice/_dsh_cloud/status, got %d", recProbe.Code)
+	}
+
+	// 7. Cross-origin WebSocket upgrade (CSWSH) is rejected with 403.
+	reqWSCSWSH := httptest.NewRequest(http.MethodGet, "/u/alice/api/remote.mux", nil)
+	reqWSCSWSH.Host = "cloud.example.com"
+	reqWSCSWSH.Header.Set("Connection", "Upgrade")
+	reqWSCSWSH.Header.Set("Upgrade", "websocket")
+	reqWSCSWSH.Header.Set("Origin", "https://evil.example.com")
+	reqWSCSWSH.Header.Set("Authorization", "Bearer "+aliceTok)
+	recWSCSWSH := httptest.NewRecorder()
+	mux.ServeHTTP(recWSCSWSH, reqWSCSWSH)
+	if recWSCSWSH.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 rejecting cross-origin WebSocket upgrade, got %d", recWSCSWSH.Code)
+	}
+
+	// 8. rewriteSetCookies drops platform cookies and strips Domain attributes.
+	hdr := make(http.Header)
+	hdr.Add("Set-Cookie", auth.SessionCookieName+"=evil; Path=/")
+	hdr.Add("Set-Cookie", auth.AdminCookieName+"=evil; Path=/")
+	hdr.Add("Set-Cookie", "app_tok=ok; Domain=.example.com; Path=/; HttpOnly")
+	rewriteSetCookies(hdr, "/u/alice/", true)
+	gotCookies := hdr.Values("Set-Cookie")
+	if len(gotCookies) != 1 {
+		t.Fatalf("expected only 1 safe cookie preserved, got %v", gotCookies)
+	}
+	if strings.Contains(strings.ToLower(gotCookies[0]), "domain=") || !strings.Contains(gotCookies[0], "Path=/u/alice/") || !strings.Contains(gotCookies[0], "Secure") {
+		t.Fatalf("unexpected rewritten cookie: %q", gotCookies[0])
+	}
+
+	// 9. When the tenant's upstream server dies unexpectedly, gateway triggers eviction so the next request recovers cleanly.
+	drv.servers["alice"].Close()
+	reqDead := httptest.NewRequest(http.MethodGet, "/u/alice/api/ping", nil)
+	reqDead.Host = "cloud.example.com"
+	reqDead.Header.Set("Authorization", "Bearer "+aliceTok)
+	recDead := httptest.NewRecorder()
+	mux.ServeHTTP(recDead, reqDead)
+	if recDead.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 against crashed upstream, got %d", recDead.Code)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, running := mgr.GetRunning("alice"); !running {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, running := mgr.GetRunning("alice"); running {
+		t.Fatal("expected crashed tenant instance to be auto-evicted from manager")
+	}
+	reqRecover := httptest.NewRequest(http.MethodGet, "/u/alice/api/ping", nil)
+	reqRecover.Host = "cloud.example.com"
+	reqRecover.Header.Set("Authorization", "Bearer "+aliceTok)
+	recRecover := httptest.NewRecorder()
+	mux.ServeHTTP(recRecover, reqRecover)
+	if recRecover.Code != http.StatusOK {
+		t.Fatalf("expected 200 after automatic recovery of crashed tenant, got %d: %s", recRecover.Code, recRecover.Body.String())
+	}
 }

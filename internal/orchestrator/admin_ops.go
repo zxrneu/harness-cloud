@@ -305,13 +305,13 @@ func (m *Manager) DeleteTenant(ctx context.Context, tenantID string, force bool,
 		m.mu.Unlock()
 		return ErrTenantMaintenanceBusy
 	}
-	quiesceCh := make(chan struct{})
-	m.quiesced[tenantID] = quiesceCh
+	qEntry := &quiesceEntry{done: make(chan struct{})}
+	m.quiesced[tenantID] = qEntry
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
 		delete(m.quiesced, tenantID)
-		close(quiesceCh)
+		close(qEntry.done)
 		m.mu.Unlock()
 	}()
 
@@ -324,6 +324,7 @@ func (m *Manager) DeleteTenant(ctx context.Context, tenantID string, force bool,
 	if err := m.store.DeleteTenant(ctx, tenantID); err != nil {
 		return err
 	}
+	qEntry.deleted = true
 
 	m.mu.Lock()
 	delete(m.lastError, tenantID)

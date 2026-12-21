@@ -252,8 +252,9 @@ go run ./cmd/dsh-cloud \
 ├── tenants/<tenant>/home/           # 挂载为容器 /home/dsh 的持久化目录
 │   ├── .dsh/                        # 标准 $DSH_HOME（与桌面端 ~/.dsh 完全兼容）
 │   └── workspaces/default/          # 默认 Agent 工作区目录
-└── runtime-secrets/<tenant>/        # 单次启动临时文件目录（0700/0600）
-    ├── gateway-secret               # 由 @deepseek-ai/dsh-cloud-guest 读取后立即 unlink
+└── runtime-secrets/<tenant>/        # 单次启动临时文件目录（0700/0600，每次启动前清理重建）
+    ├── secret/gateway-secret        # 以 :rw 挂载至 /run/dsh-cloud，由 @deepseek-ai/dsh-cloud-guest 读取后立即 unlink
+    ├── llm/cloud-llm.patch.yml      # 以只读 :ro 挂载至 /run/dsh-cloud-llm（Podman 模式）
     └── cloud-llm.patch.yml          # 动态生成的统一 LLM Cordis 补丁文件
 ```
 

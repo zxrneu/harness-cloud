@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -170,10 +171,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Reject any path traversal segments (raw or decoded) so tenants cannot escape scoped upstream base paths.
+	if hasPathTraversal(r.URL.Path) || (r.URL.RawPath != "" && hasPathTraversal(r.URL.RawPath)) {
+		writeJSONError(w, http.StatusBadRequest, "illegal path traversal in LLM proxy request")
+		return
+	}
+
 	// Dynamic admin-managed provider route: /internal/llm/p/<providerId>/<rest...>
 	const providerPrefix = "/internal/llm/p/"
 	if strings.HasPrefix(r.URL.Path, providerPrefix) {
 		p.serveManagedProvider(w, r, rec.TenantID, strings.TrimPrefix(r.URL.Path, providerPrefix))
+		return
+	}
+
+	// Legacy single-upstream fallback MUST remain under /internal/llm.
+	if r.URL.Path != "/internal/llm" && !strings.HasPrefix(r.URL.Path, "/internal/llm/") {
+		writeJSONError(w, http.StatusNotFound, "invalid LLM proxy path")
 		return
 	}
 
@@ -187,12 +200,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Legacy single-upstream fallback: strip /internal/llm prefix before forwarding.
+	// Legacy single-upstream fallback: strip /internal/llm prefix and normalize path before forwarding.
 	r2 := r.Clone(r.Context())
-	r2.URL.Path = strings.TrimPrefix(r.URL.Path, "/internal/llm")
-	if r2.URL.Path == "" {
-		r2.URL.Path = "/"
-	}
+	r2.URL.Path = cleanSubpath(strings.TrimPrefix(r.URL.Path, "/internal/llm"))
+	r2.URL.RawPath = ""
 	tap := &usageTapResponseWriter{ResponseWriter: w}
 	rp.ServeHTTP(tap, r2)
 	if tokens := tap.observedTokens(); tokens > 0 {
@@ -232,7 +243,7 @@ func (p *Proxy) serveManagedProvider(w http.ResponseWriter, r *http.Request, ten
 		Director: func(req *http.Request) {
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host
-			req.URL.Path = joinURLPath(target.Path, suffix)
+			req.URL.Path = joinURLPath(target.Path, cleanSubpath(suffix))
 			req.URL.RawPath = ""
 			req.Host = target.Host
 			req.Header.Del("Accept-Encoding")
@@ -275,10 +286,52 @@ func scrubAuthHeaders(req *http.Request) {
 	req.Header.Del("Authorization")
 	req.Header.Del("x-api-key")
 	req.Header.Del("x-goog-api-key")
-	if q := req.URL.Query(); strings.HasPrefix(q.Get("key"), "dsh_vt_") {
-		q.Del("key")
-		req.URL.RawQuery = q.Encode()
+	if q := req.URL.Query(); len(q["key"]) > 0 {
+		kept := make([]string, 0, len(q["key"]))
+		changed := false
+		for _, v := range q["key"] {
+			if strings.HasPrefix(v, "dsh_vt_") {
+				changed = true
+				continue
+			}
+			kept = append(kept, v)
+		}
+		if changed {
+			if len(kept) == 0 {
+				q.Del("key")
+			} else {
+				q["key"] = kept
+			}
+			req.URL.RawQuery = q.Encode()
+		}
 	}
+}
+
+func hasPathTraversal(p string) bool {
+	if strings.Contains(p, "\\") {
+		return true
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+		if decoded, err := url.PathUnescape(seg); err == nil && (decoded == ".." || strings.ContainsAny(decoded, "/\\")) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanSubpath(p string) string {
+	if p == "" {
+		return ""
+	}
+	trailingSlash := strings.HasSuffix(p, "/")
+	cleaned := path.Clean("/" + p)
+	if trailingSlash && cleaned != "/" {
+		cleaned += "/"
+	}
+	return cleaned
 }
 
 func applyProtocolAuth(req *http.Request, protocol, apiKey string) {

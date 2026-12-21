@@ -130,6 +130,7 @@ func (h *Handler) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request
 
 	before, after, err := h.runtimeCfg.Update(func(cur config.RuntimeSnapshot) (config.DynamicOverrides, error) {
 		next := cur.Overrides.Clone()
+		newKeySupplied := false
 		for key, raw := range req.Overrides {
 			trimmed := bytes.TrimSpace(raw)
 			if bytes.Equal(trimmed, []byte("null")) {
@@ -141,29 +142,33 @@ func (h *Handler) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request
 			if err := applyRawOverride(&next, key, trimmed); err != nil {
 				return config.DynamicOverrides{}, err
 			}
+			if key == "masterDeepSeekApiKey" && next.MasterDeepSeekAPIKey != nil && strings.TrimSpace(*next.MasterDeepSeekAPIKey) != "" {
+				newKeySupplied = true
+			}
 		}
 
 		switch keyAction {
 		case "set":
 			val := strings.TrimSpace(req.MasterDeepSeekAPIKey)
 			next.MasterDeepSeekAPIKey = &val
+			newKeySupplied = true
 		case "clear":
 			empty := ""
 			next.MasterDeepSeekAPIKey = &empty
+			newKeySupplied = false
 		case "reset":
 			next.MasterDeepSeekAPIKey = nil
+			newKeySupplied = false
 		}
 
-		// Prevent exfiltrating an existing host masterDeepSeekApiKey by redirecting upstreamLlmBaseUrl to a new origin.
+		// Prevent exfiltrating a host/stored masterDeepSeekApiKey to a different upstreamLlmBaseUrl origin,
+		// including two-step attacks (clear + change URL, then reset key back to startup baseline).
 		_, previewMerged, err := config.MergeAndValidate(cur.Base, next)
 		if err != nil {
 			return config.DynamicOverrides{}, err
 		}
-		if cur.Effective.MasterDeepSeekAPIKey != "" &&
-			previewMerged.MasterDeepSeekAPIKey == cur.Effective.MasterDeepSeekAPIKey &&
-			!sameURLOrigin(previewMerged.UpstreamLLMBaseURL, cur.Effective.UpstreamLLMBaseURL) &&
-			keyAction != "set" {
-			return config.DynamicOverrides{}, fmt.Errorf("changing upstreamLlmBaseUrl origin requires providing a new masterDeepSeekApiKey or clearing it")
+		if err := validateMasterKeyOrigin(cur, next, previewMerged, newKeySupplied); err != nil {
+			return config.DynamicOverrides{}, err
 		}
 		return next, nil
 	})
@@ -245,12 +250,8 @@ func (h *Handler) handleAdminConfigReset(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			return config.DynamicOverrides{}, err
 		}
-		// Prevent sending a custom overridden masterDeepSeekApiKey to a different origin when resetting upstreamLlmBaseUrl alone.
-		if cur.Overrides.MasterDeepSeekAPIKey != nil &&
-			next.MasterDeepSeekAPIKey != nil &&
-			*next.MasterDeepSeekAPIKey != "" &&
-			!sameURLOrigin(previewMerged.UpstreamLLMBaseURL, cur.Effective.UpstreamLLMBaseURL) {
-			return config.DynamicOverrides{}, fmt.Errorf("resetting upstreamLlmBaseUrl to a different origin requires also resetting or clearing masterDeepSeekApiKey")
+		if err := validateMasterKeyOrigin(cur, next, previewMerged, false); err != nil {
+			return config.DynamicOverrides{}, err
 		}
 		return next, nil
 	})
@@ -333,6 +334,24 @@ func toDynamicConfigView(c config.Config) DynamicConfigView {
 		HasMasterDeepSeekAPIKey:     c.MasterDeepSeekAPIKey != "",
 		MasterDeepSeekAPIKeyPreview: maskAPIKey(c.MasterDeepSeekAPIKey),
 	}
+}
+
+func validateMasterKeyOrigin(cur config.RuntimeSnapshot, next config.DynamicOverrides, previewMerged config.Config, newKeySupplied bool) error {
+	if previewMerged.MasterDeepSeekAPIKey == "" || newKeySupplied {
+		return nil
+	}
+	// If the effective key falls back to the startup baseline secret, the effective upstream URL
+	// MUST stay on the startup baseline's origin.
+	if next.MasterDeepSeekAPIKey == nil && !sameURLOrigin(previewMerged.UpstreamLLMBaseURL, cur.Base.UpstreamLLMBaseURL) {
+		return fmt.Errorf("cannot pair baseline masterDeepSeekApiKey with a different upstreamLlmBaseUrl origin; reset upstreamLlmBaseUrl or provide a new masterDeepSeekApiKey")
+	}
+	// If an existing effective key is preserved without supplying a new key, the upstream URL origin cannot change.
+	if cur.Effective.MasterDeepSeekAPIKey != "" &&
+		previewMerged.MasterDeepSeekAPIKey == cur.Effective.MasterDeepSeekAPIKey &&
+		!sameURLOrigin(previewMerged.UpstreamLLMBaseURL, cur.Effective.UpstreamLLMBaseURL) {
+		return fmt.Errorf("changing upstreamLlmBaseUrl origin requires providing a new masterDeepSeekApiKey or clearing it")
+	}
+	return nil
 }
 
 func diffContainerFields(oldCfg, newCfg config.Config) []string {

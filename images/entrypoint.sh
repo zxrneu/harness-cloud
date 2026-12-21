@@ -18,9 +18,11 @@ mkdir -p "${DSH_HOME}" "${DEFAULT_WORKSPACE}"
 PROFILE_SCOPE_DIR="${DSH_HOME}/profiles/web/node_modules/@deepseek-ai"
 CLOUD_GUEST_LINK="${PROFILE_SCOPE_DIR}/dsh-cloud-guest"
 CLOUD_GUEST_SRC="${DSH_CLOUD_ROOT}/guest-plugin"
-if [[ -d "${CLOUD_GUEST_SRC}" && ! -e "${CLOUD_GUEST_LINK}" ]]; then
-  mkdir -p "${PROFILE_SCOPE_DIR}"
-  ln -s "${CLOUD_GUEST_SRC}" "${CLOUD_GUEST_LINK}"
+if [[ -d "${CLOUD_GUEST_SRC}" ]]; then
+  if [[ ! -L "${CLOUD_GUEST_LINK}" && ! -e "${CLOUD_GUEST_LINK}" ]] || [[ -L "${CLOUD_GUEST_LINK}" && ! -e "${CLOUD_GUEST_LINK}" ]]; then
+    mkdir -p "${PROFILE_SCOPE_DIR}"
+    ln -sfn "${CLOUD_GUEST_SRC}" "${CLOUD_GUEST_LINK}"
+  fi
 fi
 
 BIND_HOST="${DSH_CLOUD_BIND_HOST:-$(hostname -i 2>/dev/null | awk '{print $1}')}"

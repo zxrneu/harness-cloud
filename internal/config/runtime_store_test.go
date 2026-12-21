@@ -120,6 +120,14 @@ func TestRuntimeStoreApplyPersistReloadAndValidation(t *testing.T) {
 	if _, err := rs.Apply(DynamicOverrides{DefaultMemoryBytes: &badMem}); err == nil {
 		t.Fatal("expected validation error for tiny memory")
 	}
+	badImgFlag := "--privileged"
+	if _, err := rs.Apply(DynamicOverrides{ContainerImage: &badImgFlag}); err == nil {
+		t.Fatal("expected validation error for leading '-' containerImage flag injection")
+	}
+	badHostFlag := "-evil-host"
+	if _, err := rs.Apply(DynamicOverrides{LLMProxyContainerHost: &badHostFlag}); err == nil {
+		t.Fatal("expected validation error for leading '-' llmProxyContainerHost")
+	}
 
 	// Removing the file and reloading resets everything back to startup baseline.
 	if err := os.Remove(filePath); err != nil {
