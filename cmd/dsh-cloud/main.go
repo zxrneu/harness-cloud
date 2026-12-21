@@ -45,6 +45,9 @@ func main() {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
+	if cfg.AllowDevLogin {
+		logger.Warn("dev login is enabled (/auth/login?user=<tenant>); disable with --allow-dev-login=false in production")
+	}
 
 	st, err := store.Open(filepath.Join(cfg.DataDir, "dsh-cloud.sqlite"))
 	if err != nil {

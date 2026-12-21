@@ -13,6 +13,14 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// sqliteTimeFormat uses fixed-width UTC RFC3339 nanoseconds so SQLite TEXT comparisons
+// match chronological order even on exact whole seconds (where time.RFC3339Nano omits ".000").
+const sqliteTimeFormat = "2006-01-02T15:04:05.000000000Z"
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(sqliteTimeFormat)
+}
+
 // InstanceState tracks the lifecycle phase of one tenant's DSH runtime instance.
 type InstanceState string
 
@@ -94,6 +102,8 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// Restrict SQLite DB file permissions because llm_providers stores upstream API keys.
+	_ = os.Chmod(dbPath, 0o600)
 	return &Store{db: db}, nil
 }
 
@@ -152,7 +162,7 @@ CREATE TABLE IF NOT EXISTS llm_providers (
 
 // EnsureTenant creates a tenant and stopped instance record if absent, or returns the existing tenant.
 func (s *Store) EnsureTenant(ctx context.Context, rec TenantRecord) (TenantRecord, error) {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return TenantRecord{}, err
@@ -244,14 +254,14 @@ FROM instances WHERE tenant_id = ?
 
 // UpdateInstance persists state, runtime metadata, traffic timestamp, and optional next schedule.
 func (s *Store) UpdateInstance(ctx context.Context, rec InstanceRecord) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	lastStr := rec.LastTrafficAt.UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
+	lastStr := formatTime(rec.LastTrafficAt)
 	if rec.LastTrafficAt.IsZero() {
 		lastStr = now
 	}
 	var nextVal any
 	if rec.NextScheduledAt != nil {
-		nextVal = rec.NextScheduledAt.UTC().Format(time.RFC3339Nano)
+		nextVal = formatTime(*rec.NextScheduledAt)
 	}
 	_, err := s.db.ExecContext(ctx, `
 UPDATE instances
@@ -261,9 +271,24 @@ WHERE tenant_id = ?
 	return err
 }
 
+// UpdateInstanceState updates instance lifecycle fields while preserving any existing next_scheduled_at.
+func (s *Store) UpdateInstanceState(ctx context.Context, tenantID string, state InstanceState, runtimeID, endpoint string, lastTrafficAt time.Time) error {
+	now := formatTime(time.Now())
+	lastStr := formatTime(lastTrafficAt)
+	if lastTrafficAt.IsZero() {
+		lastStr = now
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE instances
+SET state = ?, runtime_id = ?, endpoint = ?, last_traffic_at = ?, updated_at = ?
+WHERE tenant_id = ?
+`, string(state), runtimeID, endpoint, lastStr, now, tenantID)
+	return err
+}
+
 // TouchTraffic updates a tenant instance's last_traffic_at timestamp.
 func (s *Store) TouchTraffic(ctx context.Context, tenantID string, at time.Time) error {
-	ts := at.UTC().Format(time.RFC3339Nano)
+	ts := formatTime(at)
 	_, err := s.db.ExecContext(ctx, `
 UPDATE instances SET last_traffic_at = ?, updated_at = ? WHERE tenant_id = ?
 `, ts, ts, tenantID)
@@ -276,7 +301,7 @@ func (s *Store) ListDueScheduledTenants(ctx context.Context, cutoff time.Time) (
 SELECT tenant_id FROM instances
 WHERE state = ? AND next_scheduled_at IS NOT NULL AND next_scheduled_at <= ?
 ORDER BY next_scheduled_at ASC
-`, string(StateStopped), cutoff.UTC().Format(time.RFC3339Nano))
+`, string(StateStopped), formatTime(cutoff))
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +319,7 @@ ORDER BY next_scheduled_at ASC
 
 // ResetTransientStates marks any starting/stopping/running instances from a prior process as stopped.
 func (s *Store) ResetTransientStates(ctx context.Context) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	_, err := s.db.ExecContext(ctx, `
 UPDATE instances SET state = ?, runtime_id = '', endpoint = '', updated_at = ?
 WHERE state != ?
@@ -307,7 +332,7 @@ func (s *Store) AddLLMTokens(ctx context.Context, tenantID string, delta int64) 
 	if delta <= 0 {
 		return nil
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	res, err := s.db.ExecContext(ctx, `
 UPDATE tenants SET llm_tokens_used = llm_tokens_used + ?, updated_at = ?
 WHERE tenant_id = ?
@@ -356,7 +381,7 @@ FROM llm_providers WHERE provider_id = ?
 // UpsertLLMProvider creates or updates an admin-managed LLM provider.
 // When rec.APIKey is empty on an existing provider, the previously stored APIKey is preserved.
 func (s *Store) UpsertLLMProvider(ctx context.Context, rec LLMProviderRecord) (LLMProviderRecord, error) {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatTime(time.Now())
 	modelsBytes, err := json.Marshal(rec.Models)
 	if err != nil {
 		return LLMProviderRecord{}, fmt.Errorf("store: marshal models: %w", err)

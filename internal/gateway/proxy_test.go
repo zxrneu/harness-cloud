@@ -63,8 +63,18 @@ func (d *proxyTestDriver) Start(_ context.Context, spec runtime.StartSpec) (*run
 			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
 			_ = rw.Flush()
 			line, _ := rw.ReadString('\n')
-			_, _ = rw.WriteString("echo:" + r.URL.Path + ":" + line)
+			_, _ = rw.WriteString("echo:" + r.URL.Path + ":auth=" + r.Header.Get("Authorization") + ":cookie=" + r.Header.Get("Cookie") + ":" + line)
 			_ = rw.Flush()
+			return
+		}
+		if r.URL.Path == "/redirect-rel" {
+			w.Header().Set("Location", "/settings?tab=1")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		if r.URL.Path == "/redirect-abs" {
+			w.Header().Set("Location", "https://external.example.com/docs")
+			w.WriteHeader(http.StatusFound)
 			return
 		}
 		w.Header().Add("Set-Cookie", "dsh_inner=1; Path=/; HttpOnly")
@@ -72,6 +82,8 @@ func (d *proxyTestDriver) Start(_ context.Context, spec runtime.StartSpec) (*run
 			"path":           r.URL.Path,
 			"host":           r.Host,
 			"spoofedRemoved": r.Header.Get("x-dsh-cloud-spoof") == "",
+			"authHeader":     r.Header.Get("Authorization"),
+			"cookieHeader":   r.Header.Get("Cookie"),
 		})
 	}))
 	if d.servers == nil {
@@ -157,10 +169,12 @@ func TestGatewayRoutingTenantIsolationCookieRewriteAndWebSocket(t *testing.T) {
 		t.Fatalf("expected waking HTML page, got %d body=%q", recWake.Code, recWake.Body.String())
 	}
 
-	// 4. API call blocks until ready, strips /u/alice, scrubs spoofed x-dsh-cloud-* headers, and rewrites Set-Cookie.
+	// 4. API call blocks until ready, strips /u/alice, scrubs spoofed x-dsh-cloud-* headers,
+	// strips Authorization and platform session/admin cookies, and rewrites Set-Cookie.
 	reqAPI := httptest.NewRequest(http.MethodGet, "/u/alice/api/ping", nil)
 	reqAPI.Host = "cloud.example.com"
 	reqAPI.Header.Set("Authorization", "Bearer "+aliceTok)
+	reqAPI.Header.Set("Cookie", auth.SessionCookieName+"="+aliceTok+"; "+auth.AdminCookieName+"=admin-secret-jwt; dsh_inner=keepme")
 	reqAPI.Header.Set("x-dsh-cloud-spoof", "evil")
 	reqAPI.Header.Set(orchestrator.GatewaySecretHeader, "evil-secret")
 	recAPI := httptest.NewRecorder()
@@ -172,6 +186,8 @@ func TestGatewayRoutingTenantIsolationCookieRewriteAndWebSocket(t *testing.T) {
 		Path           string `json:"path"`
 		Host           string `json:"host"`
 		SpoofedRemoved bool   `json:"spoofedRemoved"`
+		AuthHeader     string `json:"authHeader"`
+		CookieHeader   string `json:"cookieHeader"`
 	}
 	if err := json.Unmarshal(recAPI.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode response: %v", err)
@@ -179,18 +195,41 @@ func TestGatewayRoutingTenantIsolationCookieRewriteAndWebSocket(t *testing.T) {
 	if payload.Path != "/api/ping" || payload.Host != "cloud.example.com" || !payload.SpoofedRemoved {
 		t.Fatalf("unexpected proxied payload: %+v", payload)
 	}
+	if payload.AuthHeader != "" {
+		t.Fatalf("expected Authorization header stripped before reaching tenant, got %q", payload.AuthHeader)
+	}
+	if payload.CookieHeader != "dsh_inner=keepme" {
+		t.Fatalf("expected only upstream cookie preserved (platform cookies stripped), got %q", payload.CookieHeader)
+	}
 	sc := recAPI.Header().Get("Set-Cookie")
 	if !strings.Contains(sc, "Path=/u/alice/") || !strings.Contains(sc, "Secure") {
 		t.Fatalf("expected rewritten Set-Cookie with Path=/u/alice/ and Secure, got %q", sc)
 	}
 
-	// 5. Raw WebSocket upgrade tunnels /u/alice/api/remote.mux -> /api/remote.mux.
+	// 4b. Upstream root-relative redirects are scoped inside /u/alice/; external redirects stay untouched.
+	reqRedir := httptest.NewRequest(http.MethodGet, "/u/alice/redirect-rel", nil)
+	reqRedir.Header.Set("Authorization", "Bearer "+aliceTok)
+	recRedir := httptest.NewRecorder()
+	mux.ServeHTTP(recRedir, reqRedir)
+	if recRedir.Code != http.StatusFound || recRedir.Header().Get("Location") != "/u/alice/settings?tab=1" {
+		t.Fatalf("expected rewritten Location /u/alice/settings?tab=1, got %d loc=%q", recRedir.Code, recRedir.Header().Get("Location"))
+	}
+
+	reqRedirAbs := httptest.NewRequest(http.MethodGet, "/u/alice/redirect-abs", nil)
+	reqRedirAbs.Header.Set("Authorization", "Bearer "+aliceTok)
+	recRedirAbs := httptest.NewRecorder()
+	mux.ServeHTTP(recRedirAbs, reqRedirAbs)
+	if recRedirAbs.Code != http.StatusFound || recRedirAbs.Header().Get("Location") != "https://external.example.com/docs" {
+		t.Fatalf("expected external Location unchanged, got %d loc=%q", recRedirAbs.Code, recRedirAbs.Header().Get("Location"))
+	}
+
+	// 5. Raw WebSocket upgrade tunnels /u/alice/api/remote.mux -> /api/remote.mux and strips platform credentials.
 	conn, err := net.DialTimeout("tcp", gwSrv.Listener.Addr().String(), 3*time.Second)
 	if err != nil {
 		t.Fatalf("dial gateway: %v", err)
 	}
 	defer conn.Close()
-	_, _ = io.WriteString(conn, "GET /u/alice/api/remote.mux HTTP/1.1\r\nHost: cloud.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAuthorization: Bearer "+aliceTok+"\r\n\r\n")
+	_, _ = io.WriteString(conn, "GET /u/alice/api/remote.mux HTTP/1.1\r\nHost: cloud.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAuthorization: Bearer "+aliceTok+"\r\nCookie: "+auth.AdminCookieName+"=secret; dsh_inner=ws1\r\n\r\n")
 	br := bufio.NewReader(conn)
 	statusLine, err := br.ReadString('\n')
 	if err != nil || !strings.Contains(statusLine, "101") {
@@ -204,7 +243,7 @@ func TestGatewayRoutingTenantIsolationCookieRewriteAndWebSocket(t *testing.T) {
 	}
 	_, _ = io.WriteString(conn, "hello\n")
 	echo, err := br.ReadString('\n')
-	if err != nil || echo != "echo:/api/remote.mux:hello\n" {
+	if err != nil || echo != "echo:/api/remote.mux:auth=:cookie=dsh_inner=ws1:hello\n" {
 		t.Fatalf("unexpected websocket tunnel echo: %q err=%v", echo, err)
 	}
 }

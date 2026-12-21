@@ -1,6 +1,7 @@
 package llmproxy
 
 import (
+	"compress/gzip"
 	"context"
 	"io"
 	"net/http"
@@ -211,5 +212,91 @@ func TestMultiProviderDynamicRoutingAndHotKeyReload(t *testing.T) {
 	proxy.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusOK || seenGeminiKey != "AIza-gemini-key" || seenPath != "/v1beta/models/gemini-2.5-pro:generateContent" {
 		t.Fatalf("gemini route mismatch: code=%d path=%q key=%q", rec3.Code, seenPath, seenGeminiKey)
+	}
+}
+
+func TestUsageAccountingGeminiAssistantTextIsolationAndNonExpiringToken(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "generateContent") {
+			_, _ = io.WriteString(w, `{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":20,"totalTokenCount":50}}`)
+			return
+		}
+		// Assistant text mentions a huge fake total_tokens value; only real top-level usage (15) must be counted.
+		// Compress response with gzip when upstream sees Accept-Encoding: gzip to verify transparent decompression.
+		body := `{"choices":[{"message":{"role":"assistant","content":"example: {\"total_tokens\": 9999999}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			_, _ = io.WriteString(gz, body)
+			_ = gz.Close()
+			return
+		}
+		_, _ = io.WriteString(w, body)
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	_, _ = st.EnsureTenant(context.Background(), store.TenantRecord{
+		TenantID: "alice", NodeID: "n1", Driver: "local", VolumePath: t.TempDir(), LLMTokenQuota: 65,
+	})
+	_, _ = st.UpsertLLMProvider(context.Background(), store.LLMProviderRecord{
+		ProviderID: "corp-openai", DisplayName: "OpenAI", Protocol: "openai-completions",
+		BaseURL: upstream.URL + "/v1", APIKey: "sk-1", Enabled: true,
+		Models: []store.LLMModelSpec{{ID: "gpt-4o"}},
+	})
+	_, _ = st.UpsertLLMProvider(context.Background(), store.LLMProviderRecord{
+		ProviderID: "corp-gemini", DisplayName: "Gemini", Protocol: "google-generative-ai",
+		BaseURL: upstream.URL + "/v1beta", APIKey: "AIza-1", Enabled: true,
+		Models: []store.LLMModelSpec{{ID: "gemini-2.5-pro"}},
+	})
+
+	proxy, _ := New(upstream.URL, "sk-master", st)
+	_ = proxy.ReloadProviders(context.Background())
+
+	// ttl=0 issues a boot-scoped non-expiring token valid until RevokeTenant.
+	vtok, err := proxy.IssueVirtualToken("alice", 0)
+	if err != nil {
+		t.Fatalf("IssueVirtualToken: %v", err)
+	}
+
+	// 1. Gzipped OpenAI response with fake "total_tokens": 9999999 in prose still decompresses and only charges 15.
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodPost, "/internal/llm/p/corp-openai/chat/completions", strings.NewReader(`{}`))
+	req1.Header.Set("Authorization", "Bearer "+vtok)
+	req1.Header.Set("Accept-Encoding", "gzip, br")
+	proxy.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec1.Code)
+	}
+	tenant, _ := st.GetTenant(context.Background(), "alice")
+	if tenant.LLMTokensUsed != 15 {
+		t.Fatalf("expected exactly 15 tokens counted from gzipped response (ignoring assistant prose), got %d", tenant.LLMTokensUsed)
+	}
+
+	// 2. Gemini usageMetadata charges 50 tokens (total 65 -> trips quota on next call).
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/internal/llm/p/corp-gemini/models/gemini-2.5-pro:generateContent", strings.NewReader(`{}`))
+	req2.Header.Set("x-goog-api-key", vtok)
+	proxy.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on gemini call, got %d", rec2.Code)
+	}
+	tenant, _ = st.GetTenant(context.Background(), "alice")
+	if tenant.LLMTokensUsed != 65 {
+		t.Fatalf("expected 65 cumulative tokens after gemini call, got %d", tenant.LLMTokensUsed)
+	}
+
+	// 3. Next call is blocked by quota (429).
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodPost, "/internal/llm/p/corp-gemini/models/gemini-2.5-pro:generateContent", strings.NewReader(`{}`))
+	req3.Header.Set("x-goog-api-key", vtok)
+	proxy.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after gemini quota reached, got %d", rec3.Code)
 	}
 }

@@ -1,8 +1,14 @@
 package auth
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -51,5 +57,59 @@ func TestSessionTokenIssueAndVerify(t *testing.T) {
 	p2, err := a.AuthenticateRequest(bearerReq)
 	if err != nil || p2.TenantID != "alice" {
 		t.Fatalf("bearer auth failed: principal=%+v err=%v", p2, err)
+	}
+}
+
+func TestAdminTokenCannotAuthenticateAsTenant(t *testing.T) {
+	a := New(Options{SigningSecret: "test-secret-0123456789abcdef", AdminUsername: "admin", AdminPassword: "pw", SessionTTL: time.Hour})
+	adminTok, _, err := a.IssueAdminToken("admin")
+	if err != nil {
+		t.Fatalf("IssueAdminToken: %v", err)
+	}
+	if _, err := a.VerifyToken(adminTok); err == nil {
+		t.Fatal("expected admin JWT to be rejected by tenant VerifyToken")
+	}
+	req := httptest.NewRequest(http.MethodGet, "/u/admin/", nil)
+	req.Header.Set("Authorization", "Bearer "+adminTok)
+	if _, err := a.AuthenticateRequest(req); err == nil {
+		t.Fatal("expected admin JWT to be rejected by tenant AuthenticateRequest")
+	}
+}
+
+func TestJWKSLookupCooldownOnUnknownKid(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	var fetches atomic.Int32
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{{
+				"kty": "RSA",
+				"kid": "known-kid",
+				"n":   base64.RawURLEncoding.EncodeToString(priv.PublicKey.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.PublicKey.E)).Bytes()),
+			}},
+		})
+	}))
+	defer jwksSrv.Close()
+
+	a := New(Options{SigningSecret: "secret", OIDCJWKSURL: jwksSrv.URL})
+	if _, err := a.lookupRSAKey("unknown-1"); err == nil {
+		t.Fatal("expected error for unknown-1")
+	}
+	if _, err := a.lookupRSAKey("unknown-2"); err == nil {
+		t.Fatal("expected error for unknown-2")
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected JWKS cooldown to prevent repeated fetches on unknown kids, got %d fetches", got)
+	}
+	// Known kid is served from cache without refetching.
+	if _, err := a.lookupRSAKey("known-kid"); err != nil {
+		t.Fatalf("expected known-kid from cache, got %v", err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("expected still 1 JWKS fetch, got %d", got)
 	}
 }

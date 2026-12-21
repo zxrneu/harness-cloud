@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"regexp"
@@ -46,20 +47,22 @@ type Authenticator struct {
 	hmacSecret    []byte
 	adminUserHash [32]byte
 	adminPassHash [32]byte
-	adminUserName string
-	hasAdminPass  bool
-	adminToken    []byte
-	oidcIssuer    string
-	jwksURL       string
-	secureCookie  bool
-	allowDevLogin bool
-	sessionTTL    time.Duration
-	httpClient    *http.Client
+	adminUserName  string
+	hasAdminPass   bool
+	adminTokenHash [32]byte
+	hasAdminToken  bool
+	oidcIssuer     string
+	jwksURL        string
+	secureCookie   bool
+	allowDevLogin  bool
+	sessionTTL     time.Duration
+	httpClient     *http.Client
 
-	mu       sync.RWMutex
-	rsaKeys  map[string]*rsa.PublicKey
-	jwksAt   time.Time
-	jwksTTL  time.Duration
+	mu             sync.RWMutex
+	rsaKeys        map[string]*rsa.PublicKey
+	jwksAt         time.Time
+	jwksTTL        time.Duration
+	jwksMinRefresh time.Duration
 }
 
 // Options configures the Authenticator.
@@ -86,25 +89,24 @@ func New(opts Options) *Authenticator {
 		adminUser = "admin"
 	}
 	adminPass := strings.TrimSpace(opts.AdminPassword)
-	var adminTok []byte
-	if t := strings.TrimSpace(opts.AdminToken); t != "" {
-		adminTok = []byte(t)
-	}
+	adminTokStr := strings.TrimSpace(opts.AdminToken)
 	return &Authenticator{
-		hmacSecret:    []byte(opts.SigningSecret),
-		adminUserName: adminUser,
-		adminUserHash: sha256.Sum256([]byte(adminUser)),
-		adminPassHash: sha256.Sum256([]byte(adminPass)),
-		hasAdminPass:  adminPass != "",
-		adminToken:    adminTok,
-		oidcIssuer:    strings.TrimSpace(opts.OIDCIssuer),
-		jwksURL:       strings.TrimSpace(opts.OIDCJWKSURL),
-		secureCookie:  opts.SecureCookie,
-		allowDevLogin: opts.AllowDevLogin,
-		sessionTTL:    ttl,
-		httpClient:    &http.Client{Timeout: 5 * time.Second},
-		rsaKeys:       make(map[string]*rsa.PublicKey),
-		jwksTTL:       10 * time.Minute,
+		hmacSecret:     []byte(opts.SigningSecret),
+		adminUserName:  adminUser,
+		adminUserHash:  sha256.Sum256([]byte(adminUser)),
+		adminPassHash:  sha256.Sum256([]byte(adminPass)),
+		hasAdminPass:   adminPass != "",
+		adminTokenHash: sha256.Sum256([]byte(adminTokStr)),
+		hasAdminToken:  adminTokStr != "",
+		oidcIssuer:     strings.TrimSpace(opts.OIDCIssuer),
+		jwksURL:        strings.TrimSpace(opts.OIDCJWKSURL),
+		secureCookie:   opts.SecureCookie,
+		allowDevLogin:  opts.AllowDevLogin,
+		sessionTTL:     ttl,
+		httpClient:     &http.Client{Timeout: 5 * time.Second},
+		rsaKeys:        make(map[string]*rsa.PublicKey),
+		jwksTTL:        10 * time.Minute,
+		jwksMinRefresh: 30 * time.Second,
 	}
 }
 
@@ -230,10 +232,10 @@ func (a *Authenticator) ClearAdminCookie(w http.ResponseWriter) {
 
 // AuthenticateAdmin validates either the static AdminToken bearer credential or a dedicated admin session cookie.
 func (a *Authenticator) AuthenticateAdmin(r *http.Request) (Principal, int, error) {
-	if len(a.adminToken) > 0 {
+	if a.hasAdminToken {
 		if authz := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authz), "bearer ") {
-			cand := []byte(strings.TrimSpace(authz[len("bearer "):]))
-			if len(cand) == len(a.adminToken) && subtle.ConstantTimeCompare(cand, a.adminToken) == 1 {
+			candHash := sha256.Sum256([]byte(strings.TrimSpace(authz[len("bearer "):])))
+			if subtle.ConstantTimeCompare(candHash[:], a.adminTokenHash[:]) == 1 {
 				return Principal{TenantID: "admin", Subject: a.adminUserName}, http.StatusOK, nil
 			}
 		}
@@ -353,6 +355,11 @@ func (a *Authenticator) VerifyToken(token string) (Principal, error) {
 	if claims.Exp <= time.Now().UTC().Unix() {
 		return Principal{}, errors.New("token expired")
 	}
+	if hdr.Alg == "HS256" {
+		if claims.Iss != "dsh-cloud" || claims.Role != "" {
+			return Principal{}, errors.New("invalid session token scope")
+		}
+	}
 	if hdr.Alg == "RS256" && a.oidcIssuer != "" && claims.Iss != a.oidcIssuer {
 		return Principal{}, errors.New("unexpected oidc issuer")
 	}
@@ -402,6 +409,11 @@ func (a *Authenticator) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/auth/login", http.StatusFound)
 }
 
+// IsCrossSiteRequest reports whether a browser marked the request as cross-site via Fetch Metadata.
+func IsCrossSiteRequest(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site")
+}
+
 type jwksDocument struct {
 	Keys []struct {
 		Kty string `json:"kty"`
@@ -413,10 +425,15 @@ type jwksDocument struct {
 
 func (a *Authenticator) lookupRSAKey(kid string) (*rsa.PublicKey, error) {
 	a.mu.RLock()
-	if time.Since(a.jwksAt) < a.jwksTTL {
+	sinceFetch := time.Since(a.jwksAt)
+	if !a.jwksAt.IsZero() && sinceFetch < a.jwksTTL {
 		if key, ok := a.rsaKeys[kid]; ok {
 			a.mu.RUnlock()
 			return key, nil
+		}
+		if sinceFetch < a.jwksMinRefresh {
+			a.mu.RUnlock()
+			return nil, fmt.Errorf("jwks key %q not found", kid)
 		}
 	}
 	a.mu.RUnlock()
@@ -430,7 +447,7 @@ func (a *Authenticator) lookupRSAKey(kid string) (*rsa.PublicKey, error) {
 		return nil, fmt.Errorf("fetch jwks: status %d", resp.StatusCode)
 	}
 	var doc jwksDocument
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
 		return nil, fmt.Errorf("decode jwks: %w", err)
 	}
 	parsed := make(map[string]*rsa.PublicKey, len(doc.Keys))

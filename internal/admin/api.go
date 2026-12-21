@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -84,7 +85,12 @@ func NewHandler(a *auth.Authenticator, st *store.Store, lp *llmproxy.Proxy, mgr 
 		store:    st,
 		llmProxy: lp,
 		manager:  mgr,
-		client:   &http.Client{Timeout: 6 * time.Second},
+		client: &http.Client{
+			Timeout: 6 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -107,7 +113,7 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/admin", http.StatusFound)
 			return
 		}
-		serveAdminLoginPage(w, "")
+		serveAdminLoginPage(w, http.StatusOK, "")
 	case http.MethodPost:
 		var username, password string
 		if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
@@ -122,7 +128,7 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 			username, password = body.Username, body.Password
 		} else {
 			if err := r.ParseForm(); err != nil {
-				serveAdminLoginPage(w, "表单解析失败")
+				serveAdminLoginPage(w, http.StatusBadRequest, "表单解析失败")
 				return
 			}
 			username = r.FormValue("username")
@@ -133,8 +139,7 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid admin username or password", http.StatusUnauthorized)
 				return
 			}
-			w.WriteHeader(http.StatusUnauthorized)
-			serveAdminLoginPage(w, "管理员账号或密码错误")
+			serveAdminLoginPage(w, http.StatusUnauthorized, "管理员账号或密码错误")
 			return
 		}
 		tok, exp, err := h.auth.IssueAdminToken(strings.TrimSpace(username))
@@ -316,12 +321,23 @@ func (h *Handler) handleUpsertProvider(w http.ResponseWriter, r *http.Request, p
 		}
 	}
 
+	cleanBaseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	cleanAPIKey := strings.TrimSpace(req.APIKey)
+	if cleanAPIKey == "" {
+		if existing, gErr := h.store.GetLLMProvider(r.Context(), providerID); gErr == nil && existing.APIKey != "" {
+			if !sameURLOrigin(cleanBaseURL, existing.BaseURL) {
+				http.Error(w, "changing baseUrl origin requires providing apiKey again", http.StatusBadRequest)
+				return
+			}
+		}
+	}
+
 	saved, err := h.store.UpsertLLMProvider(r.Context(), store.LLMProviderRecord{
 		ProviderID:     providerID,
 		DisplayName:    displayName,
 		Protocol:       req.Protocol,
-		BaseURL:        strings.TrimRight(strings.TrimSpace(req.BaseURL), "/"),
-		APIKey:         strings.TrimSpace(req.APIKey),
+		BaseURL:        cleanBaseURL,
+		APIKey:         cleanAPIKey,
 		Models:         cleanModels,
 		Enabled:        req.Enabled,
 		IsDefault:      req.IsDefault,
@@ -362,24 +378,12 @@ func (h *Handler) handleTestProvider(w http.ResponseWriter, r *http.Request, pro
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	probeURL := strings.TrimRight(prov.BaseURL, "/") + "/models"
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	req, probeURL, err := buildModelsProbeRequest(ctx, prov.Protocol, prov.BaseURL, prov.APIKey)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": err.Error()})
 		return
-	}
-	if prov.APIKey != "" {
-		switch prov.Protocol {
-		case "anthropic-messages":
-			req.Header.Set("x-api-key", prov.APIKey)
-			req.Header.Set("Authorization", "Bearer "+prov.APIKey)
-		case "google-generative-ai":
-			req.Header.Set("x-goog-api-key", prov.APIKey)
-		default:
-			req.Header.Set("Authorization", "Bearer "+prov.APIKey)
-		}
 	}
 	resp, err := h.client.Do(req)
 	if err != nil {
@@ -415,35 +419,28 @@ func (h *Handler) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	parsedURL, err := url.Parse(strings.TrimSpace(req.BaseURL))
+	baseURL := strings.TrimSpace(req.BaseURL)
+	parsedURL, err := url.Parse(baseURL)
 	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
 		http.Error(w, "baseUrl must be a valid http:// or https:// URL", http.StatusBadRequest)
 		return
 	}
 	apiKey := strings.TrimSpace(req.APIKey)
 	if apiKey == "" && strings.TrimSpace(req.ProviderID) != "" {
-		if existing, gErr := h.store.GetLLMProvider(r.Context(), strings.TrimSpace(req.ProviderID)); gErr == nil {
+		if existing, gErr := h.store.GetLLMProvider(r.Context(), strings.TrimSpace(req.ProviderID)); gErr == nil && existing.APIKey != "" {
+			if !sameURLOrigin(baseURL, existing.BaseURL) {
+				http.Error(w, "cannot reuse stored apiKey for a different baseUrl origin", http.StatusBadRequest)
+				return
+			}
 			apiKey = existing.APIKey
 		}
 	}
-	probeURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/") + "/models"
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	httpReq, probeURL, err := buildModelsProbeRequest(ctx, req.Protocol, baseURL, apiKey)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
-	}
-	if apiKey != "" {
-		switch req.Protocol {
-		case "anthropic-messages":
-			httpReq.Header.Set("x-api-key", apiKey)
-			httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-		case "google-generative-ai":
-			httpReq.Header.Set("x-goog-api-key", apiKey)
-		default:
-			httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-		}
 	}
 	resp, err := h.client.Do(httpReq)
 	if err != nil {
@@ -469,7 +466,7 @@ func (h *Handler) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 			OutputTokenLimit int    `json:"outputTokenLimit"`
 		} `json:"models"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
 		http.Error(w, "failed to parse upstream models JSON: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -543,6 +540,42 @@ func maskAPIKey(key string) string {
 		return "****"
 	}
 	return key[:3] + "****" + key[len(key)-4:]
+}
+
+func buildModelsProbeRequest(ctx context.Context, protocol, baseURL, apiKey string) (*http.Request, string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	probeURL := trimmed + "/models"
+	if protocol == "anthropic-messages" && !strings.HasSuffix(trimmed, "/v1") {
+		probeURL = trimmed + "/v1/models"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if protocol == "anthropic-messages" {
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
+	if apiKey != "" {
+		switch protocol {
+		case "anthropic-messages":
+			req.Header.Set("x-api-key", apiKey)
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		case "google-generative-ai":
+			req.Header.Set("x-goog-api-key", apiKey)
+		default:
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	return req, probeURL, nil
+}
+
+func sameURLOrigin(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

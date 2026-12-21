@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -112,11 +113,11 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	)
 	cmd := exec.Command(d.cfg.NodeBin, cmdArgs...)
 	cmd.Dir = defaultWorkspace
-	cmd.Env = append(os.Environ(),
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(filteredHostEnv(os.Environ()),
 		"HOME="+spec.VolumePath,
 		"DSH_HOME="+dshHome,
 		"DSH_CLOUD_SECRET_FILE="+secretFile,
-		"DSH_CLOUD_GUEST_ENTRY="+filepath.Join(cloudRoot, "guest-plugin", "lib", "index.js"),
 		"DEEPSEEK_API_KEY="+spec.LLMVirtualToken,
 		"DEEPSEEK_BASE_URL="+spec.LLMProxyBaseURL,
 	)
@@ -153,7 +154,8 @@ func (d *LocalProcessDriver) Stop(_ context.Context, tenantID string, runtimeID 
 	if !ok || cmd.Process == nil {
 		return nil
 	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
+	pid := cmd.Process.Pid
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		d.mu.Lock()
@@ -164,8 +166,29 @@ func (d *LocalProcessDriver) Stop(_ context.Context, tenantID string, runtimeID 
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	_ = cmd.Process.Kill()
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	return nil
+}
+
+// filteredHostEnv strips control-plane secrets and overrides before inheriting host environment variables.
+func filteredHostEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		if strings.HasPrefix(upper, "DSH_CLOUD_") ||
+			upper == "DEEPSEEK_API_KEY" ||
+			upper == "DEEPSEEK_BASE_URL" ||
+			upper == "HOME" ||
+			upper == "DSH_HOME" {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 // ListManaged returns no externally persisted local processes across daemon restarts.

@@ -68,13 +68,15 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 
 	llmPatchContainerPath := ""
 	if spec.LLMPatchFile != "" {
-		patchBytes, err := os.ReadFile(spec.LLMPatchFile)
-		if err != nil {
-			return nil, fmt.Errorf("podman: read llm patch file: %w", err)
-		}
 		patchDest := filepath.Join(secretDir, "cloud-llm.patch.yml")
-		if err := os.WriteFile(patchDest, patchBytes, 0o600); err != nil {
-			return nil, fmt.Errorf("podman: write llm patch file: %w", err)
+		if filepath.Clean(spec.LLMPatchFile) != filepath.Clean(patchDest) {
+			patchBytes, err := os.ReadFile(spec.LLMPatchFile)
+			if err != nil {
+				return nil, fmt.Errorf("podman: read llm patch file: %w", err)
+			}
+			if err := os.WriteFile(patchDest, patchBytes, 0o600); err != nil {
+				return nil, fmt.Errorf("podman: write llm patch file: %w", err)
+			}
 		}
 		llmPatchContainerPath = "/run/dsh-cloud/cloud-llm.patch.yml"
 	}
@@ -166,7 +168,7 @@ func (d *PodmanDriver) Stop(ctx context.Context, tenantID string, runtimeID stri
 	}
 	err := d.runPodman(ctx, "stop", "--time", strconv.Itoa(sec), target)
 	_ = os.Remove(filepath.Join(d.cfg.DataDir, "runtime-secrets", tenantID, "gateway-secret"))
-	if err != nil && !strings.Contains(err.Error(), "no such container") {
+	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such container") {
 		return fmt.Errorf("podman: stop %s: %w", target, err)
 	}
 	return nil

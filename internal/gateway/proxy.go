@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bufio"
 	"context"
 	"io"
 	"net/http"
@@ -142,11 +141,11 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 			out.URL.RawQuery = r.URL.RawQuery
 			// Preserve browser-facing Host so DSH Connection trustedHosts validation passes.
 			out.Host = r.Host
-			scrubClientCloudHeaders(out.Header)
-			out.Header.Set(orchestrator.GatewaySecretHeader, inst.GatewaySecret)
+			prepareUpstreamHeaders(out.Header, inst.GatewaySecret)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			rewriteSetCookies(resp.Header, prefix, p.isPublicHTTPS)
+			rewriteLocationHeader(resp.Header, prefix)
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
@@ -180,8 +179,7 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID,
 	outReq.URL.RawPath = ""
 	outReq.RequestURI = ""
 	outReq.Host = r.Host
-	scrubClientCloudHeaders(outReq.Header)
-	outReq.Header.Set(orchestrator.GatewaySecretHeader, inst.GatewaySecret)
+	prepareUpstreamHeaders(outReq.Header, inst.GatewaySecret)
 
 	if err := outReq.Write(upstreamConn); err != nil {
 		return
@@ -200,7 +198,7 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID,
 		done <- struct{}{}
 	}()
 	go func() {
-		copyWithTouch(clientConn, bufio.NewReader(upstreamConn), func() { p.manager.TouchTraffic(tenantID) })
+		copyWithTouch(clientConn, upstreamConn, func() { p.manager.TouchTraffic(tenantID) })
 		done <- struct{}{}
 	}()
 	<-done
@@ -226,12 +224,56 @@ func copyWithTouch(dst io.Writer, src io.Reader, touch func()) {
 	}
 }
 
-func scrubClientCloudHeaders(h http.Header) {
+// prepareUpstreamHeaders removes spoofed x-dsh-cloud-* headers and outer gateway credentials
+// (Authorization and platform session cookies) before injecting the per-boot gateway secret.
+func prepareUpstreamHeaders(h http.Header, gatewaySecret string) {
 	for k := range h {
 		if strings.HasPrefix(strings.ToLower(k), "x-dsh-cloud-") {
 			h.Del(k)
 		}
 	}
+	h.Del("Authorization")
+	stripCloudCookies(h)
+	h.Set(orchestrator.GatewaySecretHeader, gatewaySecret)
+}
+
+func stripCloudCookies(h http.Header) {
+	rawCookies := h.Values("Cookie")
+	if len(rawCookies) == 0 {
+		return
+	}
+	h.Del("Cookie")
+	kept := make([]string, 0, len(rawCookies))
+	for _, headerVal := range rawCookies {
+		for _, part := range strings.Split(headerVal, ";") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			name, _, _ := strings.Cut(trimmed, "=")
+			name = strings.TrimSpace(name)
+			if name == auth.SessionCookieName || name == auth.AdminCookieName {
+				continue
+			}
+			kept = append(kept, trimmed)
+		}
+	}
+	if len(kept) > 0 {
+		h.Set("Cookie", strings.Join(kept, "; "))
+	}
+}
+
+// rewriteLocationHeader scopes root-relative upstream redirects inside /u/<tenant>/.
+func rewriteLocationHeader(h http.Header, tenantPrefix string) {
+	loc := strings.TrimSpace(h.Get("Location"))
+	if loc == "" || !strings.HasPrefix(loc, "/") || strings.HasPrefix(loc, "//") {
+		return
+	}
+	trimmedPrefix := strings.TrimRight(tenantPrefix, "/")
+	if loc == trimmedPrefix || strings.HasPrefix(loc, tenantPrefix) {
+		return
+	}
+	h.Set("Location", trimmedPrefix+loc)
 }
 
 // rewriteSetCookies scopes any upstream Path=/ cookie to /u/<tenant>/ and adds Secure on HTTPS.

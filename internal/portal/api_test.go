@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,5 +105,26 @@ func TestDesktopDshHomeExportImportAndTraversalRejection(t *testing.T) {
 	mux.ServeHTTP(recEvil, reqEvil)
 	if recEvil.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for path traversal archive, got %d", recEvil.Code)
+	}
+
+	// Backup directory from successful import must be cleaned up automatically.
+	entries, err := os.ReadDir(vol)
+	if err != nil {
+		t.Fatalf("ReadDir(vol): %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".dsh.bak.") {
+			t.Fatalf("expected backup dir %q to be cleaned up after import", e.Name())
+		}
+	}
+
+	// Cross-site browser requests to state-changing export/stop endpoints must be rejected with 403.
+	recCSRF := httptest.NewRecorder()
+	reqCSRF := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/dsh-home/export?force=1", nil)
+	reqCSRF.Header.Set("Authorization", "Bearer "+tok)
+	reqCSRF.Header.Set("Sec-Fetch-Site", "cross-site")
+	mux.ServeHTTP(recCSRF, reqCSRF)
+	if recCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site export request, got %d", recCSRF.Code)
 	}
 }

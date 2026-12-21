@@ -27,6 +27,7 @@ type fakeDriver struct {
 	activeTasks  atomic.Bool
 	nextSched    atomic.Value // string
 	failStart    atomic.Bool
+	onStart      func()
 	onProbe      func()
 	onStop       func()
 	servers      map[string]*httptest.Server
@@ -44,6 +45,9 @@ func (d *fakeDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (
 
 func (d *fakeDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.InstanceHandle, error) {
 	d.startCount.Add(1)
+	if d.onStart != nil {
+		d.onStart()
+	}
 	if d.failStart.Load() {
 		return nil, context.DeadlineExceeded
 	}
@@ -288,5 +292,159 @@ func TestStopBarrierPreventsOverlappingStartAndMidProbeTrafficAbortsReap(t *test
 	}
 	if bobStatus.LastError == "" {
 		t.Fatal("expected LastError to be populated after failed boot")
+	}
+}
+
+func TestWithQuiescedTenantWaitsForInFlightBootAndStatusNoRace(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.BootTimeout = 5 * time.Second
+	_ = cfg.Validate()
+
+	st, err := store.Open(filepath.Join(dir, "quiesce.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	proxy, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+
+	bootEntered := make(chan struct{})
+	bootRelease := make(chan struct{})
+	var hookOnce atomic.Bool
+	hookOnce.Store(true)
+	drv := &fakeDriver{
+		dataDir: dir,
+		onStart: func() {
+			if hookOnce.CompareAndSwap(true, false) {
+				close(bootEntered)
+				<-bootRelease
+			}
+		},
+	}
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	defer mgr.Shutdown(context.Background())
+
+	// Launch a cold start that pauses inside driver.Start.
+	bootDone := make(chan error, 1)
+	go func() {
+		_, err := mgr.EnsureRunning(context.Background(), "alice")
+		bootDone <- err
+	}()
+	<-bootEntered
+
+	// Concurrently invoke WithQuiescedTenant: fn must NOT run until boot completes AND instance is stopped.
+	fnRanWhileRunning := atomic.Bool{}
+	fnExecuted := make(chan struct{})
+	quiesceDone := make(chan error, 1)
+	go func() {
+		quiesceDone <- mgr.WithQuiescedTenant(context.Background(), "alice", true, func(_ string) error {
+			if _, running := mgr.GetRunning("alice"); running {
+				fnRanWhileRunning.Store(true)
+			}
+			close(fnExecuted)
+			return nil
+		})
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-fnExecuted:
+		t.Fatal("WithQuiescedTenant ran fn while cold start was still in flight")
+	default:
+	}
+
+	close(bootRelease)
+	if err := <-bootDone; err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	if err := <-quiesceDone; err != nil {
+		t.Fatalf("WithQuiescedTenant: %v", err)
+	}
+	if fnRanWhileRunning.Load() {
+		t.Fatal("WithQuiescedTenant executed fn while tenant was still running")
+	}
+	if _, running := mgr.GetRunning("alice"); running {
+		t.Fatal("expected tenant to be stopped after WithQuiescedTenant")
+	}
+
+	// Verify concurrent Status() and TouchTraffic() have no data race under -race.
+	if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				mgr.TouchTraffic("alice")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_, _ = mgr.Status(context.Background(), "alice")
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+type namedDriverStub struct {
+	fakeDriver
+	name string
+}
+
+func (d *namedDriverStub) Name() string { return d.name }
+
+func TestLocalDriverLLMProxyHostAndSchedulePreservedOnBootFailure(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.LLMProxyListenAddr = "127.0.0.1:18091"
+	cfg.BootTimeout = 2 * time.Second
+	_ = cfg.Validate()
+
+	st, err := store.Open(filepath.Join(dir, "local.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	proxy, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+
+	localDrv := &namedDriverStub{fakeDriver: fakeDriver{dataDir: dir}, name: "local"}
+	localMgr := NewManager(cfg, st, localDrv, proxy, nil)
+	if got := localMgr.resolveLLMProxyHost(); got != "127.0.0.1" {
+		t.Fatalf("expected local driver LLM proxy host 127.0.0.1, got %q", got)
+	}
+
+	podmanDrv := &namedDriverStub{fakeDriver: fakeDriver{dataDir: dir}, name: "podman"}
+	podmanMgr := NewManager(cfg, st, podmanDrv, proxy, nil)
+	if got := podmanMgr.resolveLLMProxyHost(); got != config.DefaultLLMProxyContainerHost {
+		t.Fatalf("expected podman driver LLM proxy host %q, got %q", config.DefaultLLMProxyContainerHost, got)
+	}
+
+	// Seed a tenant with next_scheduled_at and fail a boot; next_scheduled_at must NOT be wiped.
+	sched := time.Now().UTC().Add(time.Minute).Truncate(time.Second)
+	_, _ = st.EnsureTenant(context.Background(), store.TenantRecord{
+		TenantID: "carol", NodeID: "n1", Driver: "local", VolumePath: filepath.Join(dir, "tenants", "carol", "home"),
+	})
+	_ = st.UpdateInstance(context.Background(), store.InstanceRecord{
+		TenantID:        "carol",
+		State:           store.StateStopped,
+		LastTrafficAt:   time.Now().UTC(),
+		NextScheduledAt: &sched,
+	})
+	localDrv.failStart.Store(true)
+	if _, err := localMgr.EnsureRunning(context.Background(), "carol"); err == nil {
+		t.Fatal("expected carol boot to fail")
+	}
+	rec, err := st.GetInstance(context.Background(), "carol")
+	if err != nil {
+		t.Fatalf("GetInstance: %v", err)
+	}
+	if rec.NextScheduledAt == nil || !rec.NextScheduledAt.Equal(sched) {
+		t.Fatalf("expected failed boot to preserve nextScheduledAt=%v, got %v", sched, rec.NextScheduledAt)
 	}
 }

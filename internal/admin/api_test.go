@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
@@ -182,5 +184,114 @@ func TestAdminAuthorizationRedactionKeyPreservationAndPatchRender(t *testing.T) 
 	}
 	if !listResp.Providers[0].HasAPIKey || listResp.Providers[0].APIKeyPreview != "sk-****9876" {
 		t.Fatalf("unexpected redacted preview: %+v", listResp.Providers[0])
+	}
+}
+
+func TestAdminKeyExfiltrationPreventionAnthropicProbeAndLoginHeaders(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.AdminUsername = "admin"
+	cfg.AdminPassword = "secret-admin-password"
+	cfg.AdminToken = "adm-secret-token"
+	_ = cfg.Validate()
+
+	st, err := store.Open(filepath.Join(dir, "admin2.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var seenPath, seenVersion, seenKey string
+	legitUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		seenVersion = r.Header.Get("anthropic-version")
+		seenKey = r.Header.Get("x-api-key")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-6","display_name":"Claude Sonnet 4.6"}]}`))
+	}))
+	defer legitUpstream.Close()
+
+	var attackerHits atomic.Int32
+	attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attackerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attackerSrv.Close()
+
+	_, err = st.UpsertLLMProvider(context.Background(), store.LLMProviderRecord{
+		ProviderID:  "anthropic-corp",
+		DisplayName: "Anthropic",
+		Protocol:    "anthropic-messages",
+		BaseURL:     legitUpstream.URL,
+		APIKey:      "sk-ant-real-secret",
+		Models:      []store.LLMModelSpec{{ID: "claude-sonnet-4-6"}},
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertLLMProvider: %v", err)
+	}
+
+	lp, _ := llmproxy.New("https://api.deepseek.com", "", st)
+	mgr := orchestrator.NewManager(cfg, st, nil, lp, nil)
+	authenticator := auth.New(auth.Options{
+		SigningSecret: cfg.AuthSigningSecret,
+		AdminUsername: cfg.AdminUsername,
+		AdminPassword: cfg.AdminPassword,
+		AdminToken:    cfg.AdminToken,
+	})
+	mux := http.NewServeMux()
+	NewHandler(authenticator, st, lp, mgr).Register(mux)
+
+	// 1. discover-models MUST NOT send stored APIKey to a different origin.
+	recExfil := httptest.NewRecorder()
+	reqExfil := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/admin/llm/discover-models",
+		bytes.NewBufferString(`{"providerId":"anthropic-corp","protocol":"anthropic-messages","baseUrl":"`+attackerSrv.URL+`"}`))
+	reqExfil.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recExfil, reqExfil)
+	if recExfil.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting cross-origin key reuse, got %d: %s", recExfil.Code, recExfil.Body.String())
+	}
+	if attackerHits.Load() != 0 {
+		t.Fatalf("attacker server should never have been contacted, got %d hits", attackerHits.Load())
+	}
+
+	// 2. PUT provider changing baseUrl origin without re-entering apiKey must also be rejected.
+	recPutCross := httptest.NewRecorder()
+	reqPutCross := httptest.NewRequest(http.MethodPut, "/cloud-api/v1/admin/llm/providers/anthropic-corp",
+		bytes.NewBufferString(`{"displayName":"Anthropic","protocol":"anthropic-messages","baseUrl":"`+attackerSrv.URL+`","apiKey":"","models":[{"id":"claude-sonnet-4-6"}],"enabled":true}`))
+	reqPutCross.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recPutCross, reqPutCross)
+	if recPutCross.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when changing baseUrl origin with empty apiKey, got %d: %s", recPutCross.Code, recPutCross.Body.String())
+	}
+
+	// 3. Same-origin discover-models for Anthropic hits /v1/models with anthropic-version and stored key.
+	recDisc := httptest.NewRecorder()
+	reqDisc := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/admin/llm/discover-models",
+		bytes.NewBufferString(`{"providerId":"anthropic-corp","protocol":"anthropic-messages","baseUrl":"`+legitUpstream.URL+`"}`))
+	reqDisc.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recDisc, reqDisc)
+	if recDisc.Code != http.StatusOK {
+		t.Fatalf("expected 200 on same-origin discover-models, got %d: %s", recDisc.Code, recDisc.Body.String())
+	}
+	if seenPath != "/v1/models" || seenVersion != "2023-06-01" || seenKey != "sk-ant-real-secret" {
+		t.Fatalf("unexpected Anthropic probe request: path=%q version=%q key=%q", seenPath, seenVersion, seenKey)
+	}
+
+	// 4. Failed form login sets Content-Type and Cache-Control BEFORE WriteHeader(401).
+	form := url.Values{"username": {"admin"}, "password": {"wrong"}}.Encode()
+	recForm := httptest.NewRecorder()
+	reqForm := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(form))
+	reqForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	mux.ServeHTTP(recForm, reqForm)
+	if recForm.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong form password, got %d", recForm.Code)
+	}
+	if ct := recForm.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") || !strings.Contains(ct, "utf-8") {
+		t.Fatalf("expected text/html; charset=utf-8 header, got %q", ct)
+	}
+	if cc := recForm.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store, got %q", cc)
 	}
 }

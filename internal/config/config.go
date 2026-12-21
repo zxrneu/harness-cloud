@@ -13,6 +13,9 @@ import (
 	"time"
 )
 
+// DefaultLLMProxyContainerHost is the default hostname containers use to reach the host LLM proxy.
+const DefaultLLMProxyContainerHost = "host.containers.internal"
+
 // Config holds validated runtime configuration for one dsh-cloud node.
 type Config struct {
 	ListenAddr            string
@@ -63,7 +66,7 @@ func Default() Config {
 	return Config{
 		ListenAddr:            envOr("DSH_CLOUD_LISTEN", "127.0.0.1:8090"),
 		LLMProxyListenAddr:    envOr("DSH_CLOUD_LLM_PROXY_LISTEN", "127.0.0.1:18091"),
-		LLMProxyContainerHost: envOr("DSH_CLOUD_LLM_PROXY_CONTAINER_HOST", "host.containers.internal"),
+		LLMProxyContainerHost: envOr("DSH_CLOUD_LLM_PROXY_CONTAINER_HOST", DefaultLLMProxyContainerHost),
 		PublicBaseURL:         envOr("DSH_CLOUD_PUBLIC_URL", "http://127.0.0.1:8090"),
 		DataDir:               envOr("DSH_CLOUD_DATA_DIR", defaultDataDir),
 		NodeID:                envOr("DSH_CLOUD_NODE_ID", "node-local-1"),

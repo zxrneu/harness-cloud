@@ -14,9 +14,10 @@ func serveAdminPage(w http.ResponseWriter, adminUser string) {
 	_, _ = fmt.Fprintf(w, adminPageHTML, safeUser)
 }
 
-func serveAdminLoginPage(w http.ResponseWriter, errMsg string) {
+func serveAdminLoginPage(w http.ResponseWriter, status int, errMsg string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
 	errBlock := ""
 	if errMsg != "" {
 		errBlock = `<div class="err">` + html.EscapeString(errMsg) + `</div>`
@@ -380,8 +381,10 @@ const adminPageHTML = `<!doctype html>
         if (minput) {
           var set = new Set(m.input);
           if (ev.target.checked) set.add(minput); else set.delete(minput);
-          if (set.size === 0) { set.add('text'); ev.target.checked = true; }
+          var forcedDefault = false;
+          if (set.size === 0) { set.add('text'); forcedDefault = true; }
           m.input = Array.from(set);
+          if (forcedDefault) renderModelsEditor();
           return;
         }
         if (ev.target.getAttribute('data-mfield') === 'reasoningEnabled') {
@@ -595,7 +598,7 @@ const adminPageHTML = `<!doctype html>
         } else if (action === 'test') {
           showToast('正在测试 ' + id + ' 连通性…', true);
           fetch('/cloud-api/v1/admin/llm/providers/' + encodeURIComponent(id) + '/test', { method: 'POST' })
-            .then(function (r) { return r.json(); })
+            .then(function (r) { if (!r.ok) return r.text().then(function (t) { throw new Error(t); }); return r.json(); })
             .then(function (res) { showToast('[' + id + '] ' + res.message, Boolean(res.ok)); })
             .catch(function (err) { showToast('测试失败：' + err.message, false); });
         } else if (action === 'delete') {

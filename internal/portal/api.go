@@ -69,6 +69,10 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if auth.IsCrossSiteRequest(r) {
+		http.Error(w, "cross-site request rejected", http.StatusForbidden)
+		return
+	}
 	principal, err := h.auth.AuthenticateRequest(r)
 	if err != nil {
 		http.Error(w, "authentication required", http.StatusUnauthorized)
@@ -85,6 +89,10 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if auth.IsCrossSiteRequest(r) {
+		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
 	principal, err := h.auth.AuthenticateRequest(r)
@@ -108,6 +116,10 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if auth.IsCrossSiteRequest(r) {
+		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
 	principal, err := h.auth.AuthenticateRequest(r)
@@ -136,6 +148,10 @@ func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if auth.IsCrossSiteRequest(r) {
+		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
 	principal, err := h.auth.AuthenticateRequest(r)
@@ -171,6 +187,10 @@ func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if auth.IsCrossSiteRequest(r) {
+		http.Error(w, "cross-site request rejected", http.StatusForbidden)
+		return
+	}
 	principal, err := h.auth.AuthenticateRequest(r)
 	if err != nil {
 		http.Error(w, "authentication required", http.StatusUnauthorized)
@@ -199,13 +219,13 @@ func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request) {
 
 var errInvalidArchive = errors.New("invalid archive")
 
+const maxImportEntries = 50000
+
 func archiveDshHome(dshHome string, dst io.Writer) error {
 	gz := gzip.NewWriter(dst)
-	defer gz.Close()
 	tw := tar.NewWriter(gz)
-	defer tw.Close()
 
-	return filepath.Walk(dshHome, func(path string, info os.FileInfo, walkErr error) error {
+	walkErr := filepath.Walk(dshHome, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -244,6 +264,16 @@ func archiveDshHome(dshHome string, dst io.Writer) error {
 		_, err = io.Copy(tw, f)
 		return err
 	})
+	if walkErr != nil {
+		_ = tw.Close()
+		_ = gz.Close()
+		return walkErr
+	}
+	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		return err
+	}
+	return gz.Close()
 }
 
 func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBytes int64) error {
@@ -266,6 +296,7 @@ func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBy
 
 	tr := tar.NewReader(gz)
 	var totalBytes int64
+	entryCount := 0
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -273,6 +304,10 @@ func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBy
 		}
 		if err != nil {
 			return fmt.Errorf("%w: invalid tar stream: %v", errInvalidArchive, err)
+		}
+		entryCount++
+		if entryCount > maxImportEntries {
+			return fmt.Errorf("%w: archive exceeds maximum entry count (%d)", errInvalidArchive, maxImportEntries)
 		}
 		// Reject symlinks, hardlinks, and device nodes to prevent container escape.
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeDir {
@@ -321,19 +356,24 @@ func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBy
 
 	liveDir := filepath.Join(volumePath, ".dsh")
 	backupDir := filepath.Join(volumePath, fmt.Sprintf(".dsh.bak.%d", time.Now().UTC().UnixNano()))
+	hadBackup := false
 	if _, err := os.Stat(liveDir); err == nil {
 		if err := os.Rename(liveDir, backupDir); err != nil {
 			return fmt.Errorf("backup existing .dsh: %w", err)
 		}
+		hadBackup = true
 	}
 	if err := os.Rename(stageDir, liveDir); err != nil {
 		// Best-effort rollback of previous .dsh on swap failure.
-		if _, statErr := os.Stat(backupDir); statErr == nil {
+		if hadBackup {
 			_ = os.Rename(backupDir, liveDir)
 		}
 		return fmt.Errorf("activate imported .dsh: %w", err)
 	}
 	success = true
+	if hadBackup {
+		_ = os.RemoveAll(backupDir)
+	}
 	return nil
 }
 

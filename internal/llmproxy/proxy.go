@@ -1,6 +1,7 @@
 package llmproxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -10,8 +11,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -63,6 +62,7 @@ func New(upstreamBaseURL, masterAPIKey string, st *store.Store) (*Proxy, error) 
 	rp.Director = func(req *http.Request) {
 		origDirector(req)
 		req.Host = parsed.Host
+		req.Header.Del("Accept-Encoding")
 		scrubAuthHeaders(req)
 		if p.masterAPIKey != "" {
 			req.Header.Set("Authorization", "Bearer "+p.masterAPIKey)
@@ -94,16 +94,18 @@ func (p *Proxy) ReloadProviders(ctx context.Context) error {
 }
 
 // IssueVirtualToken mints a fresh per-boot virtual token for tenantID, revoking any prior token.
+// When ttl <= 0, the token remains valid until explicitly revoked via RevokeTenant.
 func (p *Proxy) IssueVirtualToken(tenantID string, ttl time.Duration) (string, error) {
-	if ttl <= 0 {
-		ttl = 24 * time.Hour
-	}
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", fmt.Errorf("llmproxy: generate virtual token: %w", err)
 	}
 	token := "dsh_vt_" + base64.RawURLEncoding.EncodeToString(raw)
 	now := time.Now().UTC()
+	var expiresAt time.Time
+	if ttl > 0 {
+		expiresAt = now.Add(ttl)
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -114,7 +116,7 @@ func (p *Proxy) IssueVirtualToken(tenantID string, ttl time.Duration) (string, e
 		TenantID:  tenantID,
 		Token:     token,
 		IssuedAt:  now,
-		ExpiresAt: now.Add(ttl),
+		ExpiresAt: expiresAt,
 	}
 	p.byTenant[tenantID] = token
 	return token, nil
@@ -207,6 +209,7 @@ func (p *Proxy) serveManagedProvider(w http.ResponseWriter, r *http.Request, ten
 			req.URL.Path = joinURLPath(target.Path, suffix)
 			req.URL.RawPath = ""
 			req.Host = target.Host
+			req.Header.Del("Accept-Encoding")
 			scrubAuthHeaders(req)
 			applyProtocolAuth(req, prov.Protocol, prov.APIKey)
 		},
@@ -283,17 +286,39 @@ func joinURLPath(basePath, suffix string) string {
 	return b + "/" + s
 }
 
-var (
-	reTotalTokens  = regexp.MustCompile(`"total_tokens"\s*:\s*(\d+)`)
-	reInputTokens  = regexp.MustCompile(`"input_tokens"\s*:\s*(\d+)`)
-	reOutputTokens = regexp.MustCompile(`"output_tokens"\s*:\s*(\d+)`)
-)
+type usageBlock struct {
+	TotalTokens      int64 `json:"total_tokens"`
+	InputTokens      int64 `json:"input_tokens"`
+	OutputTokens     int64 `json:"output_tokens"`
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+}
 
-// usageTapResponseWriter streams bytes immediately to the client while retaining a small tail window
-// to extract token usage from OpenAI or Messages API JSON/SSE payloads.
+type geminiUsageMetadata struct {
+	TotalTokenCount      int64 `json:"totalTokenCount"`
+	PromptTokenCount     int64 `json:"promptTokenCount"`
+	CandidatesTokenCount int64 `json:"candidatesTokenCount"`
+}
+
+type usageEnvelope struct {
+	Usage   *usageBlock `json:"usage"`
+	Message *struct {
+		Usage *usageBlock `json:"usage"`
+	} `json:"message"`
+	Response *struct {
+		Usage *usageBlock `json:"usage"`
+	} `json:"response"`
+	UsageMetadata *geminiUsageMetadata `json:"usageMetadata"`
+}
+
+// usageTapResponseWriter streams bytes immediately to the client while extracting structured token
+// usage from OpenAI, Anthropic Messages, or Gemini JSON/SSE payloads without matching assistant prose.
 type usageTapResponseWriter struct {
 	http.ResponseWriter
-	tail      []byte
+	sseMode   bool
+	lineBuf   []byte
+	jsonBuf   []byte
+	jsonLimit bool
 	maxTotal  int64
 	maxInput  int64
 	maxOutput int64
@@ -314,40 +339,122 @@ func (w *usageTapResponseWriter) Flush() {
 }
 
 func (w *usageTapResponseWriter) observeChunk(chunk []byte) {
-	const maxWindow = 8192
-	w.tail = append(w.tail, chunk...)
-	if len(w.tail) > maxWindow {
-		w.tail = w.tail[len(w.tail)-maxWindow:]
+	const (
+		maxSSELineBytes  = 256 * 1024
+		maxJSONBodyBytes = 2 * 1024 * 1024
+	)
+
+	if !w.sseMode {
+		ct := strings.ToLower(w.Header().Get("Content-Type"))
+		if strings.Contains(ct, "text/event-stream") || bytes.HasPrefix(bytes.TrimSpace(chunk), []byte("event:")) || bytes.HasPrefix(bytes.TrimSpace(chunk), []byte("data:")) {
+			w.sseMode = true
+			if len(w.jsonBuf) > 0 {
+				w.lineBuf = append(w.lineBuf, w.jsonBuf...)
+				w.jsonBuf = nil
+			}
+		}
 	}
-	if v := maxCapturedInt64(reTotalTokens, w.tail); v > w.maxTotal {
-		w.maxTotal = v
+
+	if w.sseMode {
+		w.lineBuf = append(w.lineBuf, chunk...)
+		for {
+			idx := bytes.IndexByte(w.lineBuf, '\n')
+			if idx < 0 {
+				if len(w.lineBuf) > maxSSELineBytes {
+					w.lineBuf = nil
+				}
+				return
+			}
+			line := bytes.TrimSpace(w.lineBuf[:idx])
+			w.lineBuf = w.lineBuf[idx+1:]
+			w.parseSSELine(line)
+		}
 	}
-	if v := maxCapturedInt64(reInputTokens, w.tail); v > w.maxInput {
-		w.maxInput = v
+
+	if !w.jsonLimit {
+		if len(w.jsonBuf)+len(chunk) <= maxJSONBodyBytes {
+			w.jsonBuf = append(w.jsonBuf, chunk...)
+		} else {
+			w.jsonBuf = nil
+			w.jsonLimit = true
+		}
 	}
-	if v := maxCapturedInt64(reOutputTokens, w.tail); v > w.maxOutput {
-		w.maxOutput = v
+}
+
+func (w *usageTapResponseWriter) parseSSELine(line []byte) {
+	if !bytes.HasPrefix(line, []byte("data:")) {
+		return
+	}
+	payload := bytes.TrimSpace(line[len("data:"):])
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) || payload[0] != '{' {
+		return
+	}
+	w.parseUsageJSON(payload)
+}
+
+func (w *usageTapResponseWriter) parseUsageJSON(payload []byte) {
+	var env usageEnvelope
+	if err := json.Unmarshal(payload, &env); err != nil {
+		return
+	}
+	w.recordUsageBlock(env.Usage)
+	if env.Message != nil {
+		w.recordUsageBlock(env.Message.Usage)
+	}
+	if env.Response != nil {
+		w.recordUsageBlock(env.Response.Usage)
+	}
+	if env.UsageMetadata != nil {
+		if env.UsageMetadata.TotalTokenCount > w.maxTotal {
+			w.maxTotal = env.UsageMetadata.TotalTokenCount
+		}
+		if env.UsageMetadata.PromptTokenCount > w.maxInput {
+			w.maxInput = env.UsageMetadata.PromptTokenCount
+		}
+		if env.UsageMetadata.CandidatesTokenCount > w.maxOutput {
+			w.maxOutput = env.UsageMetadata.CandidatesTokenCount
+		}
+	}
+}
+
+func (w *usageTapResponseWriter) recordUsageBlock(u *usageBlock) {
+	if u == nil {
+		return
+	}
+	if u.TotalTokens > w.maxTotal {
+		w.maxTotal = u.TotalTokens
+	}
+	in := u.InputTokens
+	if u.PromptTokens > in {
+		in = u.PromptTokens
+	}
+	if in > w.maxInput {
+		w.maxInput = in
+	}
+	out := u.OutputTokens
+	if u.CompletionTokens > out {
+		out = u.CompletionTokens
+	}
+	if out > w.maxOutput {
+		w.maxOutput = out
 	}
 }
 
 func (w *usageTapResponseWriter) observedTokens() int64 {
+	if w.sseMode && len(w.lineBuf) > 0 {
+		w.parseSSELine(bytes.TrimSpace(w.lineBuf))
+		w.lineBuf = nil
+	} else if len(w.jsonBuf) > 0 {
+		trimmed := bytes.TrimSpace(w.jsonBuf)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			w.parseUsageJSON(trimmed)
+		}
+		w.jsonBuf = nil
+	}
 	if w.maxTotal > 0 {
 		return w.maxTotal
 	}
 	return w.maxInput + w.maxOutput
-}
-
-func maxCapturedInt64(re *regexp.Regexp, data []byte) int64 {
-	var best int64
-	for _, m := range re.FindAllSubmatch(data, -1) {
-		if len(m) < 2 {
-			continue
-		}
-		if v, err := strconv.ParseInt(string(m[1]), 10, 64); err == nil && v > best {
-			best = v
-		}
-	}
-	return best
 }
 
 // RecordUsage increments durable token accounting for tenantID.
@@ -367,7 +474,7 @@ func (p *Proxy) verifyToken(candidate string) (TokenRecord, bool) {
 	defer p.mu.RUnlock()
 	for tok, rec := range p.byToken {
 		if len(tok) == len(candidate) && subtle.ConstantTimeCompare([]byte(tok), []byte(candidate)) == 1 {
-			if now.After(rec.ExpiresAt) {
+			if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
 				return TokenRecord{}, false
 			}
 			return rec, true
