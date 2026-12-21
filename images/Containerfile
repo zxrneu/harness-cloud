@@ -1,0 +1,74 @@
+# Shared OCI image for dsh-cloud guest instances (Podman & Firecracker rootfs export).
+# Runs unmodified standard `dsh --profile web --no-open` overlaid with `@deepseek-ai/dsh-cloud-guest`.
+
+FROM node:24-bookworm-slim AS base
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+# System tools, inner sandbox (bwrap + Landlock support), Office conversion, and Python runtime.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash \
+      bubblewrap \
+      ca-certificates \
+      curl \
+      git \
+      libreoffice-calc \
+      libreoffice-core \
+      libreoffice-impress \
+      libreoffice-writer \
+      python3 \
+      python3-venv \
+      ripgrep \
+      tmux \
+      zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+# Desktop-equivalent Python scientific & Office authoring libraries (mirrors dsh-primary-runtime).
+RUN python3 -m venv /opt/dsh-python \
+    && /opt/dsh-python/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/dsh-python/bin/pip install --no-cache-dir \
+      numpy \
+      pandas \
+      python-docx \
+      python-pptx \
+      openpyxl \
+      Pillow \
+      lxml \
+      XlsxWriter
+
+ENV PATH="/opt/dsh-python/bin:${PATH}"
+
+# Unprivileged tenant user (uid 1000 matches rootless Podman --userns=keep-id:uid=1000,gid=1000).
+RUN userdel -r node 2>/dev/null || true \
+    && groupadd --gid 1000 dsh \
+    && useradd --uid 1000 --gid 1000 --home-dir /home/dsh --create-home --shell /bin/bash dsh \
+    && mkdir -p /opt/dsh /run/dsh-cloud \
+    && chown -R 1000:1000 /home/dsh /run/dsh-cloud
+
+WORKDIR /opt/dsh
+
+# Copy pre-built workspace runtime from repository build context (`pnpm run build` first).
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY node_modules ./node_modules
+COPY vendor ./vendor
+COPY native ./native
+COPY packages ./packages
+COPY apps/cli ./apps/cli
+COPY apps/web/package.json ./apps/web/package.json
+COPY apps/web/dist ./apps/web/dist
+COPY --from=dsh_cloud images/entrypoint.sh /usr/local/bin/dsh-cloud-entrypoint
+COPY --from=dsh_cloud images/cloud-guest.patch.yml /opt/dsh-cloud/images/cloud-guest.patch.yml
+COPY --from=dsh_cloud guest-plugin /opt/dsh-cloud/guest-plugin
+
+RUN chmod 0755 /usr/local/bin/dsh-cloud-entrypoint
+
+USER 1000:1000
+ENV HOME=/home/dsh \
+    DSH_HOME=/home/dsh/.dsh \
+    DSH_CLOUD_ROOT=/opt/dsh-cloud \
+    DSH_CLOUD_PATCH=/opt/dsh-cloud/images/cloud-guest.patch.yml
+
+EXPOSE 3080
+ENTRYPOINT ["/usr/local/bin/dsh-cloud-entrypoint"]

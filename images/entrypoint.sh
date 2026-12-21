@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Standard DSH cloud guest entrypoint.
+# Initializes the per-tenant persistent /home/dsh layout on first boot, then execs unmodified `dsh web`.
+
+export HOME="${HOME:-/home/dsh}"
+export DSH_HOME="${DSH_HOME:-${HOME}/.dsh}"
+DEFAULT_WORKSPACE="${DSH_CLOUD_DEFAULT_WORKSPACE:-${HOME}/workspaces/default}"
+DSH_ROOT="${DSH_CLOUD_APP_ROOT:-/opt/dsh}"
+DSH_CLOUD_ROOT="${DSH_CLOUD_ROOT:-/opt/dsh-cloud}"
+CLOUD_PATCH="${DSH_CLOUD_PATCH:-${DSH_CLOUD_ROOT}/images/cloud-guest.patch.yml}"
+
+mkdir -p "${DSH_HOME}" "${DEFAULT_WORKSPACE}"
+
+# Ensure the experimental @deepseek-ai/dsh-cloud-guest package is resolvable inside the user's
+# web profile without modifying apps/cli dependencies (preserves default-product isolation).
+PROFILE_SCOPE_DIR="${DSH_HOME}/profiles/web/node_modules/@deepseek-ai"
+CLOUD_GUEST_LINK="${PROFILE_SCOPE_DIR}/dsh-cloud-guest"
+CLOUD_GUEST_SRC="${DSH_CLOUD_ROOT}/guest-plugin"
+if [[ -d "${CLOUD_GUEST_SRC}" && ! -e "${CLOUD_GUEST_LINK}" ]]; then
+  mkdir -p "${PROFILE_SCOPE_DIR}"
+  ln -s "${CLOUD_GUEST_SRC}" "${CLOUD_GUEST_LINK}"
+fi
+
+BIND_HOST="${DSH_CLOUD_BIND_HOST:-$(hostname -i 2>/dev/null | awk '{print $1}')}"
+if [[ -z "${BIND_HOST}" || "${BIND_HOST}" == "0.0.0.0" || "${BIND_HOST}" == "::" ]]; then
+  BIND_HOST="127.0.0.1"
+fi
+BIND_PORT="${DSH_CLOUD_BIND_PORT:-3080}"
+
+ARGS=(
+  "${DSH_ROOT}/apps/cli/lib/bin.js"
+  --profile web
+  --patch "${CLOUD_PATCH}"
+)
+
+if [[ -n "${DSH_CLOUD_LLM_PATCH:-}" && -f "${DSH_CLOUD_LLM_PATCH}" ]]; then
+  ARGS+=(--patch "${DSH_CLOUD_LLM_PATCH}")
+fi
+
+ARGS+=(
+  --no-open
+  --host "${BIND_HOST}"
+  --port "${BIND_PORT}"
+)
+
+if [[ -n "${DSH_CLOUD_PUBLIC_URL:-}" ]]; then
+  ARGS+=(--public-url "${DSH_CLOUD_PUBLIC_URL}")
+fi
+
+if [[ -n "${DSH_CLOUD_TRUSTED_HOST:-}" ]]; then
+  ARGS+=(--trusted-host "${DSH_CLOUD_TRUSTED_HOST}")
+fi
+
+export DSH_CLOUD_GUEST_ENTRY="${DSH_CLOUD_GUEST_ENTRY:-${DSH_CLOUD_ROOT}/guest-plugin/lib/index.js}"
+
+# Scrub launch-only helper variables so child shells and model tools stay clean.
+unset DSH_CLOUD_BIND_HOST DSH_CLOUD_BIND_PORT DSH_CLOUD_PUBLIC_URL DSH_CLOUD_TRUSTED_HOST DSH_CLOUD_LLM_PATCH
+
+cd "${DEFAULT_WORKSPACE}"
+exec node "${ARGS[@]}" "$@"

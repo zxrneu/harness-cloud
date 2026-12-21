@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write cloud/README.md
+/dsh-cloud-lightweight-multi-user-orchestrator:
+  en: c0cd5108338f49a0
+  zh: 2dee284523db0dd3
+/dsh-cloud-lightweight-multi-user-orchestrator/summary:
+  en: fcb8ed8066de3aa7
+  zh: f5fa5f63973441ea
+/dsh-cloud-lightweight-multi-user-orchestrator/architecture:
+  en: 516c9d185492ca36
+  zh: 226ef1b4628859bf
+/dsh-cloud-lightweight-multi-user-orchestrator/quick-start-phase-1-podman:
+  en: d676744f45ec99ea
+  zh: 623e1f53c83681c5
+/dsh-cloud-lightweight-multi-user-orchestrator/testing:
+  en: 58c0e45301d54500
+  zh: 7b9fc215b23c8d37
+/dsh-cloud-lightweight-multi-user-orchestrator/phase-2-firecracker-microvm:
+  en: faebf127d9e25d5a
+  zh: e8c2985481578204

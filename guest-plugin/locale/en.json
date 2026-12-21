@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Cloud guest",
+    "description": "Authenticate proxied dsh-cloud gateway requests and report idle activity and schedule wake times."
+  }
+}

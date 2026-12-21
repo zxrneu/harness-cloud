@@ -1,0 +1,278 @@
+package gateway
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
+)
+
+// Proxy handles authenticated /u/{tenant}/... HTTP and WebSocket routing to per-tenant DSH instances.
+type Proxy struct {
+	auth            *auth.Authenticator
+	manager         *orchestrator.Manager
+	isPublicHTTPS   bool
+	wakeHoldTimeout time.Duration
+}
+
+// NewProxy constructs a path-prefix stripping multi-tenant reverse proxy.
+func NewProxy(a *auth.Authenticator, m *orchestrator.Manager, isPublicHTTPS bool, wakeHoldTimeout time.Duration) *Proxy {
+	if wakeHoldTimeout <= 0 {
+		wakeHoldTimeout = 25 * time.Second
+	}
+	return &Proxy{
+		auth:            a,
+		manager:         m,
+		isPublicHTTPS:   isPublicHTTPS,
+		wakeHoldTimeout: wakeHoldTimeout,
+	}
+}
+
+// ServeRoot redirects authenticated users to /u/{tenant}/ and unauthenticated browsers to /auth/login.
+func (p *Proxy) ServeRoot(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	principal, err := p.auth.AuthenticateRequest(r)
+	if err != nil {
+		http.Redirect(w, r, "/auth/login", http.StatusFound)
+		return
+	}
+	http.Redirect(w, r, "/u/"+principal.TenantID+"/", http.StatusFound)
+}
+
+// ServeTenant routes /u/{tenant} and /u/{tenant}/* with strict tenant isolation, prefix stripping,
+// Cookie Path rewriting, gateway secret injection, and bidirectional WebSocket tunneling.
+func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.URL.Path, "/u/") {
+		http.NotFound(w, r)
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/u/")
+	slash := strings.IndexByte(rest, '/')
+	var tenantID, strippedPath string
+	if slash < 0 {
+		tenantID = rest
+	} else {
+		tenantID = rest[:slash]
+		strippedPath = rest[slash:]
+	}
+	if err := auth.ValidateTenantID(tenantID); err != nil {
+		http.Error(w, "invalid tenant path", http.StatusBadRequest)
+		return
+	}
+
+	principal, err := p.auth.AuthenticateRequest(r)
+	if err != nil {
+		if wantsHTML(r) {
+			http.Redirect(w, r, "/auth/login", http.StatusFound)
+			return
+		}
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if principal.TenantID != tenantID {
+		http.Error(w, "forbidden: tenant mismatch", http.StatusForbidden)
+		return
+	}
+
+	// Bare mount /u/<tenant> MUST redirect to /u/<tenant>/ so <base href="./"> anchors cleanly.
+	if slash < 0 {
+		target := "/u/" + tenantID + "/"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+
+	inst, running := p.manager.GetRunning(tenantID)
+	if !running {
+		// Top-level HTML navigation gets an instant waking screen while boot starts asynchronously.
+		if (strippedPath == "/" || strippedPath == "/index.html") && wantsHTML(r) {
+			go func() {
+				_, _ = p.manager.EnsureRunning(context.Background(), tenantID)
+			}()
+			serveWakingPage(w, tenantID)
+			return
+		}
+		holdCtx, cancel := context.WithTimeout(r.Context(), p.wakeHoldTimeout)
+		defer cancel()
+		var bootErr error
+		inst, bootErr = p.manager.EnsureRunning(holdCtx, tenantID)
+		if bootErr != nil {
+			w.Header().Set("Retry-After", "3")
+			http.Error(w, "instance waking; retry shortly: "+bootErr.Error(), http.StatusServiceUnavailable)
+			return
+		}
+	}
+
+	p.manager.TouchTraffic(tenantID)
+
+	if isWebSocketUpgrade(r) {
+		p.proxyWebSocket(w, r, tenantID, strippedPath, inst)
+		return
+	}
+	p.proxyHTTP(w, r, tenantID, strippedPath, inst)
+}
+
+func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, strippedPath string, inst *orchestrator.ActiveInstance) {
+	targetURL, err := url.Parse(inst.Handle.Endpoint)
+	if err != nil {
+		http.Error(w, "invalid upstream endpoint", http.StatusBadGateway)
+		return
+	}
+	prefix := "/u/" + tenantID + "/"
+	rp := &httputil.ReverseProxy{
+		Transport:     inst.Handle.Transport,
+		FlushInterval: -1,
+		Director: func(out *http.Request) {
+			out.URL.Scheme = targetURL.Scheme
+			out.URL.Host = targetURL.Host
+			out.URL.Path = strippedPath
+			out.URL.RawPath = ""
+			out.URL.RawQuery = r.URL.RawQuery
+			// Preserve browser-facing Host so DSH Connection trustedHosts validation passes.
+			out.Host = r.Host
+			scrubClientCloudHeaders(out.Header)
+			out.Header.Set(orchestrator.GatewaySecretHeader, inst.GatewaySecret)
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			rewriteSetCookies(resp.Header, prefix, p.isPublicHTTPS)
+			return nil
+		},
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
+			http.Error(rw, "upstream instance unavailable", http.StatusBadGateway)
+		},
+	}
+	rp.ServeHTTP(w, r)
+}
+
+func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID, strippedPath string, inst *orchestrator.ActiveInstance) {
+	upstreamConn, err := inst.Handle.DialRaw(r.Context())
+	if err != nil {
+		http.Error(w, "upstream websocket dial failed", http.StatusBadGateway)
+		return
+	}
+	defer upstreamConn.Close()
+
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "websocket hijack unsupported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, clientBuf, err := hijacker.Hijack()
+	if err != nil {
+		return
+	}
+	defer clientConn.Close()
+
+	outReq := r.Clone(r.Context())
+	outReq.URL.Path = strippedPath
+	outReq.URL.RawPath = ""
+	outReq.RequestURI = ""
+	outReq.Host = r.Host
+	scrubClientCloudHeaders(outReq.Header)
+	outReq.Header.Set(orchestrator.GatewaySecretHeader, inst.GatewaySecret)
+
+	if err := outReq.Write(upstreamConn); err != nil {
+		return
+	}
+
+	// Flush any buffered bytes from the client before bidirectional streaming.
+	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
+		if _, err := io.CopyN(upstreamConn, clientBuf.Reader, int64(clientBuf.Reader.Buffered())); err != nil {
+			return
+		}
+	}
+
+	done := make(chan struct{}, 2)
+	go func() {
+		copyWithTouch(upstreamConn, clientConn, func() { p.manager.TouchTraffic(tenantID) })
+		done <- struct{}{}
+	}()
+	go func() {
+		copyWithTouch(clientConn, bufio.NewReader(upstreamConn), func() { p.manager.TouchTraffic(tenantID) })
+		done <- struct{}{}
+	}()
+	<-done
+}
+
+func copyWithTouch(dst io.Writer, src io.Reader, touch func()) {
+	buf := make([]byte, 32*1024)
+	lastTouch := time.Time{}
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, wErr := dst.Write(buf[:n]); wErr != nil {
+				return
+			}
+			if time.Since(lastTouch) >= 5*time.Second {
+				touch()
+				lastTouch = time.Now()
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func scrubClientCloudHeaders(h http.Header) {
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "x-dsh-cloud-") {
+			h.Del(k)
+		}
+	}
+}
+
+// rewriteSetCookies scopes any upstream Path=/ cookie to /u/<tenant>/ and adds Secure on HTTPS.
+func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
+	raw := h.Values("Set-Cookie")
+	if len(raw) == 0 {
+		return
+	}
+	h.Del("Set-Cookie")
+	for _, entry := range raw {
+		parts := strings.Split(entry, ";")
+		hasPath := false
+		hasSecure := false
+		for i := 1; i < len(parts); i++ {
+			trimmed := strings.TrimSpace(parts[i])
+			lower := strings.ToLower(trimmed)
+			if strings.HasPrefix(lower, "path=") {
+				parts[i] = " Path=" + tenantPrefix
+				hasPath = true
+			} else if lower == "secure" {
+				hasSecure = true
+			}
+		}
+		if !hasPath {
+			parts = append(parts, " Path="+tenantPrefix)
+		}
+		if secure && !hasSecure {
+			parts = append(parts, " Secure")
+		}
+		h.Add("Set-Cookie", strings.Join(parts, ";"))
+	}
+}
+
+func wantsHTML(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+}
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}

@@ -1,0 +1,219 @@
+package config
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config holds validated runtime configuration for one dsh-cloud node.
+type Config struct {
+	ListenAddr            string
+	LLMProxyListenAddr    string
+	LLMProxyContainerHost string
+	PublicBaseURL         string
+	DataDir               string
+	NodeID                string
+	Driver                string // "podman" or "firecracker"
+	PodmanBinary          string
+	ContainerImage        string
+	CloudRoot             string // standalone dsh-cloud root containing images/ and guest-plugin/
+	DevRepoMount          string // optional read-only host deepseek-harness repo root for fast local dev
+	AuthSigningSecret     string
+	AdminUsername         string
+	AdminPassword         string
+	AdminToken            string
+	OIDCIssuer            string
+	OIDCJWKSURL           string
+	AllowDevLogin         bool
+	UpstreamLLMBaseURL    string
+	MasterDeepSeekAPIKey  string
+	OutboundHTTPProxy     string
+	IdleTimeout           time.Duration
+	IdleCheckInterval     time.Duration
+	ScheduleWakeLead      time.Duration
+	ScheduleMinAwake      time.Duration
+	BootTimeout           time.Duration
+	WakeHoldTimeout       time.Duration
+	StopGracePeriod       time.Duration
+	DefaultCPUMilli       int
+	DefaultMemoryBytes    int64
+	DefaultDiskQuotaBytes int64
+	DefaultLLMTokenQuota  int64
+	MaxImportArchiveBytes int64
+	FirecrackerKernelPath string
+	FirecrackerRootfsPath string
+	FirecrackerJailerPath string
+	FirecrackerEnableSnap bool
+}
+
+// Default returns safe local-development defaults overridden by environment variables.
+func Default() Config {
+	defaultDataDir := filepath.Join(os.TempDir(), "dsh-cloud-data")
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		defaultDataDir = filepath.Join(home, ".dsh-cloud-data")
+	}
+	return Config{
+		ListenAddr:            envOr("DSH_CLOUD_LISTEN", "127.0.0.1:8090"),
+		LLMProxyListenAddr:    envOr("DSH_CLOUD_LLM_PROXY_LISTEN", "127.0.0.1:18091"),
+		LLMProxyContainerHost: envOr("DSH_CLOUD_LLM_PROXY_CONTAINER_HOST", "host.containers.internal"),
+		PublicBaseURL:         envOr("DSH_CLOUD_PUBLIC_URL", "http://127.0.0.1:8090"),
+		DataDir:               envOr("DSH_CLOUD_DATA_DIR", defaultDataDir),
+		NodeID:                envOr("DSH_CLOUD_NODE_ID", "node-local-1"),
+		Driver:                envOr("DSH_CLOUD_DRIVER", "podman"),
+		PodmanBinary:          envOr("DSH_CLOUD_PODMAN_BIN", "podman"),
+		ContainerImage:        envOr("DSH_CLOUD_IMAGE", "localhost/dsh-cloud-guest:latest"),
+		CloudRoot:             os.Getenv("DSH_CLOUD_ROOT"),
+		DevRepoMount:          os.Getenv("DSH_CLOUD_DEV_REPO_MOUNT"),
+		AuthSigningSecret:     os.Getenv("DSH_CLOUD_AUTH_SECRET"),
+		AdminUsername:         envOr("DSH_CLOUD_ADMIN_USERNAME", "admin"),
+		AdminPassword:         strings.TrimSpace(os.Getenv("DSH_CLOUD_ADMIN_PASSWORD")),
+		AdminToken:            strings.TrimSpace(os.Getenv("DSH_CLOUD_ADMIN_TOKEN")),
+		OIDCIssuer:            os.Getenv("DSH_CLOUD_OIDC_ISSUER"),
+		OIDCJWKSURL:           os.Getenv("DSH_CLOUD_OIDC_JWKS_URL"),
+		AllowDevLogin:         envBool("DSH_CLOUD_ALLOW_DEV_LOGIN", true),
+		UpstreamLLMBaseURL:    envOr("DSH_CLOUD_UPSTREAM_LLM_URL", "https://api.deepseek.com"),
+		MasterDeepSeekAPIKey:  os.Getenv("DEEPSEEK_API_KEY"),
+		OutboundHTTPProxy:     os.Getenv("DSH_CLOUD_OUTBOUND_HTTP_PROXY"),
+		IdleTimeout:           envDuration("DSH_CLOUD_IDLE_TIMEOUT", 20*time.Minute),
+		IdleCheckInterval:     envDuration("DSH_CLOUD_IDLE_CHECK_INTERVAL", 15*time.Second),
+		ScheduleWakeLead:      envDuration("DSH_CLOUD_SCHEDULE_WAKE_LEAD", 15*time.Second),
+		ScheduleMinAwake:      envDuration("DSH_CLOUD_SCHEDULE_MIN_AWAKE", 2*time.Minute),
+		BootTimeout:           envDuration("DSH_CLOUD_BOOT_TIMEOUT", 45*time.Second),
+		WakeHoldTimeout:       envDuration("DSH_CLOUD_WAKE_HOLD_TIMEOUT", 25*time.Second),
+		StopGracePeriod:       envDuration("DSH_CLOUD_STOP_GRACE", 10*time.Second),
+		DefaultCPUMilli:       envInt("DSH_CLOUD_CPU_MILLI", 2000),
+		DefaultMemoryBytes:    envInt64("DSH_CLOUD_MEMORY_BYTES", 2*1024*1024*1024),
+		DefaultDiskQuotaBytes: envInt64("DSH_CLOUD_DISK_QUOTA_BYTES", 20*1024*1024*1024),
+		DefaultLLMTokenQuota:  envInt64("DSH_CLOUD_LLM_TOKEN_QUOTA", 0), // 0 = unlimited unless configured
+		MaxImportArchiveBytes: envInt64("DSH_CLOUD_MAX_IMPORT_BYTES", 512*1024*1024),
+		FirecrackerKernelPath: os.Getenv("DSH_CLOUD_FC_KERNEL"),
+		FirecrackerRootfsPath: os.Getenv("DSH_CLOUD_FC_ROOTFS"),
+		FirecrackerJailerPath: os.Getenv("DSH_CLOUD_FC_JAILER"),
+		FirecrackerEnableSnap: envBool("DSH_CLOUD_FC_SNAPSHOT", false),
+	}
+}
+
+// Validate checks configuration invariants and normalizes URLs and secrets.
+func (c *Config) Validate() error {
+	if strings.TrimSpace(c.ListenAddr) == "" {
+		return errors.New("config: ListenAddr is required")
+	}
+	if strings.TrimSpace(c.DataDir) == "" {
+		return errors.New("config: DataDir is required")
+	}
+	absData, err := filepath.Abs(c.DataDir)
+	if err != nil {
+		return fmt.Errorf("config: invalid DataDir: %w", err)
+	}
+	c.DataDir = absData
+
+	parsedPublic, err := url.Parse(strings.TrimRight(c.PublicBaseURL, "/"))
+	if err != nil || (parsedPublic.Scheme != "http" && parsedPublic.Scheme != "https") || parsedPublic.Host == "" {
+		return fmt.Errorf("config: invalid PublicBaseURL %q", c.PublicBaseURL)
+	}
+	c.PublicBaseURL = parsedPublic.Scheme + "://" + parsedPublic.Host
+
+	if c.Driver != "podman" && c.Driver != "firecracker" && c.Driver != "local" {
+		return fmt.Errorf("config: unsupported driver %q (expected podman, firecracker, or local)", c.Driver)
+	}
+	if c.IdleTimeout <= 0 {
+		return errors.New("config: IdleTimeout must be positive")
+	}
+	if c.BootTimeout <= 0 {
+		return errors.New("config: BootTimeout must be positive")
+	}
+	if c.AuthSigningSecret == "" {
+		if !c.AllowDevLogin {
+			return errors.New("config: DSH_CLOUD_AUTH_SECRET is required when dev login is disabled")
+		}
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			return fmt.Errorf("config: generate ephemeral auth secret: %w", err)
+		}
+		c.AuthSigningSecret = base64.RawURLEncoding.EncodeToString(buf)
+	}
+	if c.AdminPassword == "" && c.AllowDevLogin {
+		c.AdminPassword = "admin123"
+	}
+	if c.DefaultCPUMilli <= 0 || c.DefaultMemoryBytes <= 0 {
+		return errors.New("config: DefaultCPUMilli and DefaultMemoryBytes must be positive")
+	}
+	return nil
+}
+
+// PublicAuthority returns the host[:port] authority of PublicBaseURL for DSH --trusted-host.
+func (c Config) PublicAuthority() string {
+	u, err := url.Parse(c.PublicBaseURL)
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
+
+// IsPublicHTTPS reports whether the external gateway leg serves HTTPS.
+func (c Config) IsPublicHTTPS() bool {
+	return strings.HasPrefix(c.PublicBaseURL, "https://")
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(v)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func envInt64(key string, fallback int64) int64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func envDuration(key string, fallback time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	parsed, err := time.ParseDuration(v)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}

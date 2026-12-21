@@ -1,0 +1,108 @@
+package portal
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/deepseek-ai/dsh-cloud/internal/config"
+	"github.com/deepseek-ai/dsh-cloud/internal/llmproxy"
+	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
+	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
+)
+
+type noopDriver struct{ dataDir string }
+
+func (d *noopDriver) Name() string { return "noop" }
+func (d *noopDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
+	dir := filepath.Join(d.dataDir, "tenants", tenantID, "home")
+	_ = os.MkdirAll(filepath.Join(dir, ".dsh"), 0o700)
+	return dir, nil
+}
+func (d *noopDriver) Start(_ context.Context, _ runtime.StartSpec) (*runtime.InstanceHandle, error) {
+	return nil, nil
+}
+func (d *noopDriver) Stop(_ context.Context, _ string, _ string, _ time.Duration) error { return nil }
+func (d *noopDriver) ListManaged(_ context.Context) ([]runtime.ManagedInstance, error) {
+	return nil, nil
+}
+
+func TestDesktopDshHomeExportImportAndTraversalRejection(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	_ = cfg.Validate()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "", st)
+	drv := &noopDriver{dataDir: dir}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
+	tok, _, _ := authenticator.IssueSessionToken("alice", "alice")
+
+	mux := http.NewServeMux()
+	NewHandler(authenticator, mgr, 10*1024*1024).Register(mux)
+
+	// Seed Desktop-format files under alice's .dsh + excluded cache/node_modules.
+	vol, _ := drv.EnsureVolume(context.Background(), "alice", 0)
+	_ = os.MkdirAll(filepath.Join(vol, ".dsh", "sessions", "s1"), 0o700)
+	_ = os.MkdirAll(filepath.Join(vol, ".dsh", "cache"), 0o700)
+	_ = os.WriteFile(filepath.Join(vol, ".dsh", "sessions", "s1", "session.v4.jsonl"), []byte("{\"type\":\"session/created\"}\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(vol, ".dsh", "cache", "tmp.bin"), []byte("skip-me"), 0o600)
+
+	// Export $DSH_HOME archive.
+	recExp := httptest.NewRecorder()
+	reqExp := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/dsh-home/export", nil)
+	reqExp.Header.Set("Authorization", "Bearer "+tok)
+	mux.ServeHTTP(recExp, reqExp)
+	if recExp.Code != http.StatusOK {
+		t.Fatalf("export expected 200, got %d: %s", recExp.Code, recExp.Body.String())
+	}
+	exportedBytes := recExp.Body.Bytes()
+
+	// Wipe live session file and re-import exported archive.
+	_ = os.RemoveAll(filepath.Join(vol, ".dsh", "sessions"))
+	recImp := httptest.NewRecorder()
+	reqImp := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/me/dsh-home/import", bytes.NewReader(exportedBytes))
+	reqImp.Header.Set("Authorization", "Bearer "+tok)
+	mux.ServeHTTP(recImp, reqImp)
+	if recImp.Code != http.StatusOK {
+		t.Fatalf("import expected 200, got %d: %s", recImp.Code, recImp.Body.String())
+	}
+	restored, err := os.ReadFile(filepath.Join(vol, ".dsh", "sessions", "s1", "session.v4.jsonl"))
+	if err != nil || string(restored) != "{\"type\":\"session/created\"}\n" {
+		t.Fatalf("expected restored session log, got %q err=%v", string(restored), err)
+	}
+	if _, err := os.Stat(filepath.Join(vol, ".dsh", "cache", "tmp.bin")); !os.IsNotExist(err) {
+		t.Fatal("expected cache/ to be excluded from portable export")
+	}
+
+	// Malicious path-traversal archive must be rejected with 400.
+	var evilBuf bytes.Buffer
+	gz := gzip.NewWriter(&evilBuf)
+	tw := tar.NewWriter(gz)
+	_ = tw.WriteHeader(&tar.Header{Name: "../escape.txt", Mode: 0o600, Size: 4, Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte("evil"))
+	_ = tw.Close()
+	_ = gz.Close()
+
+	recEvil := httptest.NewRecorder()
+	reqEvil := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/me/dsh-home/import", bytes.NewReader(evilBuf.Bytes()))
+	reqEvil.Header.Set("Authorization", "Bearer "+tok)
+	mux.ServeHTTP(recEvil, reqEvil)
+	if recEvil.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for path traversal archive, got %d", recEvil.Code)
+	}
+}

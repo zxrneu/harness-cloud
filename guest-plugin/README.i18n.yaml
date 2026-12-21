@@ -1,0 +1,31 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/cloud-guest/README.md
+/:
+  en: ed255dda09487f38
+  zh: 03a5a9cfa7a722cb
+/deepseek-ai-dsh-cloud-guest:
+  en: 9e5e2f974429f533
+  zh: e5f36715ee841eb0
+/deepseek-ai-dsh-cloud-guest/summary:
+  en: 55567509b5201187
+  zh: 6b2af2c93fbad2ea
+/deepseek-ai-dsh-cloud-guest/table-of-contents:
+  en: 3460b3e585e0c020
+  zh: ed9485893732e7ea
+/deepseek-ai-dsh-cloud-guest/use-this-package:
+  en: 8b22ec0cbba069a8
+  zh: a7ef693a83b082a2
+/deepseek-ai-dsh-cloud-guest/understand-the-implementation:
+  en: 4460a1cc0a0fe238
+  zh: d7682691a943d7c1
+/deepseek-ai-dsh-cloud-guest/model-experience:
+  en: b5898e9b37b5b418
+  zh: b46c99641048038d
+/deepseek-ai-dsh-cloud-guest/model-experience/kv-cache-effect:
+  en: 987fb1bb3f4e8a6e
+  zh: bac79319a76ea8aa
+/deepseek-ai-dsh-cloud-guest/known-limitations-and-deferred-work:
+  en: de5a197da5b918b7
+  zh: 2640731e9e009647

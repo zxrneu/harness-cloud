@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Invité cloud",
+    "description": "Authentifie les requêtes proxy de la passerelle dsh-cloud et signale l'activité ainsi que les réveils planifiés."
+  }
+}

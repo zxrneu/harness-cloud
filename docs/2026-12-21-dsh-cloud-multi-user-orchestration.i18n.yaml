@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for 2026-12-21-dsh-cloud-multi-user-orchestration.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/proposed/architecture/2026-12-21-dsh-cloud-multi-user-orchestration.md
+/agent-note-dsh-cloud-multi-user-isolation-and-lightweight-orchestration:
+  en: 36e545b5a7cefef3
+  zh: ec8fed14fb743cc2
+/agent-note-dsh-cloud-multi-user-isolation-and-lightweight-orchestration/problem:
+  en: 4e5147162e5f6002
+  zh: 98e1e4d79a13c5f0
+/agent-note-dsh-cloud-multi-user-isolation-and-lightweight-orchestration/proposal:
+  en: 2b950518a96b5477
+  zh: feea5bfb8f97b66b
+/agent-note-dsh-cloud-multi-user-isolation-and-lightweight-orchestration/alternatives-considered:
+  en: 4c7172d171d5af9e
+  zh: 4de580772655a94e
+/agent-note-dsh-cloud-multi-user-isolation-and-lightweight-orchestration/acceptance-criteria:
+  en: 53baca826810a63e
+  zh: 7623172f4945a69c
+/agent-note-dsh-cloud-multi-user-isolation-and-lightweight-orchestration/risks:
+  en: 059e6fa78402ae79
+  zh: 1839f7849bffb299

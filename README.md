@@ -1,0 +1,251 @@
+# dsh-cloud — Lightweight Multi-User Orchestrator
+
+English | [中文](README.zh.md)
+
+## Summary
+
+`dsh-cloud` is a single-binary Go control plane, reverse proxy gateway, and host-side LLM egress proxy that runs unmodified standard `dsh --profile web` on demand inside per-tenant isolated runtimes:
+
+- **Phase 1 — Podman (`--driver podman`)**: rootless per-tenant containers with cgroup limits and inner `dsh-sandbox-local` (`Landlock`).
+- **Phase 2 — Firecracker MicroVM (`--driver firecracker`)**: Linux KVM MicroVMs with read-only `ext4` rootfs, per-tenant sparse `ext4` `/home/dsh`, `virtio-vsock` ingress, and `nftables` TAP egress isolation (`bwrap` + `Landlock`).
+- **Local Development (`--driver local`)**: per-tenant isolated host Node.js child processes for fast iteration on macOS or Linux without container builds.
+
+Each tenant owns one persistent `/home/dsh` volume holding `/home/dsh/.dsh` (`$DSH_HOME`), installed plugins, and `/home/dsh/workspaces/*`, keeping full compatibility with standard DeepSeek Harness Desktop data layouts and workflows.
+
+## Architecture
+
+- **Per-user isolation unit**: 1 tenant = 1 persistent `/home/dsh` volume + 1 on-demand instance; inner `dsh-sandbox-local` continues confining agent commands to workspace roots so agent processes cannot mutate `/home/dsh/.dsh`.
+- **Single-domain path-prefix gateway**: Serves all tenants under `/u/<tenant>/` with bare-path `302` redirect (`/u/<tenant>` -> `/u/<tenant>/`), prefix stripping, `Host` preservation, `Set-Cookie` `Path=/u/<tenant>/` rewriting, bidirectional WebSocket tunneling, singleflight cold-start coalescing, and a cold-start waking screen.
+- **Unified authentication and private upstream secret**: Verifies HS256 gateway session cookies or RS256 OIDC JWTs (via JWKS), rejects cross-tenant paths with `403`, strips spoofed `x-dsh-cloud-*` headers, and injects a per-boot 256-bit secret verified in constant time by [`@deepseek-ai/dsh-cloud-guest`](guest-plugin/README.md).
+- **Host LLM egress proxy & Admin LLM Catalog**: Issues a per-boot `dsh_vt_*` virtual token to each instance. Supports both legacy single-upstream fallback (`DEEPSEEK_API_KEY` + `DSH_CLOUD_UPSTREAM_LLM_URL`) and centrally managed multi-provider catalogs configured in `/admin` (`openai-completions`, `openai-responses`, `anthropic-messages`, `google-generative-ai`). Real upstream API keys remain host-only in SQLite while tenant token quotas are enforced on the host and user BYOK remains available in `Settings -> Models`.
+- **Scale-to-zero and schedule wake**: Reaps idle instances only when both gateway traffic is idle and `/_dsh_cloud/status` reports `activeTasks: false` (no running/queued agents, active jobs, or running terminals), persists `nextScheduledAt` in SQLite, and wakes stopped instances ahead of due `dsh-schedule` tasks.
+- **Desktop `$DSH_HOME` portability**: `/cloud-api/v1/me/dsh-home/export` and `/cloud-api/v1/me/dsh-home/import` acquire an exclusive quiesce lock, stop the instance cleanly, and stream or validate and atomically swap Desktop-compatible `.dsh` `.tar.gz` archives (excluding rebuildable `cache/` and `node_modules/`).
+
+## Repository Layout
+
+```text
+.
+├── cmd/dsh-cloud/          # CLI entrypoint and HTTP server wiring
+├── internal/
+│   ├── admin/              # /admin web console and /cloud-api/v1/admin/llm/* REST API
+│   ├── auth/               # HS256 session cookies, RS256 OIDC JWKS, dedicated admin auth
+│   ├── config/             # CLI flags and DSH_CLOUD_* environment variable config
+│   ├── gateway/            # /u/<tenant>/ reverse proxy, WS tunnel, waking screen
+│   ├── llmproxy/           # Host-side virtual-token LLM egress proxy and token accounting
+│   ├── orchestrator/       # Lifecycle manager, singleflight boot, idle reaper, schedule wake, LLM patch renderer
+│   ├── portal/             # /cloud-api/v1/me/* lifecycle and $DSH_HOME export/import
+│   ├── runtime/            # RuntimeDriver interface: podman, firecracker, local
+│   └── store/              # SQLite WAL persistence (tenants, instances, llm_providers)
+├── guest-plugin/           # @deepseek-ai/dsh-cloud-guest Cordis plugin (auth + /_dsh_cloud/status)
+├── images/                 # Containerfile, entrypoint.sh, cloud-guest.patch.yml, build-firecracker-rootfs.sh
+├── third_party/
+│   └── deepseek-harness/   # Git submodule: unmodified standard deepseek-harness runtime
+└── docs/                   # Architecture design notes
+```
+
+## Quick Start
+
+### Initialize the `deepseek-harness` Submodule
+
+This repository manages unmodified `deepseek-harness` as a Git submodule at `third_party/deepseek-harness`. After cloning, initialize the submodule and build its artifacts:
+
+```sh
+git submodule update --init --recursive
+cd third_party/deepseek-harness && pnpm install && pnpm run build
+cd ../..
+```
+
+### Option A: Local Process Mode (Fastest for Development)
+
+Run `dsh-cloud` directly against the `third_party/deepseek-harness` submodule without building a container image (the `local` driver auto-detects `third_party/deepseek-harness`, and can still be overridden with `--dev-repo-mount`):
+
+```sh
+go run ./cmd/dsh-cloud \
+  --driver local \
+  --listen 127.0.0.1:8090 \
+  --data-dir /tmp/dsh-cloud-data
+```
+
+### Option B: Podman Mode (Phase 1 — Container Isolation)
+
+Build the shared OCI image using `third_party/deepseek-harness` as the primary build context and this repository as the `dsh_cloud` build context, then launch `dsh-cloud`:
+
+```sh
+# 1. Build the shared guest OCI image (make sure `pnpm run build` has run in third_party/deepseek-harness)
+podman build \
+  -f images/Containerfile \
+  --build-context dsh_cloud=. \
+  -t localhost/dsh-cloud-guest:latest \
+  third_party/deepseek-harness
+
+# 2. Launch dsh-cloud
+go run ./cmd/dsh-cloud \
+  --driver podman \
+  --listen 127.0.0.1:8090 \
+  --data-dir ~/.dsh-cloud-data \
+  --image localhost/dsh-cloud-guest:latest
+```
+
+> **macOS note**: `podman machine` only shares host paths under `/Users` by default (not `/tmp`), so keep `--data-dir` under `$HOME` (e.g. the default `~/.dsh-cloud-data`).
+
+### First Sign-In & Admin Console
+
+- **Tenant workspace**: Open `http://127.0.0.1:8090/auth/login?user=alice` (or visit `http://127.0.0.1:8090/` and enter a tenant ID) to sign in and wake Alice's isolated DSH workspace at `/u/alice/`.
+- **Admin LLM console**: Open `http://127.0.0.1:8090/admin` and sign in with the configured admin credentials (default `admin` / `admin123` when `--allow-dev-login=true`) to add unified LLM providers, test connectivity, discover models, set the default model, and refresh running instances.
+
+## Admin Console & Unified LLM Management
+
+Administrators manage shared LLM providers via `/admin` or the `/cloud-api/v1/admin/llm/*` REST API:
+
+- **Supported protocols**: `openai-completions`, `openai-responses`, `anthropic-messages`, `google-generative-ai`.
+- **Host-side key isolation**: Real upstream API keys are stored only in SQLite on the host and redacted in API responses (`apiKeyPreview`). Tenant instances receive a generated Cordis overlay (`cloud-llm.patch.yml`) pointing each enabled provider's `baseURL` to the host LLM proxy (`/internal/llm/p/<providerId>`) with the per-boot `dsh_vt_*` virtual token.
+- **Model capabilities**: Each model entry supports `id`, `name`, `contextWindow`, `maxTokens`, `input` (`text`, `image`), and `reasoningEfforts` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+- **Live updates**: Saving or deleting a provider reloads the host LLM proxy immediately. Calling `POST /cloud-api/v1/admin/llm/refresh-instances` (or clicking Refresh in `/admin`) restarts running tenant instances so they pick up updated model catalogs; pass `?force=1` to interrupt active tasks.
+
+## Configuration
+
+All settings can be configured via environment variables; common options also accept CLI flags (flags override environment variables).
+
+### Server, Driver & Storage
+
+| CLI Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| `--listen` | `DSH_CLOUD_LISTEN` | `127.0.0.1:8090` | Public gateway HTTP listen address |
+| `--llm-proxy-listen` | `DSH_CLOUD_LLM_PROXY_LISTEN` | `127.0.0.1:18091` | Internal host LLM egress proxy listen address |
+| — | `DSH_CLOUD_LLM_PROXY_CONTAINER_HOST` | `host.containers.internal` | Hostname used by containers to reach the host LLM proxy |
+| `--public-url` | `DSH_CLOUD_PUBLIC_URL` | `http://127.0.0.1:8090` | Public origin URL advertised to browsers and DSH `--trusted-host` |
+| `--data-dir` | `DSH_CLOUD_DATA_DIR` | `~/.dsh-cloud-data` | Persistent directory for `dsh-cloud.sqlite` and tenant `/home/dsh` volumes |
+| — | `DSH_CLOUD_NODE_ID` | `node-local-1` | Logical node identifier recorded in SQLite |
+| `--driver` | `DSH_CLOUD_DRIVER` | `podman` | Runtime driver: `podman`, `firecracker`, or `local` |
+| — | `DSH_CLOUD_PODMAN_BIN` | `podman` | Path or name of the Podman CLI binary |
+| `--image` | `DSH_CLOUD_IMAGE` | `localhost/dsh-cloud-guest:latest` | OCI container image running standard `dsh --profile web` |
+| `--cloud-root` | `DSH_CLOUD_ROOT` | current working dir | Standalone `dsh-cloud` root containing `images/` and `guest-plugin/` |
+| `--dev-repo-mount` | `DSH_CLOUD_DEV_REPO_MOUNT` | `""` | Optional host `deepseek-harness` repo path (`local` driver defaults to the `third_party/deepseek-harness` submodule; also mounts read-only in `podman`) |
+
+### Authentication & Admin
+
+| CLI Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| — | `DSH_CLOUD_AUTH_SECRET` | random (dev only) | HS256 signing secret for session cookies (required when `--allow-dev-login=false`) |
+| `--allow-dev-login` | `DSH_CLOUD_ALLOW_DEV_LOGIN` | `true` | Enable `/auth/login?user=<tenant>` local sign-in flow |
+| — | `DSH_CLOUD_OIDC_ISSUER` | `""` | Expected `iss` claim for RS256 OIDC JWT validation |
+| — | `DSH_CLOUD_OIDC_JWKS_URL` | `""` | JWKS endpoint URL for verifying RS256 OIDC JWTs |
+| `--admin-username` | `DSH_CLOUD_ADMIN_USERNAME` | `admin` | Administrator username for `/admin/login` |
+| `--admin-password` | `DSH_CLOUD_ADMIN_PASSWORD` | `admin123` (dev only) | Administrator password for `/admin/login` |
+| `--admin-token` | `DSH_CLOUD_ADMIN_TOKEN` | `""` | Optional static Bearer token for headless `/cloud-api/v1/admin/*` automation |
+
+### LLM Proxy, Lifecycle & Quotas
+
+| CLI Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| — | `DSH_CLOUD_UPSTREAM_LLM_URL` | `https://api.deepseek.com` | Upstream URL for legacy single-provider LLM proxy fallback |
+| — | `DEEPSEEK_API_KEY` | `""` | Master upstream API key for legacy single-provider fallback |
+| — | `DSH_CLOUD_OUTBOUND_HTTP_PROXY` | `""` | Optional HTTP/HTTPS outbound proxy injected into guest containers |
+| `--idle-timeout` | `DSH_CLOUD_IDLE_TIMEOUT` | `20m` | Idle duration before scale-to-zero |
+| — | `DSH_CLOUD_IDLE_CHECK_INTERVAL` | `15s` | Background reaper and schedule-wake polling interval |
+| — | `DSH_CLOUD_SCHEDULE_WAKE_LEAD` | `15s` | Lead time to wake a stopped instance before `nextScheduledAt` |
+| — | `DSH_CLOUD_SCHEDULE_MIN_AWAKE` | `2m` | Minimum awake window after a scheduled wake |
+| — | `DSH_CLOUD_BOOT_TIMEOUT` | `45s` | Maximum wait time for a guest instance to report ready |
+| — | `DSH_CLOUD_WAKE_HOLD_TIMEOUT` | `25s` | Maximum time non-HTML requests wait for a cold start before `503` |
+| — | `DSH_CLOUD_STOP_GRACE` | `10s` | Graceful shutdown window (`SIGTERM` -> `SIGKILL`) |
+| — | `DSH_CLOUD_CPU_MILLI` | `2000` | Default per-tenant CPU quota in millicores (2 vCPU) |
+| — | `DSH_CLOUD_MEMORY_BYTES` | `2147483648` | Default per-tenant memory limit (2 GiB) |
+| — | `DSH_CLOUD_DISK_QUOTA_BYTES` | `21474836480` | Default per-tenant disk quota (20 GiB) |
+| — | `DSH_CLOUD_LLM_TOKEN_QUOTA` | `0` | Default per-tenant cumulative LLM token quota (`0` = unlimited) |
+| — | `DSH_CLOUD_MAX_IMPORT_BYTES` | `536870912` | Maximum `.tar.gz` size for `$DSH_HOME` import (512 MiB) |
+
+### Firecracker (Phase 2)
+
+| Environment Variable | Default | Description |
+|---|---|---|
+| `DSH_CLOUD_FC_KERNEL` | `""` | Path to Linux `vmlinux` kernel image |
+| `DSH_CLOUD_FC_ROOTFS` | `""` | Path to read-only `ext4` rootfs built by `images/build-firecracker-rootfs.sh` |
+| `DSH_CLOUD_FC_JAILER` | `""` | Path to Firecracker `jailer` binary |
+| `DSH_CLOUD_FC_SNAPSHOT` | `false` | Enable Firecracker snapshot state support |
+
+## HTTP Routes & API Reference
+
+### Gateway & Authentication
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/healthz` | Liveness probe returning `200 ok` |
+| `GET` | `/` | Redirects authenticated users to `/u/<tenant>/`, others to `/auth/login` |
+| `GET` | `/auth/login` | Dev login form or instant sign-in via `?user=<tenant>` (when `--allow-dev-login=true`) |
+| `GET` | `/auth/logout` | Clears `dsh_cloud_session` cookie and redirects to `/auth/login` |
+| `ANY` | `/u/<tenant>` | `302` redirect to `/u/<tenant>/` |
+| `ANY` | `/u/<tenant>/*` | Authenticated HTTP & WebSocket reverse proxy to the tenant's DSH instance |
+
+### Tenant Self-Service Portal API
+
+Requires `dsh_cloud_session` cookie or `Authorization: Bearer <jwt>`.
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/cloud-api/v1/me/status` | Returns tenant state, driver, last traffic, next schedule, token usage/quota, and `activeTasks` |
+| `POST` | `/cloud-api/v1/me/start` | Wakes the tenant instance if stopped |
+| `POST` | `/cloud-api/v1/me/stop` | Gracefully stops the instance (`409` if active tasks exist; pass `?force=1` to override) |
+| `POST` | `/cloud-api/v1/me/restart` | Stops and restarts the instance (`?force=1` supported) |
+| `GET` | `/cloud-api/v1/me/dsh-home/export` | Quiesces, stops (`?force=1`), and streams a Desktop-compatible `.dsh` `.tar.gz` archive |
+| `POST` | `/cloud-api/v1/me/dsh-home/import` | Quiesces, stops (`?force=1`), validates, and atomically swaps `.dsh` from a `.tar.gz` request body |
+
+### Admin Console & LLM Management API
+
+Requires `dsh_cloud_admin_session` cookie (from `/admin/login`) or `Authorization: Bearer <DSH_CLOUD_ADMIN_TOKEN>`.
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/admin` | Built-in web console for managing unified LLM providers |
+| `GET` / `POST` | `/admin/login` | Admin login page (form or JSON `{username, password}`) |
+| `GET` | `/admin/logout` | Clears `dsh_cloud_admin_session` cookie |
+| `GET` | `/cloud-api/v1/admin/llm/providers` | Lists all configured LLM providers (API keys redacted) |
+| `PUT` | `/cloud-api/v1/admin/llm/providers/<id>` | Creates or updates a provider and reloads the LLM proxy |
+| `DELETE` | `/cloud-api/v1/admin/llm/providers/<id>` | Deletes a provider and reloads the LLM proxy |
+| `POST` | `/cloud-api/v1/admin/llm/providers/<id>/test` | Probes `<baseUrl>/models` to verify connectivity and credentials |
+| `POST` | `/cloud-api/v1/admin/llm/discover-models` | Queries an upstream `/models` endpoint to auto-populate model specs |
+| `POST` | `/cloud-api/v1/admin/llm/refresh-instances` | Restarts running tenant instances to apply catalog changes (`?force=1` supported) |
+
+## Data Directory Layout
+
+```text
+<data-dir>/
+├── dsh-cloud.sqlite                 # Control-plane DB (WAL mode): tenants, instances, llm_providers
+├── tenants/<tenant>/home/           # Persistent volume mounted as /home/dsh
+│   ├── .dsh/                        # Standard $DSH_HOME (compatible with Desktop ~/.dsh)
+│   └── workspaces/default/          # Default agent workspace directory
+└── runtime-secrets/<tenant>/        # Ephemeral per-boot files (0700/0600)
+    ├── gateway-secret               # Unlinked immediately by @deepseek-ai/dsh-cloud-guest
+    └── cloud-llm.patch.yml          # Generated managed LLM Cordis overlay
+```
+
+## Production Deployment Checklist
+
+- Set `--allow-dev-login=false` (`DSH_CLOUD_ALLOW_DEV_LOGIN=false`).
+- Configure a strong `DSH_CLOUD_AUTH_SECRET` (at least 32 random bytes) and explicit `DSH_CLOUD_ADMIN_PASSWORD` / `DSH_CLOUD_ADMIN_TOKEN`.
+- Configure `DSH_CLOUD_OIDC_ISSUER` and `DSH_CLOUD_OIDC_JWKS_URL` for RS256 OIDC JWT authentication.
+- Set `DSH_CLOUD_PUBLIC_URL` to your `https://...` origin so session cookies automatically set `Secure` and DSH validates `--trusted-host`.
+- Keep `--llm-proxy-listen` bound to a loopback or host-internal interface unreachable from external networks.
+- Note on single-domain routing: `/u/<tenant>/` shares browser origin `localStorage` across tenants if one user switches accounts in the same browser profile; use separate browser profiles when testing multiple tenants.
+
+## Testing
+
+Run the Go control-plane test suite with the race detector:
+
+```sh
+go test -v -race ./...
+```
+
+The guest plugin unit tests live in [`guest-plugin/tests/cloud-guest.spec.ts`](guest-plugin/tests/cloud-guest.spec.ts) and run within the `deepseek-harness` workspace test harness.
+
+## Phase 2 (Firecracker MicroVM)
+
+[`internal/runtime/firecracker.go`](internal/runtime/firecracker.go) defines the `FirecrackerDriver` contract, per-tenant sparse `ext4` volume layout, `virtio-vsock` `CONNECT 3080` dialer, and `nftables` TAP egress isolation ruleset (blocking East-West, RFC1918, and cloud metadata `169.254.169.254`), paired with [`images/build-firecracker-rootfs.sh`](images/build-firecracker-rootfs.sh) for Linux KVM hosts:
+
+```sh
+./images/build-firecracker-rootfs.sh localhost/dsh-cloud-guest:latest /var/lib/dsh-cloud/rootfs.ext4 2048
+```
+
+## Further Reading
+
+- [`guest-plugin/README.md`](guest-plugin/README.md) — `@deepseek-ai/dsh-cloud-guest` authentication and `/_dsh_cloud/status` probe reference.
+- [`docs/2026-12-21-dsh-cloud-multi-user-orchestration.md`](docs/2026-12-21-dsh-cloud-multi-user-orchestration.md) — Architecture design note, alternatives considered, and risk analysis.

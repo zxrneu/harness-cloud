@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Cloud-Gast",
+    "description": "Authentifiziert über das dsh-cloud-Gateway weitergeleitete Anfragen und meldet Aktivität sowie geplante Weckzeiten."
+  }
+}

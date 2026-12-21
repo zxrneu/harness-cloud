@@ -1,0 +1,292 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/config"
+	"github.com/deepseek-ai/dsh-cloud/internal/llmproxy"
+	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
+)
+
+type fakeDriver struct {
+	dataDir      string
+	mu           sync.Mutex
+	startCount   atomic.Int32
+	stopCount    atomic.Int32
+	activeTasks  atomic.Bool
+	nextSched    atomic.Value // string
+	failStart    atomic.Bool
+	onProbe      func()
+	onStop       func()
+	servers      map[string]*httptest.Server
+}
+
+func (d *fakeDriver) Name() string { return "fake" }
+
+func (d *fakeDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
+	dir := filepath.Join(d.dataDir, "tenants", tenantID, "home")
+	if err := os.MkdirAll(filepath.Join(dir, ".dsh"), 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func (d *fakeDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.InstanceHandle, error) {
+	d.startCount.Add(1)
+	if d.failStart.Load() {
+		return nil, context.DeadlineExceeded
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == GuestStatusPath {
+			if r.Header.Get(GatewaySecretHeader) != spec.GatewaySecret {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if d.onProbe != nil {
+				d.onProbe()
+			}
+			var schedPtr *string
+			if v, ok := d.nextSched.Load().(string); ok && v != "" {
+				schedPtr = &v
+			}
+			_ = json.NewEncoder(w).Encode(GuestStatus{
+				Ready:           true,
+				ActiveTasks:     d.activeTasks.Load(),
+				NextScheduledAt: schedPtr,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	d.mu.Lock()
+	if d.servers == nil {
+		d.servers = make(map[string]*httptest.Server)
+	}
+	d.servers[spec.TenantID] = srv
+	d.mu.Unlock()
+
+	addr := srv.Listener.Addr().String()
+	return &runtime.InstanceHandle{
+		RuntimeID: "fake-" + spec.TenantID,
+		Endpoint:  srv.URL,
+		Transport: srv.Client().Transport,
+		DialRaw: func(ctx context.Context) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		},
+	}, nil
+}
+
+func (d *fakeDriver) Stop(_ context.Context, tenantID string, _ string, _ time.Duration) error {
+	if d.onStop != nil {
+		d.onStop()
+	}
+	d.stopCount.Add(1)
+	d.mu.Lock()
+	srv := d.servers[tenantID]
+	delete(d.servers, tenantID)
+	d.mu.Unlock()
+	if srv != nil {
+		srv.Close()
+	}
+	return nil
+}
+
+func (d *fakeDriver) ListManaged(_ context.Context) ([]runtime.ManagedInstance, error) {
+	return nil, nil
+}
+
+func TestSingleflightIdleReapAndScheduleWake(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.IdleTimeout = 50 * time.Millisecond
+	cfg.ScheduleWakeLead = 30 * time.Second
+	cfg.ScheduleMinAwake = 50 * time.Millisecond
+	cfg.BootTimeout = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "dsh-cloud.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	proxy, err := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	if err != nil {
+		t.Fatalf("llmproxy.New: %v", err)
+	}
+
+	drv := &fakeDriver{dataDir: dir}
+	drv.activeTasks.Store(true)
+	dueTime := time.Now().UTC().Add(5 * time.Second).Format(time.RFC3339Nano)
+	drv.nextSched.Store(dueTime)
+
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	defer mgr.Shutdown(context.Background())
+
+	// Concurrent EnsureRunning calls coalesce into one singleflight boot.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+				t.Errorf("EnsureRunning: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := drv.startCount.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced start, got %d", got)
+	}
+
+	// While activeTasks is true, idle reaper must NOT stop the instance.
+	time.Sleep(80 * time.Millisecond)
+	mgr.ReapIdleOnce(context.Background())
+	if _, ok := mgr.GetRunning("alice"); !ok {
+		t.Fatal("reaper stopped tenant while activeTasks was true")
+	}
+
+	// Once activeTasks becomes false, idle reaper stops the instance and persists nextScheduledAt.
+	drv.activeTasks.Store(false)
+	mgr.ReapIdleOnce(context.Background())
+	if _, ok := mgr.GetRunning("alice"); ok {
+		t.Fatal("expected idle tenant to be stopped")
+	}
+	rec, err := st.GetInstance(context.Background(), "alice")
+	if err != nil || rec.NextScheduledAt == nil {
+		t.Fatalf("expected persisted nextScheduledAt, got rec=%+v err=%v", rec, err)
+	}
+
+	// ScheduleWakeLoop wakes the stopped tenant because nextScheduledAt is within ScheduleWakeLead.
+	mgr.WakeDueSchedulesOnce(context.Background())
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := mgr.GetRunning("alice"); ok {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, ok := mgr.GetRunning("alice"); !ok {
+		t.Fatal("expected WakeDueSchedulesOnce to wake alice")
+	}
+	if got := drv.startCount.Load(); got != 2 {
+		t.Fatalf("expected 2 total starts (initial + schedule wake), got %d", got)
+	}
+}
+
+func TestStopBarrierPreventsOverlappingStartAndMidProbeTrafficAbortsReap(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.IdleTimeout = 40 * time.Millisecond
+	cfg.BootTimeout = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	proxy, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+
+	// 1. Mid-probe traffic arrival must cancel idle reaping.
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	var probeHookActive atomic.Bool
+	drv := &fakeDriver{
+		dataDir: dir,
+		onProbe: func() {
+			if probeHookActive.CompareAndSwap(true, false) {
+				close(probeEntered)
+				<-probeRelease
+			}
+		},
+	}
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	defer mgr.Shutdown(context.Background())
+
+	if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	probeHookActive.Store(true)
+	reapDone := make(chan struct{})
+	go func() {
+		mgr.ReapIdleOnce(context.Background())
+		close(reapDone)
+	}()
+	<-probeEntered
+	mgr.TouchTraffic("alice")
+	close(probeRelease)
+	<-reapDone
+
+	if _, ok := mgr.GetRunning("alice"); !ok {
+		t.Fatal("expected idle reap to abort when fresh traffic arrived during status probe")
+	}
+
+	// 2. Concurrent EnsureRunning must wait for in-flight StopInstance to finish before calling Start.
+	stopEntered := make(chan struct{})
+	stopRelease := make(chan struct{})
+	var stopHookActive atomic.Bool
+	stopHookActive.Store(true)
+	drv.onStop = func() {
+		if stopHookActive.CompareAndSwap(true, false) {
+			close(stopEntered)
+			<-stopRelease
+		}
+	}
+
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- mgr.StopInstance(context.Background(), "alice", true) }()
+	<-stopEntered
+
+	startsBeforeRelease := drv.startCount.Load()
+	ensureDone := make(chan error, 1)
+	go func() {
+		_, err := mgr.EnsureRunning(context.Background(), "alice")
+		ensureDone <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+	if drv.startCount.Load() != startsBeforeRelease {
+		t.Fatal("EnsureRunning called driver.Start while driver.Stop was still in progress")
+	}
+	close(stopRelease)
+	if err := <-stopDone; err != nil {
+		t.Fatalf("StopInstance: %v", err)
+	}
+	if err := <-ensureDone; err != nil {
+		t.Fatalf("EnsureRunning after stop: %v", err)
+	}
+	if drv.startCount.Load() != startsBeforeRelease+1 {
+		t.Fatalf("expected exactly one replacement start after stop completed, got %d", drv.startCount.Load())
+	}
+
+	// 3. Failed boot records LastError on TenantStatus.
+	drv.failStart.Store(true)
+	if _, err := mgr.EnsureRunning(context.Background(), "bob"); err == nil {
+		t.Fatal("expected bob boot to fail")
+	}
+	bobStatus, err := mgr.Status(context.Background(), "bob")
+	if err != nil {
+		t.Fatalf("Status(bob): %v", err)
+	}
+	if bobStatus.LastError == "" {
+		t.Fatal("expected LastError to be populated after failed boot")
+	}
+}

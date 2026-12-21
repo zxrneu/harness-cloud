@@ -1,0 +1,50 @@
+# Cloud guest overlay for standard `dsh --profile web` inside dsh-cloud containers and MicroVMs.
+# Keeps `directory-picker` on `dsh-host-directory-picker-auto` so its browser face wires the in-page
+# directory browser (`browse` is selected automatically in headless Linux containers and non-loopback binds).
+
+- id: web-runtime
+  config:
+    publicUrl: !!js ctx.webStartup.publicUrl
+    surfaceContext: true
+    openBrowser: false
+    printUrl: false
+
+- id: authentication-token
+  disabled: true
+
+- id: remote-connection
+  disabled: true
+
+- id: open-in-app
+  disabled: true
+
+- id: ui-open-in-app
+  disabled: true
+
+# Disable official DeepSeek Account login and first-run credential onboarding in dsh-cloud;
+# unified LLM providers are managed centrally by dsh-cloud administrators.
+- id: deepseek-account
+  disabled: true
+
+- id: llm-deepseek-account
+  disabled: true
+
+- id: ui-settings-account
+  disabled: true
+
+- id: ui-account-notifications
+  disabled: true
+
+- id: deepseek-chat-import
+  disabled: true
+
+- id: ui-settings-models
+  config:
+    credentialOnboarding: false
+
+- insert:
+    - id: cloud-guest
+      name: '../guest-plugin/lib/index.js'
+      config:
+        secretFile: !!js process.env.DSH_CLOUD_SECRET_FILE ?? '/run/dsh-cloud/gateway-secret'
+        unlinkSecretFile: !!js process.env.DSH_CLOUD_KEEP_SECRET_FILE !== '1'

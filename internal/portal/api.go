@@ -1,0 +1,345 @@
+package portal
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
+)
+
+// Handler exposes authenticated per-tenant lifecycle controls and Desktop-compatible $DSH_HOME export/import.
+type Handler struct {
+	auth            *auth.Authenticator
+	manager         *orchestrator.Manager
+	maxImportBytes  int64
+}
+
+// NewHandler creates the self-service /cloud-api/v1/me/* HTTP handler.
+func NewHandler(a *auth.Authenticator, m *orchestrator.Manager, maxImportBytes int64) *Handler {
+	if maxImportBytes <= 0 {
+		maxImportBytes = 512 * 1024 * 1024
+	}
+	return &Handler{
+		auth:           a,
+		manager:        m,
+		maxImportBytes: maxImportBytes,
+	}
+}
+
+// Register mounts all /cloud-api/v1/me/* routes on mux.
+func (h *Handler) Register(mux *http.ServeMux) {
+	mux.HandleFunc("/cloud-api/v1/me/status", h.handleStatus)
+	mux.HandleFunc("/cloud-api/v1/me/start", h.handleStart)
+	mux.HandleFunc("/cloud-api/v1/me/stop", h.handleStop)
+	mux.HandleFunc("/cloud-api/v1/me/restart", h.handleRestart)
+	mux.HandleFunc("/cloud-api/v1/me/dsh-home/export", h.handleExportHome)
+	mux.HandleFunc("/cloud-api/v1/me/dsh-home/import", h.handleImportHome)
+}
+
+func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	principal, err := h.auth.AuthenticateRequest(r)
+	if err != nil {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	status, err := h.manager.Status(r.Context(), principal.TenantID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	principal, err := h.auth.AuthenticateRequest(r)
+	if err != nil {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if _, err := h.manager.EnsureRunning(r.Context(), principal.TenantID); err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	status, _ := h.manager.Status(r.Context(), principal.TenantID)
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	principal, err := h.auth.AuthenticateRequest(r)
+	if err != nil {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	force := r.URL.Query().Get("force") == "1"
+	if err := h.manager.StopInstance(r.Context(), principal.TenantID, force); err != nil {
+		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	status, _ := h.manager.Status(r.Context(), principal.TenantID)
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	principal, err := h.auth.AuthenticateRequest(r)
+	if err != nil {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	force := r.URL.Query().Get("force") == "1"
+	if err := h.manager.StopInstance(r.Context(), principal.TenantID, force); err != nil {
+		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if _, err := h.manager.EnsureRunning(r.Context(), principal.TenantID); err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	status, _ := h.manager.Status(r.Context(), principal.TenantID)
+	writeJSON(w, http.StatusOK, status)
+}
+
+// handleExportHome stops the tenant instance cleanly and streams a Desktop-compatible .dsh tar.gz archive.
+func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	principal, err := h.auth.AuthenticateRequest(r)
+	if err != nil {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	force := r.URL.Query().Get("force") == "1"
+	headersWritten := false
+	err = h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
+		dshHome := filepath.Join(volumePath, ".dsh")
+		if err := os.MkdirAll(dshHome, 0o700); err != nil {
+			return err
+		}
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "dsh-home-"+principal.TenantID+".tar.gz"))
+		w.Header().Set("Cache-Control", "no-store")
+		headersWritten = true
+		return archiveDshHome(dshHome, w)
+	})
+	if err != nil && !headersWritten {
+		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+// handleImportHome stops the tenant instance, validates a Desktop ~/.dsh tar.gz archive, and swaps it atomically.
+func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	principal, err := h.auth.AuthenticateRequest(r)
+	if err != nil {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	force := r.URL.Query().Get("force") == "1"
+	r.Body = http.MaxBytesReader(w, r.Body, h.maxImportBytes)
+
+	err = h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
+		return replaceDshHomeFromTarGz(volumePath, r.Body, h.maxImportBytes)
+	})
+	if err != nil {
+		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		if errors.Is(err, errInvalidArchive) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"imported": true, "tenantId": principal.TenantID})
+}
+
+var errInvalidArchive = errors.New("invalid archive")
+
+func archiveDshHome(dshHome string, dst io.Writer) error {
+	gz := gzip.NewWriter(dst)
+	defer gz.Close()
+	tw := tar.NewWriter(gz)
+	defer tw.Close()
+
+	return filepath.Walk(dshHome, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(dshHome, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		slashRel := filepath.ToSlash(rel)
+		// Exclude rebuildable cache and platform-specific node_modules from portable $DSH_HOME archives.
+		if slashRel == "cache" || strings.HasPrefix(slashRel, "cache/") ||
+			strings.Contains("/"+slashRel+"/", "/node_modules/") {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		hdr, err := tar.FileInfoHeader(info, "")
+		if err != nil {
+			return err
+		}
+		hdr.Name = slashRel
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.Copy(tw, f)
+		return err
+	})
+}
+
+func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBytes int64) error {
+	stageDir, err := os.MkdirTemp(volumePath, ".dsh-import-*")
+	if err != nil {
+		return err
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	gz, err := gzip.NewReader(src)
+	if err != nil {
+		return fmt.Errorf("%w: invalid gzip stream: %v", errInvalidArchive, err)
+	}
+	defer gz.Close()
+
+	tr := tar.NewReader(gz)
+	var totalBytes int64
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("%w: invalid tar stream: %v", errInvalidArchive, err)
+		}
+		// Reject symlinks, hardlinks, and device nodes to prevent container escape.
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeDir {
+			return fmt.Errorf("%w: unsupported archive entry type %d for %q", errInvalidArchive, hdr.Typeflag, hdr.Name)
+		}
+		clean := filepath.Clean(strings.TrimPrefix(hdr.Name, "./"))
+		if clean == "." || clean == "" {
+			continue
+		}
+		if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("%w: illegal path %q", errInvalidArchive, hdr.Name)
+		}
+		target := filepath.Join(stageDir, clean)
+		if !strings.HasPrefix(target, stageDir+string(filepath.Separator)) {
+			return fmt.Errorf("%w: path escapes target root %q", errInvalidArchive, hdr.Name)
+		}
+		if hdr.Typeflag == tar.TypeDir {
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			return err
+		}
+		if hdr.Size < 0 || totalBytes+hdr.Size > maxUncompressedBytes {
+			return fmt.Errorf("%w: uncompressed size exceeds limit", errInvalidArchive)
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(tr, maxUncompressedBytes-totalBytes+1))
+		closeErr := out.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		totalBytes += n
+		if totalBytes > maxUncompressedBytes {
+			return fmt.Errorf("%w: uncompressed size exceeds limit", errInvalidArchive)
+		}
+	}
+
+	liveDir := filepath.Join(volumePath, ".dsh")
+	backupDir := filepath.Join(volumePath, fmt.Sprintf(".dsh.bak.%d", time.Now().UTC().UnixNano()))
+	if _, err := os.Stat(liveDir); err == nil {
+		if err := os.Rename(liveDir, backupDir); err != nil {
+			return fmt.Errorf("backup existing .dsh: %w", err)
+		}
+	}
+	if err := os.Rename(stageDir, liveDir); err != nil {
+		// Best-effort rollback of previous .dsh on swap failure.
+		if _, statErr := os.Stat(backupDir); statErr == nil {
+			_ = os.Rename(backupDir, liveDir)
+		}
+		return fmt.Errorf("activate imported .dsh: %w", err)
+	}
+	success = true
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}

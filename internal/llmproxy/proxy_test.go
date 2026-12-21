@@ -1,0 +1,215 @@
+package llmproxy
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
+)
+
+func TestVirtualTokenSwapRevocationAndQuota(t *testing.T) {
+	var seenAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"ok\":true}\n\n")
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	_, err = st.EnsureTenant(context.Background(), store.TenantRecord{
+		TenantID:       "alice",
+		NodeID:         "node-1",
+		Driver:         "podman",
+		VolumePath:     t.TempDir(),
+		DiskQuotaBytes: 1024,
+		LLMTokenQuota:  100,
+	})
+	if err != nil {
+		t.Fatalf("EnsureTenant: %v", err)
+	}
+
+	proxy, err := New(upstream.URL, "sk-master-secret", st)
+	if err != nil {
+		t.Fatalf("llmproxy.New: %v", err)
+	}
+
+	vtok, err := proxy.IssueVirtualToken("alice", time.Hour)
+	if err != nil {
+		t.Fatalf("IssueVirtualToken: %v", err)
+	}
+	if !strings.HasPrefix(vtok, "dsh_vt_") || strings.Contains(vtok, "sk-master-secret") {
+		t.Fatalf("unexpected virtual token format: %q", vtok)
+	}
+
+	// Valid virtual token swaps to master key upstream.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/internal/llm/v1/messages", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if seenAuth != "Bearer sk-master-secret" {
+		t.Fatalf("expected upstream master key, got %q", seenAuth)
+	}
+
+	// Exhausting quota blocks subsequent calls with 429.
+	if err := proxy.RecordUsage(context.Background(), "alice", 100); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	recQuota := httptest.NewRecorder()
+	reqQuota := httptest.NewRequest(http.MethodPost, "/internal/llm/v1/messages", strings.NewReader(`{}`))
+	reqQuota.Header.Set("x-api-key", vtok)
+	proxy.ServeHTTP(recQuota, reqQuota)
+	if recQuota.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on quota exhaustion, got %d", recQuota.Code)
+	}
+
+	// Revocation immediately invalidates the virtual token.
+	proxy.RevokeTenant("alice")
+	recRevoked := httptest.NewRecorder()
+	reqRevoked := httptest.NewRequest(http.MethodPost, "/internal/llm/v1/messages", strings.NewReader(`{}`))
+	reqRevoked.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(recRevoked, reqRevoked)
+	if recRevoked.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after revocation, got %d", recRevoked.Code)
+	}
+}
+
+func TestStreamingSSEAutoAccountsUsageAndTripsQuota(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":40}}}\n\n")
+		_, _ = io.WriteString(w, "event: message_delta\ndata: {\"usage\":{\"output_tokens\":60}}\n\n")
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "quota.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	_, _ = st.EnsureTenant(context.Background(), store.TenantRecord{
+		TenantID:       "bob",
+		NodeID:         "node-1",
+		Driver:         "podman",
+		VolumePath:     t.TempDir(),
+		DiskQuotaBytes: 1024,
+		LLMTokenQuota:  100,
+	})
+
+	proxy, err := New(upstream.URL, "sk-master", st)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	vtok, err := proxy.IssueVirtualToken("bob", time.Hour)
+	if err != nil {
+		t.Fatalf("IssueVirtualToken: %v", err)
+	}
+
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodPost, "/internal/llm/v1/messages", strings.NewReader(`{}`))
+	req1.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 on first call, got %d", rec1.Code)
+	}
+
+	tenant, err := st.GetTenant(context.Background(), "bob")
+	if err != nil || tenant.LLMTokensUsed != 100 {
+		t.Fatalf("expected automatic usage accounting to record 100 tokens, got %+v err=%v", tenant, err)
+	}
+
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/internal/llm/v1/messages", strings.NewReader(`{}`))
+	req2.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on second call after automatic usage reached quota, got %d", rec2.Code)
+	}
+}
+
+func TestMultiProviderDynamicRoutingAndHotKeyReload(t *testing.T) {
+	var seenPath, seenAuth, seenAnthropicKey, seenGeminiKey string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		seenAuth = r.Header.Get("Authorization")
+		seenAnthropicKey = r.Header.Get("x-api-key")
+		seenGeminiKey = r.Header.Get("x-goog-api-key")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"usage":{"total_tokens":25}}`)
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "multi.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	_, _ = st.EnsureTenant(context.Background(), store.TenantRecord{
+		TenantID: "alice", NodeID: "n1", Driver: "local", VolumePath: t.TempDir(),
+	})
+
+	_, _ = st.UpsertLLMProvider(context.Background(), store.LLMProviderRecord{
+		ProviderID: "corp-openai", DisplayName: "Corp OpenAI", Protocol: "openai-completions",
+		BaseURL: upstream.URL + "/v1", APIKey: "sk-openai-v1", Enabled: true,
+		Models: []store.LLMModelSpec{{ID: "gpt-4o"}},
+	})
+	_, _ = st.UpsertLLMProvider(context.Background(), store.LLMProviderRecord{
+		ProviderID: "corp-gemini", DisplayName: "Corp Gemini", Protocol: "google-generative-ai",
+		BaseURL: upstream.URL + "/v1beta", APIKey: "AIza-gemini-key", Enabled: true,
+		Models: []store.LLMModelSpec{{ID: "gemini-2.5-pro"}},
+	})
+
+	proxy, _ := New("https://api.deepseek.com", "", st)
+	_ = proxy.ReloadProviders(context.Background())
+	vtok, _ := proxy.IssueVirtualToken("alice", time.Hour)
+
+	// OpenAI route injects Bearer key and joins /v1 + /chat/completions.
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodPost, "/internal/llm/p/corp-openai/chat/completions", strings.NewReader(`{}`))
+	req1.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || seenPath != "/v1/chat/completions" || seenAuth != "Bearer sk-openai-v1" || seenAnthropicKey != "" {
+		t.Fatalf("openai route mismatch: code=%d path=%q auth=%q x-api-key=%q", rec1.Code, seenPath, seenAuth, seenAnthropicKey)
+	}
+
+	// Hot key update takes effect immediately without restarting tenant instance.
+	_, _ = st.UpsertLLMProvider(context.Background(), store.LLMProviderRecord{
+		ProviderID: "corp-openai", DisplayName: "Corp OpenAI", Protocol: "openai-completions",
+		BaseURL: upstream.URL + "/v1", APIKey: "sk-openai-v2", Enabled: true,
+		Models: []store.LLMModelSpec{{ID: "gpt-4o"}},
+	})
+	_ = proxy.ReloadProviders(context.Background())
+
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/internal/llm/p/corp-openai/chat/completions", strings.NewReader(`{}`))
+	req2.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || seenAuth != "Bearer sk-openai-v2" {
+		t.Fatalf("expected hot-reloaded key sk-openai-v2, got code=%d auth=%q", rec2.Code, seenAuth)
+	}
+
+	// Gemini route accepts x-goog-api-key virtual token and injects real Gemini key.
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodPost, "/internal/llm/p/corp-gemini/models/gemini-2.5-pro:generateContent", strings.NewReader(`{}`))
+	req3.Header.Set("x-goog-api-key", vtok)
+	proxy.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK || seenGeminiKey != "AIza-gemini-key" || seenPath != "/v1beta/models/gemini-2.5-pro:generateContent" {
+		t.Fatalf("gemini route mismatch: code=%d path=%q key=%q", rec3.Code, seenPath, seenGeminiKey)
+	}
+}

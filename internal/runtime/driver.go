@@ -1,0 +1,70 @@
+package runtime
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"time"
+)
+
+// NetworkPolicy defines the isolation boundary enforced around every tenant runtime instance.
+type NetworkPolicy struct {
+	AllowPublicInternet   bool
+	BlockEastWest         bool
+	BlockRFC1918          bool
+	BlockCloudMetadata    bool // 169.254.169.254
+	AllowHostLLMProxyPort int
+	OutboundHTTPProxy     string
+}
+
+// DefaultNetworkPolicy allows public Internet egress while blocking tenant East-West, RFC1918, and IMDS.
+func DefaultNetworkPolicy(llmProxyPort int, outboundProxy string) NetworkPolicy {
+	return NetworkPolicy{
+		AllowPublicInternet:   true,
+		BlockEastWest:         true,
+		BlockRFC1918:          true,
+		BlockCloudMetadata:    true,
+		AllowHostLLMProxyPort: llmProxyPort,
+		OutboundHTTPProxy:     outboundProxy,
+	}
+}
+
+// StartSpec describes all inputs required by a RuntimeDriver to launch one tenant's standard DSH instance.
+type StartSpec struct {
+	TenantID         string
+	VolumePath       string // Host path mounted as /home/dsh (contains .dsh and workspaces)
+	PublicBaseURL    string // e.g. https://cloud.example.com/u/alice/
+	TrustedAuthority string // e.g. cloud.example.com
+	GatewaySecret    string // Per-boot 256-bit base64url secret passed via ephemeral file
+	LLMVirtualToken  string // Per-boot dsh_vt_* token accepted only by the host LLM proxy
+	LLMProxyBaseURL  string // Internal LLM proxy URL reachable from inside the instance
+	LLMPatchFile     string // Optional host path of generated cloud-llm.patch.yml for admin-managed LLMs
+	Network          NetworkPolicy
+	CPUMilli         int
+	MemoryBytes      int64
+	DiskQuotaBytes   int64
+}
+
+// InstanceHandle represents one running runtime instance reachable by the gateway and orchestrator.
+type InstanceHandle struct {
+	RuntimeID string
+	Endpoint  string // e.g. http://127.0.0.1:41234 or vsock://1001:3080
+	Transport http.RoundTripper
+	DialRaw   func(ctx context.Context) (net.Conn, error)
+}
+
+// ManagedInstance describes a container or MicroVM discovered during crash reconciliation.
+type ManagedInstance struct {
+	TenantID  string
+	RuntimeID string
+	Endpoint  string
+}
+
+// RuntimeDriver abstracts container (Podman) and MicroVM (Firecracker) execution backends.
+type RuntimeDriver interface {
+	Name() string
+	EnsureVolume(ctx context.Context, tenantID string, quotaBytes int64) (string, error)
+	Start(ctx context.Context, spec StartSpec) (*InstanceHandle, error)
+	Stop(ctx context.Context, tenantID string, runtimeID string, grace time.Duration) error
+	ListManaged(ctx context.Context) ([]ManagedInstance, error)
+}
