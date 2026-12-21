@@ -44,17 +44,39 @@ type Proxy struct {
 // New creates a host-side LLM egress proxy forwarding legacy paths to upstreamBaseURL with masterAPIKey
 // and dynamic `/internal/llm/p/<providerId>/*` paths to admin-configured providers stored in st.
 func New(upstreamBaseURL, masterAPIKey string, st *store.Store) (*Proxy, error) {
-	parsed, err := url.Parse(strings.TrimRight(upstreamBaseURL, "/"))
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return nil, fmt.Errorf("llmproxy: invalid upstream URL %q", upstreamBaseURL)
+	parsed, rp, err := buildLegacyReverseProxy(upstreamBaseURL, masterAPIKey)
+	if err != nil {
+		return nil, err
 	}
-	p := &Proxy{
+	return &Proxy{
 		upstreamURL:  parsed,
 		masterAPIKey: masterAPIKey,
 		store:        st,
+		reverseProxy: rp,
 		byToken:      make(map[string]TokenRecord),
 		byTenant:     make(map[string]string),
 		providers:    make(map[string]store.LLMProviderRecord),
+	}, nil
+}
+
+// UpdateLegacyUpstream hot-reloads the legacy fallback upstream base URL and master API key.
+func (p *Proxy) UpdateLegacyUpstream(upstreamBaseURL, masterAPIKey string) error {
+	parsed, rp, err := buildLegacyReverseProxy(upstreamBaseURL, masterAPIKey)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.upstreamURL = parsed
+	p.masterAPIKey = masterAPIKey
+	p.reverseProxy = rp
+	p.mu.Unlock()
+	return nil
+}
+
+func buildLegacyReverseProxy(upstreamBaseURL, masterAPIKey string) (*url.URL, *httputil.ReverseProxy, error) {
+	parsed, err := url.Parse(strings.TrimRight(strings.TrimSpace(upstreamBaseURL), "/"))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return nil, nil, fmt.Errorf("llmproxy: invalid upstream URL %q", upstreamBaseURL)
 	}
 	rp := httputil.NewSingleHostReverseProxy(parsed)
 	rp.FlushInterval = -1 // immediate flush for SSE token streams
@@ -64,13 +86,12 @@ func New(upstreamBaseURL, masterAPIKey string, st *store.Store) (*Proxy, error) 
 		req.Host = parsed.Host
 		req.Header.Del("Accept-Encoding")
 		scrubAuthHeaders(req)
-		if p.masterAPIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+p.masterAPIKey)
-			req.Header.Set("x-api-key", p.masterAPIKey)
+		if masterAPIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+masterAPIKey)
+			req.Header.Set("x-api-key", masterAPIKey)
 		}
 	}
-	p.reverseProxy = rp
-	return p, nil
+	return parsed, rp, nil
 }
 
 // ReloadProviders refreshes the in-memory provider cache from SQLite so upstream key and endpoint
@@ -156,7 +177,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if p.masterAPIKey == "" {
+	p.mu.RLock()
+	masterKey := p.masterAPIKey
+	rp := p.reverseProxy
+	p.mu.RUnlock()
+
+	if masterKey == "" {
 		writeJSONError(w, http.StatusServiceUnavailable, "platform upstream DEEPSEEK_API_KEY is not configured; ask an administrator to add an LLM in /admin or configure a BYOK key")
 		return
 	}
@@ -168,7 +194,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r2.URL.Path = "/"
 	}
 	tap := &usageTapResponseWriter{ResponseWriter: w}
-	p.reverseProxy.ServeHTTP(tap, r2)
+	rp.ServeHTTP(tap, r2)
 	if tokens := tap.observedTokens(); tokens > 0 {
 		_ = p.RecordUsage(context.Background(), rec.TenantID, tokens)
 	}

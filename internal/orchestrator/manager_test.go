@@ -448,3 +448,57 @@ func TestLocalDriverLLMProxyHostAndSchedulePreservedOnBootFailure(t *testing.T) 
 		t.Fatalf("expected failed boot to preserve nextScheduledAt=%v, got %v", sched, rec.NextScheduledAt)
 	}
 }
+
+func TestUpdateConfigHotReloadPropagatesToNewBoots(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.BootTimeout = 5 * time.Second
+	cfg.DefaultCPUMilli = 2000
+	cfg.ContainerImage = "localhost/dsh-cloud-guest:v1"
+	_ = cfg.Validate()
+
+	st, err := store.Open(filepath.Join(dir, "hot.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	var captured runtime.StartSpec
+	drv := &captureSpecDriver{fakeDriver: fakeDriver{dataDir: dir}, onCapture: func(s runtime.StartSpec) {
+		captured = s
+	}}
+	proxy, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+
+	updated := cfg
+	updated.DefaultCPUMilli = 4000
+	updated.DefaultMemoryBytes = 4 * 1024 * 1024 * 1024
+	updated.ContainerImage = "ghcr.io/example/dsh-cloud-guest:v2"
+	updated.OutboundHTTPProxy = "http://proxy.internal:3128"
+	mgr.UpdateConfig(updated)
+
+	if _, err := mgr.EnsureRunning(context.Background(), "dave"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	defer func() { _ = mgr.StopInstance(context.Background(), "dave", true) }()
+
+	if mgr.RunningCount() != 1 {
+		t.Fatalf("expected RunningCount=1, got %d", mgr.RunningCount())
+	}
+	if captured.CPUMilli != 4000 || captured.ContainerImage != "ghcr.io/example/dsh-cloud-guest:v2" || captured.Network.OutboundHTTPProxy != "http://proxy.internal:3128" {
+		t.Fatalf("expected hot-updated StartSpec fields, got %+v", captured)
+	}
+}
+
+type captureSpecDriver struct {
+	fakeDriver
+	onCapture func(runtime.StartSpec)
+}
+
+func (d *captureSpecDriver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.InstanceHandle, error) {
+	if d.onCapture != nil {
+		d.onCapture(spec)
+	}
+	return d.fakeDriver.Start(ctx, spec)
+}

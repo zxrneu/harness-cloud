@@ -79,11 +79,15 @@ type bootFlight struct {
 
 // Manager owns per-tenant instance lifecycles, singleflight cold starts, idle reaping, and schedule wakeups.
 type Manager struct {
+	cfgMu    sync.RWMutex
 	cfg      config.Config
 	store    *store.Store
 	driver   runtime.RuntimeDriver
 	llmProxy *llmproxy.Proxy
 	logger   *slog.Logger
+
+	reaperResetCh chan struct{}
+	schedResetCh  chan struct{}
 
 	mu           sync.Mutex
 	active       map[string]*ActiveInstance
@@ -100,17 +104,53 @@ func NewManager(cfg config.Config, st *store.Store, driver runtime.RuntimeDriver
 		logger = slog.Default()
 	}
 	return &Manager{
-		cfg:       cfg,
-		store:     st,
-		driver:    driver,
-		llmProxy:  proxy,
-		logger:    logger,
-		active:    make(map[string]*ActiveInstance),
-		booting:   make(map[string]*bootFlight),
-		stopping:  make(map[string]chan struct{}),
-		quiesced:  make(map[string]chan struct{}),
-		lastError: make(map[string]string),
+		cfg:           cfg,
+		store:         st,
+		driver:        driver,
+		llmProxy:      proxy,
+		logger:        logger,
+		reaperResetCh: make(chan struct{}, 1),
+		schedResetCh:  make(chan struct{}, 1),
+		active:        make(map[string]*ActiveInstance),
+		booting:       make(map[string]*bootFlight),
+		stopping:      make(map[string]chan struct{}),
+		quiesced:      make(map[string]chan struct{}),
+		lastError:     make(map[string]string),
 	}
+}
+
+func (m *Manager) config() config.Config {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
+	return m.cfg
+}
+
+// UpdateConfig hot-reloads the orchestrator's runtime configuration and resets background tickers when intervals change.
+func (m *Manager) UpdateConfig(next config.Config) {
+	m.cfgMu.Lock()
+	prev := m.cfg
+	m.cfg = next
+	m.cfgMu.Unlock()
+
+	if prev.IdleCheckInterval != next.IdleCheckInterval {
+		select {
+		case m.reaperResetCh <- struct{}{}:
+		default:
+		}
+	}
+	if prev.ScheduleWakeLead != next.ScheduleWakeLead {
+		select {
+		case m.schedResetCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// RunningCount returns the number of currently running tenant instances.
+func (m *Manager) RunningCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.active)
 }
 
 // ReconcileOnStartup stops orphaned containers from a previous dsh-cloud run and resets transient DB states.
@@ -121,7 +161,7 @@ func (m *Manager) ReconcileOnStartup(ctx context.Context) error {
 	} else {
 		for _, item := range managed {
 			m.logger.Info("reconcile: stopping orphaned managed instance", "tenant", item.TenantID, "runtimeId", item.RuntimeID)
-			if stopErr := m.driver.Stop(ctx, item.TenantID, item.RuntimeID, m.cfg.StopGracePeriod); stopErr != nil {
+			if stopErr := m.driver.Stop(ctx, item.TenantID, item.RuntimeID, m.config().StopGracePeriod); stopErr != nil {
 				m.logger.Warn("reconcile: stop orphaned instance failed", "tenant", item.TenantID, "error", stopErr)
 			}
 		}
@@ -228,7 +268,7 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 	m.booting[tenantID] = flight
 	m.mu.Unlock()
 
-	bootCtx, cancel := context.WithTimeout(context.Background(), m.cfg.BootTimeout)
+	bootCtx, cancel := context.WithTimeout(context.Background(), m.config().BootTimeout)
 	defer cancel()
 
 	inst, err := m.bootInstance(bootCtx, tenantID, minAwake)
@@ -253,17 +293,18 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 }
 
 func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake time.Duration) (*ActiveInstance, error) {
-	volumePath, err := m.driver.EnsureVolume(ctx, tenantID, m.cfg.DefaultDiskQuotaBytes)
+	cfg := m.config()
+	volumePath, err := m.driver.EnsureVolume(ctx, tenantID, cfg.DefaultDiskQuotaBytes)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := m.store.EnsureTenant(ctx, store.TenantRecord{
 		TenantID:       tenantID,
-		NodeID:         m.cfg.NodeID,
+		NodeID:         cfg.NodeID,
 		Driver:         m.driver.Name(),
 		VolumePath:     volumePath,
-		DiskQuotaBytes: m.cfg.DefaultDiskQuotaBytes,
-		LLMTokenQuota:  m.cfg.DefaultLLMTokenQuota,
+		DiskQuotaBytes: cfg.DefaultDiskQuotaBytes,
+		LLMTokenQuota:  cfg.DefaultLLMTokenQuota,
 	}); err != nil {
 		return nil, err
 	}
@@ -283,11 +324,11 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 		return nil, err
 	}
 
-	llmPort := extractPort(m.cfg.LLMProxyListenAddr)
-	llmProxyHost := m.resolveLLMProxyHost()
+	llmPort := extractPort(cfg.LLMProxyListenAddr)
+	llmProxyHost := m.resolveLLMProxyHostWith(cfg)
 	llmProxyURL := fmt.Sprintf("http://%s:%d/internal/llm", llmProxyHost, llmPort)
 
-	patchDir := filepath.Join(m.cfg.DataDir, "runtime-secrets", tenantID)
+	patchDir := filepath.Join(cfg.DataDir, "runtime-secrets", tenantID)
 	patchPath := filepath.Join(patchDir, "cloud-llm.patch.yml")
 	var llmPatchFile string
 	providers, pErr := m.store.ListLLMProviders(ctx)
@@ -310,16 +351,17 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 	handle, err := m.driver.Start(ctx, runtime.StartSpec{
 		TenantID:         tenantID,
 		VolumePath:       volumePath,
-		PublicBaseURL:    m.cfg.PublicBaseURL + "/u/" + tenantID + "/",
-		TrustedAuthority: m.cfg.PublicAuthority(),
+		PublicBaseURL:    cfg.PublicBaseURL + "/u/" + tenantID + "/",
+		TrustedAuthority: cfg.PublicAuthority(),
 		GatewaySecret:    gatewaySecret,
 		LLMVirtualToken:  virtualToken,
 		LLMProxyBaseURL:  llmProxyURL,
 		LLMPatchFile:     llmPatchFile,
-		Network:          runtime.DefaultNetworkPolicy(llmPort, m.cfg.OutboundHTTPProxy),
-		CPUMilli:         m.cfg.DefaultCPUMilli,
-		MemoryBytes:      m.cfg.DefaultMemoryBytes,
-		DiskQuotaBytes:   m.cfg.DefaultDiskQuotaBytes,
+		Network:          runtime.DefaultNetworkPolicy(llmPort, cfg.OutboundHTTPProxy),
+		ContainerImage:   cfg.ContainerImage,
+		CPUMilli:         cfg.DefaultCPUMilli,
+		MemoryBytes:      cfg.DefaultMemoryBytes,
+		DiskQuotaBytes:   cfg.DefaultDiskQuotaBytes,
 	})
 	if err != nil {
 		m.llmProxy.RevokeTenant(tenantID)
@@ -488,7 +530,7 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, force bool,
 	}
 
 	m.llmProxy.RevokeTenant(tenantID)
-	stopErr := m.driver.Stop(ctx, tenantID, inst.Handle.RuntimeID, m.cfg.StopGracePeriod)
+	stopErr := m.driver.Stop(ctx, tenantID, inst.Handle.RuntimeID, m.config().StopGracePeriod)
 
 	if probeErr == nil {
 		_ = m.store.UpdateInstance(context.Background(), store.InstanceRecord{
@@ -509,17 +551,18 @@ func (m *Manager) WithQuiescedTenant(ctx context.Context, tenantID string, force
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return err
 	}
-	volumePath, err := m.driver.EnsureVolume(ctx, tenantID, m.cfg.DefaultDiskQuotaBytes)
+	cfg := m.config()
+	volumePath, err := m.driver.EnsureVolume(ctx, tenantID, cfg.DefaultDiskQuotaBytes)
 	if err != nil {
 		return err
 	}
 	if _, err := m.store.EnsureTenant(ctx, store.TenantRecord{
 		TenantID:       tenantID,
-		NodeID:         m.cfg.NodeID,
+		NodeID:         cfg.NodeID,
 		Driver:         m.driver.Name(),
 		VolumePath:     volumePath,
-		DiskQuotaBytes: m.cfg.DefaultDiskQuotaBytes,
-		LLMTokenQuota:  m.cfg.DefaultLLMTokenQuota,
+		DiskQuotaBytes: cfg.DefaultDiskQuotaBytes,
+		LLMTokenQuota:  cfg.DefaultLLMTokenQuota,
 	}); err != nil {
 		return err
 	}
@@ -550,17 +593,18 @@ func (m *Manager) Status(ctx context.Context, tenantID string) (TenantStatus, er
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return TenantStatus{}, err
 	}
-	vol, err := m.driver.EnsureVolume(ctx, tenantID, m.cfg.DefaultDiskQuotaBytes)
+	cfg := m.config()
+	vol, err := m.driver.EnsureVolume(ctx, tenantID, cfg.DefaultDiskQuotaBytes)
 	if err != nil {
 		return TenantStatus{}, err
 	}
 	tenant, err := m.store.EnsureTenant(ctx, store.TenantRecord{
 		TenantID:       tenantID,
-		NodeID:         m.cfg.NodeID,
+		NodeID:         cfg.NodeID,
 		Driver:         m.driver.Name(),
 		VolumePath:     vol,
-		DiskQuotaBytes: m.cfg.DefaultDiskQuotaBytes,
-		LLMTokenQuota:  m.cfg.DefaultLLMTokenQuota,
+		DiskQuotaBytes: cfg.DefaultDiskQuotaBytes,
+		LLMTokenQuota:  cfg.DefaultLLMTokenQuota,
 	})
 	if err != nil {
 		return TenantStatus{}, err
@@ -686,6 +730,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 
 // ReapIdleOnce checks all running instances once and stops any that are idle with no active tasks.
 func (m *Manager) ReapIdleOnce(ctx context.Context) {
+	idleTimeout := m.config().IdleTimeout
 	now := time.Now().UTC()
 	m.mu.Lock()
 	candidates := make([]*ActiveInstance, 0, len(m.active))
@@ -693,14 +738,14 @@ func (m *Manager) ReapIdleOnce(ctx context.Context) {
 		if now.Before(inst.MinAwakeUntil) {
 			continue
 		}
-		if now.Sub(inst.LastTrafficAt) >= m.cfg.IdleTimeout {
+		if now.Sub(inst.LastTrafficAt) >= idleTimeout {
 			candidates = append(candidates, inst)
 		}
 	}
 	m.mu.Unlock()
 
 	for _, inst := range candidates {
-		err := m.stopInstance(ctx, inst.TenantID, false, m.cfg.IdleTimeout)
+		err := m.stopInstance(ctx, inst.TenantID, false, idleTimeout)
 		if errors.Is(err, ErrActiveTasksBlockStop) {
 			m.logger.Debug("reaper: deferring stop because guest reports activeTasks", "tenant", inst.TenantID)
 		} else if err != nil {
@@ -711,7 +756,8 @@ func (m *Manager) ReapIdleOnce(ctx context.Context) {
 
 // WakeDueSchedulesOnce checks SQLite for stopped tenants whose nextScheduledAt is within ScheduleWakeLead.
 func (m *Manager) WakeDueSchedulesOnce(ctx context.Context) {
-	cutoff := time.Now().UTC().Add(m.cfg.ScheduleWakeLead)
+	cfg := m.config()
+	cutoff := time.Now().UTC().Add(cfg.ScheduleWakeLead)
 	due, err := m.store.ListDueScheduledTenants(ctx, cutoff)
 	if err != nil {
 		m.logger.Warn("schedule-wake: query due tenants failed", "error", err)
@@ -720,9 +766,9 @@ func (m *Manager) WakeDueSchedulesOnce(ctx context.Context) {
 	for _, tenantID := range due {
 		m.logger.Info("schedule-wake: waking tenant for due dsh-schedule task", "tenant", tenantID)
 		go func(tid string) {
-			wakeCtx, cancel := context.WithTimeout(ctx, m.cfg.BootTimeout)
+			wakeCtx, cancel := context.WithTimeout(ctx, cfg.BootTimeout)
 			defer cancel()
-			if _, err := m.ensureRunningWithAwakeWindow(wakeCtx, tid, m.cfg.ScheduleMinAwake); err != nil {
+			if _, err := m.ensureRunningWithAwakeWindow(wakeCtx, tid, cfg.ScheduleMinAwake); err != nil {
 				m.logger.Warn("schedule-wake: failed to wake tenant", "tenant", tid, "error", err)
 			}
 		}(tenantID)
@@ -730,43 +776,60 @@ func (m *Manager) WakeDueSchedulesOnce(ctx context.Context) {
 }
 
 func (m *Manager) reaperLoop(ctx context.Context) {
-	interval := m.cfg.IdleCheckInterval
-	if interval <= 0 {
-		interval = 15 * time.Second
-	}
+	interval := m.reaperInterval()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-m.reaperResetCh:
+			ticker.Reset(m.reaperInterval())
 		case <-ticker.C:
 			m.ReapIdleOnce(ctx)
 		}
 	}
 }
 
-func (m *Manager) scheduleWakeLoop(ctx context.Context) {
-	interval := m.cfg.ScheduleWakeLead / 2
-	if interval < 2*time.Second {
-		interval = 2 * time.Second
+func (m *Manager) reaperInterval() time.Duration {
+	interval := m.config().IdleCheckInterval
+	if interval <= 0 {
+		return 15 * time.Second
 	}
-	ticker := time.NewTicker(interval)
+	return interval
+}
+
+func (m *Manager) scheduleWakeLoop(ctx context.Context) {
+	ticker := time.NewTicker(m.scheduleWakeInterval())
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-m.schedResetCh:
+			ticker.Reset(m.scheduleWakeInterval())
 		case <-ticker.C:
 			m.WakeDueSchedulesOnce(ctx)
 		}
 	}
 }
 
+func (m *Manager) scheduleWakeInterval() time.Duration {
+	interval := m.config().ScheduleWakeLead / 2
+	if interval < 2*time.Second {
+		return 2 * time.Second
+	}
+	return interval
+}
+
 func (m *Manager) resolveLLMProxyHost() string {
-	host := strings.TrimSpace(m.cfg.LLMProxyContainerHost)
+	return m.resolveLLMProxyHostWith(m.config())
+}
+
+func (m *Manager) resolveLLMProxyHostWith(cfg config.Config) string {
+	host := strings.TrimSpace(cfg.LLMProxyContainerHost)
 	if m.driver != nil && m.driver.Name() == "local" && (host == "" || host == config.DefaultLLMProxyContainerHost) {
-		if listenHost, _, err := net.SplitHostPort(m.cfg.LLMProxyListenAddr); err == nil {
+		if listenHost, _, err := net.SplitHostPort(cfg.LLMProxyListenAddr); err == nil {
 			if listenHost != "" && listenHost != "0.0.0.0" && listenHost != "::" {
 				return listenHost
 			}

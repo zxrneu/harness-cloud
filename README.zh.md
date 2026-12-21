@@ -27,9 +27,9 @@
 .
 ├── cmd/dsh-cloud/          # CLI 入口与 HTTP 服务装配
 ├── internal/
-│   ├── admin/              # /admin 管理控制台与 /cloud-api/v1/admin/llm/* 接口
+│   ├── admin/              # /admin 管理控制台（TypeScript 源码 frontend/src/ -> go:embed assets/）与 config*/llm/* 接口
 │   ├── auth/               # HS256 会话 Cookie、RS256 OIDC JWKS 与独立管理员鉴权
-│   ├── config/             # CLI 参数与 DSH_CLOUD_* 环境变量配置
+│   ├── config/             # CLI 参数、DSH_CLOUD_* 环境变量与 runtime-config.json 动态覆盖存储
 │   ├── gateway/            # /u/<tenant>/ 反向代理、WebSocket 隧道与唤醒等待页
 │   ├── llmproxy/           # 宿主侧虚拟 Token LLM 出口代理与 Token 计量
 │   ├── orchestrator/       # 实例生命周期、单飞冷启动、空闲回收、定时唤醒、LLM 补丁渲染
@@ -91,20 +91,34 @@ go run ./cmd/dsh-cloud \
 ### 首次登录与管理控制台
 
 - **租户工作区**：在浏览器打开 `http://127.0.0.1:8090/auth/login?user=alice`（或访问 `http://127.0.0.1:8090/` 输入租户 ID），即可登录并按需拉起 Alice 的隔离 DSH 工作区（`/u/alice/`）。
-- **管理员控制台**：打开 `http://127.0.0.1:8090/admin` 并使用管理员账号登录（`--allow-dev-login=true` 时默认 `admin` / `admin123`），可统一配置多厂商 LLM 提供商、测试连通性、自动发现模型、设置默认模型并刷新运行中的实例。
+- **管理员控制台**：打开 `http://127.0.0.1:8090/admin` 并使用管理员账号登录（`--allow-dev-login=true` 时默认 `admin` / `admin123`），内置「动态配置中心」「统一 LLM 目录」「节点与静态环境」三大模块，支持深色 / 浅色 / 跟随系统主题切换。
 
-## 管理控制台与统一 LLM 管理
+## 管理控制台：动态配置与统一 LLM 管理
 
-管理员可通过 `/admin` 页面或 `/cloud-api/v1/admin/llm/*` REST 接口集中管理平台模型目录：
+### 动态配置中心（`runtime-config.json`）
+
+管理员可通过 `/admin` 的「动态配置中心」或 `/cloud-api/v1/admin/config*` REST 接口在运行期热更新控制面配置，无需重启 `dsh-cloud`：
+
+- **覆盖模型与优先级**：启动期 CLI 参数与环境变量作为不可变基线，界面修改的覆盖项以 `0600` 权限原子写入 `<data-dir>/runtime-config.json`（仅记录被覆盖字段，重启自动保持），优先级为：`runtime-config.json` > CLI 参数 > 环境变量 > 内置默认值。
+- **支持动态调整的 20 项配置与生效时机**：
+  - **立即生效**：`idleTimeout`、`idleCheckInterval`（自动重置后台巡检定时器）、`scheduleWakeLead`（自动重置定时唤醒定时器）、`scheduleMinAwake`、`wakeHoldTimeout`、`maxImportArchiveBytes`、`allowDevLogin`、`oidcIssuer`、`oidcJwksUrl`（变更时自动清空 JWKS 缓存）、`upstreamLlmBaseUrl`、`masterDeepSeekApiKey`（宿主机隔离存储，API 永不回传明文，并防跨 Origin 外泄）。
+  - **下次启动 / 停机生效**：`bootTimeout`、`stopGracePeriod`、`defaultCpuMilli`、`defaultMemoryBytes`、`outboundHttpProxy`、`containerImage`（Podman）、`llmProxyContainerHost`。修改容器启动参数且存在运行中实例时，控制台会提示一键滚动刷新运行中实例。
+  - **新租户生效**：`defaultDiskQuotaBytes`、`defaultLlmTokenQuota`（仅作为新租户初始配额，不强改老租户记录）。
+- **宿主机手工编辑与一键恢复**：可直接在宿主机编辑 `<data-dir>/runtime-config.json`，随后点击控制台「从磁盘重载」或调用 `POST /cloud-api/v1/admin/config/reload` 校验并热加载（坏 JSON 会被拒绝且不影响当前运行态）；也可通过界面或 `POST /cloud-api/v1/admin/config/reset` 单项或全部恢复为启动默认值。
+- **只读节点概览**：监听地址、公网地址、驱动类型、数据目录、Firecracker 路径与管理员凭据状态（仅展示是否已配置）在「节点与静态环境」模块中以只读方式展示。
+
+### 统一 LLM 目录
+
+管理员可通过 `/admin#llm` 或 `/cloud-api/v1/admin/llm/*` REST 接口集中管理平台模型目录：
 
 - **支持协议**：`openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai`。
 - **宿主机侧密钥隔离**：真实上游 API Key 仅存储在宿主机 SQLite 中，接口返回时自动脱敏（`apiKeyPreview`）。租户实例启动时会自动注入生成的 Cordis 补丁文件（`cloud-llm.patch.yml`），将各已启用提供商的 `baseURL` 指向宿主机 LLM 代理（`/internal/llm/p/<providerId>`），并使用单次启动虚拟 Token `dsh_vt_*` 鉴权。
 - **模型能力元数据**：每个模型支持配置 `id`、`name`、`contextWindow`、`maxTokens`、`input`（`text`、`image`）与 `reasoningEfforts`（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）。
-- **即时生效与实例刷新**：新增、修改或删除提供商后会立即热重载宿主机 LLM 代理缓存。调用 `POST /cloud-api/v1/admin/llm/refresh-instances`（或在 `/admin` 点击刷新）可重启运行中的租户实例以同步最新模型目录；传入 `?force=1` 可强制中断活跃任务。
+- **即时生效与实例刷新**：新增、修改或删除提供商后会立即热重载宿主机 LLM 代理缓存。调用 `POST /cloud-api/v1/admin/llm/refresh-instances`（或在 `/admin` 点击「应用到运行中实例」）可重启运行中的租户实例以同步最新模型目录；传入 `?force=1` 可强制中断活跃任务。
 
 ## 配置说明
 
-所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数（CLI 参数优先于环境变量）。
+所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数（CLI 参数优先于环境变量）；上述 20 项动态配置还可在运行期通过 `/admin` 或 `<data-dir>/runtime-config.json` 覆盖并热生效。
 
 ### 服务、运行时与存储
 
@@ -141,7 +155,7 @@ go run ./cmd/dsh-cloud \
 | — | `DSH_CLOUD_UPSTREAM_LLM_URL` | `https://api.deepseek.com` | 传统单上游 LLM 代理回退地址 |
 | — | `DEEPSEEK_API_KEY` | `""` | 传统单上游回退使用的平台主 API Key |
 | — | `DSH_CLOUD_OUTBOUND_HTTP_PROXY` | `""` | 可选的注入到容器内的 HTTP/HTTPS 出口代理 |
-| `--idle-timeout` | `DSH_CLOUD_IDLE_TIMEOUT` | `20m` | 触发 Scale-to-Zero 的空闲时长 |
+| `--idle-timeout` | `DSH_CLOUD_IDLE_TIMEOUT` | `10m` | 触发 Scale-to-Zero 的空闲时长 |
 | — | `DSH_CLOUD_IDLE_CHECK_INTERVAL` | `15s` | 后台空闲回收与定时唤醒轮询间隔 |
 | — | `DSH_CLOUD_SCHEDULE_WAKE_LEAD` | `15s` | 在 `nextScheduledAt` 之前提前拉起休眠实例的时间 |
 | — | `DSH_CLOUD_SCHEDULE_MIN_AWAKE` | `2m` | 定时唤醒后的最短保活窗口 |
@@ -195,9 +209,13 @@ go run ./cmd/dsh-cloud \
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/admin` | 内置统一 LLM 管理 Web 控制台 |
+| `GET` | `/admin` | 内置管理控制台（动态配置中心 / 统一 LLM 目录 / 节点与静态环境概览，支持深色/浅色切换） |
 | `GET` / `POST` | `/admin/login` | 管理员登录页（支持表单或 JSON `{username, password}`） |
 | `GET` | `/admin/logout` | 清除 `dsh_cloud_admin_session` Cookie |
+| `GET` | `/cloud-api/v1/admin/config` | 获取只读节点信息、当前生效动态配置、启动默认值与覆盖状态（密钥脱敏） |
+| `PUT` | `/cloud-api/v1/admin/config` | 更新动态配置覆盖项并原子写入 `<data-dir>/runtime-config.json`（`0600`）实时热生效 |
+| `POST` | `/cloud-api/v1/admin/config/reload` | 重新读取并校验宿主机 `<data-dir>/runtime-config.json` 并热加载 |
+| `POST` | `/cloud-api/v1/admin/config/reset` | 将指定字段或全部动态配置恢复为启动默认值 |
 | `GET` | `/cloud-api/v1/admin/llm/providers` | 列出所有已配置的 LLM 提供商（API Key 已脱敏） |
 | `PUT` | `/cloud-api/v1/admin/llm/providers/<id>` | 创建或更新提供商并立即重载 LLM 代理 |
 | `DELETE` | `/cloud-api/v1/admin/llm/providers/<id>` | 删除提供商并立即重载 LLM 代理 |
@@ -210,6 +228,7 @@ go run ./cmd/dsh-cloud \
 ```text
 <data-dir>/
 ├── dsh-cloud.sqlite                 # 控制面数据库（WAL 模式）：tenants、instances、llm_providers
+├── runtime-config.json              # 动态配置覆盖文件（0600，支持宿主机编辑与 /admin 热重载）
 ├── tenants/<tenant>/home/           # 挂载为容器 /home/dsh 的持久化目录
 │   ├── .dsh/                        # 标准 $DSH_HOME（与桌面端 ~/.dsh 完全兼容）
 │   └── workspaces/default/          # 默认 Agent 工作区目录

@@ -40,6 +40,7 @@ type StartSpec struct {
 	LLMProxyBaseURL  string // Internal LLM proxy URL reachable from inside the instance
 	LLMPatchFile     string // Optional host path of generated cloud-llm.patch.yml for admin-managed LLMs
 	Network          NetworkPolicy
+	ContainerImage   string // Optional runtime override for container-based drivers (defaults to driver config)
 	CPUMilli         int
 	MemoryBytes      int64
 	DiskQuotaBytes   int64

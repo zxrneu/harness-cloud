@@ -144,7 +144,11 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 		args = append(args, "-v", fmt.Sprintf("%s:/opt/dsh:ro", d.cfg.DevRepoMount))
 	}
 
-	args = append(args, d.cfg.Image)
+	image := strings.TrimSpace(spec.ContainerImage)
+	if image == "" {
+		image = d.cfg.Image
+	}
+	args = append(args, image)
 
 	out, err := d.runPodmanOutput(ctx, args...)
 	if err != nil {

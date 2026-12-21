@@ -85,7 +85,7 @@ func Default() Config {
 		UpstreamLLMBaseURL:    envOr("DSH_CLOUD_UPSTREAM_LLM_URL", "https://api.deepseek.com"),
 		MasterDeepSeekAPIKey:  os.Getenv("DEEPSEEK_API_KEY"),
 		OutboundHTTPProxy:     os.Getenv("DSH_CLOUD_OUTBOUND_HTTP_PROXY"),
-		IdleTimeout:           envDuration("DSH_CLOUD_IDLE_TIMEOUT", 20*time.Minute),
+		IdleTimeout:           envDuration("DSH_CLOUD_IDLE_TIMEOUT", 10*time.Minute),
 		IdleCheckInterval:     envDuration("DSH_CLOUD_IDLE_CHECK_INTERVAL", 15*time.Second),
 		ScheduleWakeLead:      envDuration("DSH_CLOUD_SCHEDULE_WAKE_LEAD", 15*time.Second),
 		ScheduleMinAwake:      envDuration("DSH_CLOUD_SCHEDULE_MIN_AWAKE", 2*time.Minute),

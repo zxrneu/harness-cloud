@@ -7,6 +7,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
@@ -15,10 +16,10 @@ import (
 
 // Proxy handles authenticated /u/{tenant}/... HTTP and WebSocket routing to per-tenant DSH instances.
 type Proxy struct {
-	auth            *auth.Authenticator
-	manager         *orchestrator.Manager
-	isPublicHTTPS   bool
-	wakeHoldTimeout time.Duration
+	auth              *auth.Authenticator
+	manager           *orchestrator.Manager
+	isPublicHTTPS     bool
+	wakeHoldTimeoutNs atomic.Int64
 }
 
 // NewProxy constructs a path-prefix stripping multi-tenant reverse proxy.
@@ -26,12 +27,27 @@ func NewProxy(a *auth.Authenticator, m *orchestrator.Manager, isPublicHTTPS bool
 	if wakeHoldTimeout <= 0 {
 		wakeHoldTimeout = 25 * time.Second
 	}
-	return &Proxy{
-		auth:            a,
-		manager:         m,
-		isPublicHTTPS:   isPublicHTTPS,
-		wakeHoldTimeout: wakeHoldTimeout,
+	p := &Proxy{
+		auth:          a,
+		manager:       m,
+		isPublicHTTPS: isPublicHTTPS,
 	}
+	p.wakeHoldTimeoutNs.Store(int64(wakeHoldTimeout))
+	return p
+}
+
+// SetWakeHoldTimeout hot-updates the non-HTML cold-start wait timeout for subsequent requests.
+func (p *Proxy) SetWakeHoldTimeout(d time.Duration) {
+	if d > 0 {
+		p.wakeHoldTimeoutNs.Store(int64(d))
+	}
+}
+
+func (p *Proxy) wakeHoldTimeout() time.Duration {
+	if v := p.wakeHoldTimeoutNs.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return 25 * time.Second
 }
 
 // ServeRoot redirects authenticated users to /u/{tenant}/ and unauthenticated browsers to /auth/login.
@@ -103,7 +119,7 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 			serveWakingPage(w, tenantID)
 			return
 		}
-		holdCtx, cancel := context.WithTimeout(r.Context(), p.wakeHoldTimeout)
+		holdCtx, cancel := context.WithTimeout(r.Context(), p.wakeHoldTimeout())
 		defer cancel()
 		var bootErr error
 		inst, bootErr = p.manager.EnsureRunning(holdCtx, tenantID)

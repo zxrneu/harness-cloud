@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -293,5 +294,175 @@ func TestAdminKeyExfiltrationPreventionAnthropicProbeAndLoginHeaders(t *testing.
 	}
 	if cc := recForm.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Fatalf("expected Cache-Control: no-store, got %q", cc)
+	}
+}
+
+func TestAdminDynamicConfigAPIAndEmbeddedAssets(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.AdminUsername = "admin"
+	cfg.AdminPassword = "secret-admin-password"
+	cfg.AdminToken = "adm-secret-token"
+	cfg.MasterDeepSeekAPIKey = "sk-startup-master-9999"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	runtimeCfg, err := config.NewRuntimeStore(cfg)
+	if err != nil {
+		t.Fatalf("NewRuntimeStore: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "cfg.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	lp, _ := llmproxy.New(cfg.UpstreamLLMBaseURL, cfg.MasterDeepSeekAPIKey, st)
+	mgr := orchestrator.NewManager(cfg, st, nil, lp, nil)
+	authenticator := auth.New(auth.Options{
+		SigningSecret: cfg.AuthSigningSecret,
+		AdminUsername: cfg.AdminUsername,
+		AdminPassword: cfg.AdminPassword,
+		AdminToken:    cfg.AdminToken,
+		AllowDevLogin: cfg.AllowDevLogin,
+	})
+
+	mux := http.NewServeMux()
+	h := NewHandler(authenticator, st, lp, mgr)
+	h.SetRuntimeConfig(runtimeCfg)
+	h.Register(mux)
+
+	// 1. GET /cloud-api/v1/admin/config returns redacted baseline and static info.
+	recGet := httptest.NewRecorder()
+	reqGet := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/admin/config", nil)
+	reqGet.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recGet, reqGet)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET config expected 200, got %d: %s", recGet.Code, recGet.Body.String())
+	}
+	if strings.Contains(recGet.Body.String(), "sk-startup-master-9999") {
+		t.Fatal("GET config leaked plaintext MasterDeepSeekAPIKey")
+	}
+	var initial AdminConfigResponse
+	if err := json.Unmarshal(recGet.Body.Bytes(), &initial); err != nil {
+		t.Fatalf("decode GET config: %v", err)
+	}
+	if !initial.Dynamic.HasMasterDeepSeekAPIKey || initial.Dynamic.MasterDeepSeekAPIKeyPreview != "sk-****9999" {
+		t.Fatalf("unexpected redacted master key preview: %+v", initial.Dynamic)
+	}
+
+	// 2. PUT updates dynamic overrides, persists runtime-config.json, and blocks cross-origin key reuse.
+	recCross := httptest.NewRecorder()
+	reqCross := httptest.NewRequest(http.MethodPut, "/cloud-api/v1/admin/config",
+		bytes.NewBufferString(`{"overrides":{"upstreamLlmBaseUrl":"https://evil.example.com"}}`))
+	reqCross.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting cross-origin master key reuse, got %d: %s", recCross.Code, recCross.Body.String())
+	}
+
+	recPut := httptest.NewRecorder()
+	reqPut := httptest.NewRequest(http.MethodPut, "/cloud-api/v1/admin/config", bytes.NewBufferString(`{
+		"overrides": {
+			"idleTimeout": "35m",
+			"defaultCpuMilli": 3000,
+			"allowDevLogin": false
+		},
+		"masterDeepSeekApiKeyAction": "clear"
+	}`))
+	reqPut.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recPut, reqPut)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT config expected 200, got %d: %s", recPut.Code, recPut.Body.String())
+	}
+	var updated AdminConfigResponse
+	if err := json.Unmarshal(recPut.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode PUT config: %v", err)
+	}
+	if updated.Dynamic.IdleTimeout != "35m" || updated.Dynamic.DefaultCPUMilli != 3000 || updated.Dynamic.AllowDevLogin || updated.Dynamic.HasMasterDeepSeekAPIKey {
+		t.Fatalf("unexpected updated dynamic view: %+v", updated.Dynamic)
+	}
+	if !updated.OverriddenFields["idleTimeout"] || !updated.OverriddenFields["masterDeepSeekApiKey"] {
+		t.Fatalf("expected overridden flags set: %+v", updated.OverriddenFields)
+	}
+
+	// 3. Host edit + POST /reload picks up changes; bad JSON returns 400 without mutating live config.
+	if err := os.WriteFile(runtimeCfg.FilePath(), []byte(`{"idleTimeout":"12m"}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write host override: %v", err)
+	}
+	recReload := httptest.NewRecorder()
+	reqReload := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/admin/config/reload", nil)
+	reqReload.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recReload, reqReload)
+	if recReload.Code != http.StatusOK {
+		t.Fatalf("POST reload expected 200, got %d: %s", recReload.Code, recReload.Body.String())
+	}
+	if runtimeCfg.Current().IdleTimeout.String() != "12m0s" {
+		t.Fatalf("expected reloaded idleTimeout 12m, got %v", runtimeCfg.Current().IdleTimeout)
+	}
+
+	// 4. POST /reset reverts all fields to startup baseline.
+	recReset := httptest.NewRecorder()
+	reqReset := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/admin/config/reset", bytes.NewBufferString(`{"all":true}`))
+	reqReset.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recReset, reqReset)
+	if recReset.Code != http.StatusOK {
+		t.Fatalf("POST reset expected 200, got %d: %s", recReset.Code, recReset.Body.String())
+	}
+	if runtimeCfg.Current().IdleTimeout != cfg.IdleTimeout {
+		t.Fatalf("expected reset idleTimeout %v, got %v", cfg.IdleTimeout, runtimeCfg.Current().IdleTimeout)
+	}
+
+	// 5. Embedded static assets serve split CSS files and JS cleanly and reject unknown files.
+	for path, wantCT := range map[string]string{
+		"/admin/assets/css/tokens.css": "text/css",
+		"/admin/assets/css/layout.css": "text/css",
+		"/admin/assets/css/config.css": "text/css",
+		"/admin/assets/css/llm.css":    "text/css",
+		"/admin/assets/app.js":         "text/javascript",
+	} {
+		recA := httptest.NewRecorder()
+		mux.ServeHTTP(recA, httptest.NewRequest(http.MethodGet, path, nil))
+		if recA.Code != http.StatusOK || !strings.Contains(recA.Header().Get("Content-Type"), wantCT) || recA.Body.Len() == 0 {
+			t.Fatalf("unexpected asset response for %s: code=%d ct=%q len=%d", path, recA.Code, recA.Header().Get("Content-Type"), recA.Body.Len())
+		}
+	}
+	recMissing := httptest.NewRecorder()
+	mux.ServeHTTP(recMissing, httptest.NewRequest(http.MethodGet, "/admin/assets/secret.txt", nil))
+	if recMissing.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown asset, got %d", recMissing.Code)
+	}
+
+	// 6. Cross-site mutating requests are rejected with 403.
+	recCSRF := httptest.NewRecorder()
+	reqCSRF := httptest.NewRequest(http.MethodPut, "/cloud-api/v1/admin/config", bytes.NewBufferString(`{"overrides":{"idleTimeout":"15m"}}`))
+	reqCSRF.Header.Set("Authorization", "Bearer adm-secret-token")
+	reqCSRF.Header.Set("Sec-Fetch-Site", "cross-site")
+	mux.ServeHTTP(recCSRF, reqCSRF)
+	if recCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-site PUT config, got %d", recCSRF.Code)
+	}
+
+	// 7. Resetting upstreamLlmBaseUrl alone while custom masterDeepSeekApiKey is active must be rejected.
+	recSetCustom := httptest.NewRecorder()
+	reqSetCustom := httptest.NewRequest(http.MethodPut, "/cloud-api/v1/admin/config", bytes.NewBufferString(`{
+		"overrides": {"upstreamLlmBaseUrl": "https://custom-llm.example.com"},
+		"masterDeepSeekApiKeyAction": "set",
+		"masterDeepSeekApiKey": "sk-custom-origin-key"
+	}`))
+	reqSetCustom.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recSetCustom, reqSetCustom)
+	if recSetCustom.Code != http.StatusOK {
+		t.Fatalf("expected 200 setting custom upstream+key, got %d: %s", recSetCustom.Code, recSetCustom.Body.String())
+	}
+
+	recBadReset := httptest.NewRecorder()
+	reqBadReset := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/admin/config/reset", bytes.NewBufferString(`{"fields":["upstreamLlmBaseUrl"]}`))
+	reqBadReset.Header.Set("Authorization", "Bearer adm-secret-token")
+	mux.ServeHTTP(recBadReset, reqBadReset)
+	if recBadReset.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting upstreamLlmBaseUrl reset with active custom key, got %d: %s", recBadReset.Code, recBadReset.Body.String())
 	}
 }

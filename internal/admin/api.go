@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/deepseek-ai/dsh-cloud/internal/config"
 	"github.com/deepseek-ai/dsh-cloud/internal/llmproxy"
 	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
@@ -69,13 +70,14 @@ type upsertProviderRequest struct {
 	DefaultModelID string               `json:"defaultModelId,omitempty"`
 }
 
-// Handler serves /admin UI and /cloud-api/v1/admin/llm/* REST endpoints.
+// Handler serves /admin UI, /cloud-api/v1/admin/config*, and /cloud-api/v1/admin/llm/* REST endpoints.
 type Handler struct {
-	auth     *auth.Authenticator
-	store    *store.Store
-	llmProxy *llmproxy.Proxy
-	manager  *orchestrator.Manager
-	client   *http.Client
+	auth       *auth.Authenticator
+	store      *store.Store
+	llmProxy   *llmproxy.Proxy
+	manager    *orchestrator.Manager
+	runtimeCfg *config.RuntimeStore
+	client     *http.Client
 }
 
 // NewHandler creates the admin management handler.
@@ -94,12 +96,21 @@ func NewHandler(a *auth.Authenticator, st *store.Store, lp *llmproxy.Proxy, mgr 
 	}
 }
 
-// Register mounts admin UI, dedicated admin login/logout, and API routes on mux.
+// SetRuntimeConfig attaches the live dynamic runtime configuration store to the admin handler.
+func (h *Handler) SetRuntimeConfig(rc *config.RuntimeStore) {
+	h.runtimeCfg = rc
+}
+
+// Register mounts admin UI, static assets, dedicated admin login/logout, and API routes on mux.
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/login", h.handleAdminLogin)
 	mux.HandleFunc("/admin/logout", h.handleAdminLogout)
+	mux.HandleFunc("/admin/assets/", h.handleAdminAsset)
 	mux.HandleFunc("/admin", h.handleAdminPage)
 	mux.HandleFunc("/admin/", h.handleAdminPage)
+	mux.HandleFunc("/cloud-api/v1/admin/config", h.handleAdminConfig)
+	mux.HandleFunc("/cloud-api/v1/admin/config/reload", h.handleAdminConfigReload)
+	mux.HandleFunc("/cloud-api/v1/admin/config/reset", h.handleAdminConfigReset)
 	mux.HandleFunc("/cloud-api/v1/admin/llm/providers", h.handleProvidersRoot)
 	mux.HandleFunc("/cloud-api/v1/admin/llm/providers/", h.handleProviderItem)
 	mux.HandleFunc("/cloud-api/v1/admin/llm/discover-models", h.handleDiscoverModels)
@@ -213,6 +224,10 @@ func (h *Handler) handleProviderItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if auth.IsCrossSiteRequest(r) {
+			http.Error(w, "cross-site request rejected", http.StatusForbidden)
+			return
+		}
 		h.handleTestProvider(w, r, providerID)
 		return
 	}
@@ -222,8 +237,16 @@ func (h *Handler) handleProviderItem(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPut:
+		if auth.IsCrossSiteRequest(r) {
+			http.Error(w, "cross-site request rejected", http.StatusForbidden)
+			return
+		}
 		h.handleUpsertProvider(w, r, rest)
 	case http.MethodDelete:
+		if auth.IsCrossSiteRequest(r) {
+			http.Error(w, "cross-site request rejected", http.StatusForbidden)
+			return
+		}
 		h.handleDeleteProvider(w, r, rest)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -408,6 +431,10 @@ func (h *Handler) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if auth.IsCrossSiteRequest(r) {
+		http.Error(w, "cross-site request rejected", http.StatusForbidden)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 	var req struct {
 		ProviderID string `json:"providerId,omitempty"`
@@ -509,6 +536,10 @@ func (h *Handler) handleRefreshInstances(w http.ResponseWriter, r *http.Request)
 	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if auth.IsCrossSiteRequest(r) {
+		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
 	force := r.URL.Query().Get("force") == "1"

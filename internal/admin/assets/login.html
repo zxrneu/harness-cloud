@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    (function () {
+      try {
+        var pref = localStorage.getItem('dsh-admin-color-scheme') || 'dark';
+        document.querySelector('meta[name="color-scheme"]').content = pref === 'system' ? 'light dark' : pref;
+      } catch (_) {}
+    })();
+  </script>
+  <title>dsh-cloud — 管理台登录</title>
+  <link rel="stylesheet" href="/admin/assets/css/tokens.css" />
+  <link rel="stylesheet" href="/admin/assets/css/layout.css" />
+</head>
+<body class="login-body">
+  <main class="login-shell">
+    <section class="login-card" aria-labelledby="login-heading">
+      <div class="login-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
+        </div>
+        <div>
+          <h1 id="login-heading">dsh-cloud 管理控制台</h1>
+          <p class="muted-text">登录以管理动态运行时配置与统一 LLM 目录</p>
+        </div>
+      </div>
+
+      {{ERROR_BLOCK}}
+
+      <form method="POST" action="/admin/login" class="login-form">
+        <div class="field">
+          <label for="username">管理员账号</label>
+          <input id="username" name="username" type="text" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="admin" required autofocus />
+        </div>
+
+        <div class="field">
+          <label for="password">密码</label>
+          <div class="input-with-action">
+            <input id="password" name="password" type="password" autocomplete="current-password" required />
+            <button type="button" id="toggle-login-password" class="icon-btn" aria-pressed="false" aria-label="显示密码">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block">登录管理台</button>
+      </form>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      var btn = document.getElementById('toggle-login-password');
+      var input = document.getElementById('password');
+      if (btn && input) {
+        btn.addEventListener('click', function () {
+          var show = input.type === 'password';
+          input.type = show ? 'text' : 'password';
+          btn.setAttribute('aria-pressed', String(show));
+          btn.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

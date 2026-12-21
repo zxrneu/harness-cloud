@@ -1,0 +1,194 @@
+export type ThemePreference = 'dark' | 'light' | 'system';
+export type ViewId = 'config' | 'llm' | 'overview';
+export type ConfigGroupId = 'lifecycle' | 'quotas' | 'network' | 'auth';
+export type CategoryFilter = 'essential' | 'lifecycle' | 'resources' | 'auth' | 'all';
+export type EffectTiming = 'immediate' | 'nextboot' | 'newtenant';
+export type SecretAction = 'keep' | 'set' | 'clear' | 'reset';
+export type DurationUnit = 's' | 'm' | 'h';
+export type ByteUnit = 'MiB' | 'GiB';
+export type ReasoningLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export type DynamicFieldKey =
+  | 'idleTimeout'
+  | 'idleCheckInterval'
+  | 'scheduleWakeLead'
+  | 'scheduleMinAwake'
+  | 'bootTimeout'
+  | 'wakeHoldTimeout'
+  | 'stopGracePeriod'
+  | 'defaultCpuMilli'
+  | 'defaultMemoryBytes'
+  | 'defaultDiskQuotaBytes'
+  | 'defaultLlmTokenQuota'
+  | 'maxImportArchiveBytes'
+  | 'outboundHttpProxy'
+  | 'containerImage'
+  | 'llmProxyContainerHost'
+  | 'allowDevLogin'
+  | 'oidcIssuer'
+  | 'oidcJwksUrl'
+  | 'upstreamLlmBaseUrl'
+  | 'masterDeepSeekApiKey';
+
+export type NonSecretFieldKey = Exclude<DynamicFieldKey, 'masterDeepSeekApiKey'>;
+
+export interface StaticConfigView {
+  nodeId: string;
+  driver: string;
+  listenAddr: string;
+  llmProxyListenAddr: string;
+  publicBaseUrl: string;
+  isPublicHttps: boolean;
+  dataDir: string;
+  podmanBinary: string;
+  cloudRoot: string;
+  devRepoMount: string;
+  firecrackerKernelPath: string;
+  firecrackerRootfsPath: string;
+  firecrackerJailerPath: string;
+  firecrackerEnableSnap: boolean;
+  adminUsername: string;
+  hasAdminPassword: boolean;
+  hasAdminToken: boolean;
+  hasAuthSigningSecret: boolean;
+}
+
+export interface DynamicConfigView {
+  idleTimeout: string;
+  idleCheckInterval: string;
+  scheduleWakeLead: string;
+  scheduleMinAwake: string;
+  bootTimeout: string;
+  wakeHoldTimeout: string;
+  stopGracePeriod: string;
+  defaultCpuMilli: number;
+  defaultMemoryBytes: number;
+  defaultDiskQuotaBytes: number;
+  defaultLlmTokenQuota: number;
+  maxImportArchiveBytes: number;
+  outboundHttpProxy: string;
+  containerImage: string;
+  llmProxyContainerHost: string;
+  allowDevLogin: boolean;
+  oidcIssuer: string;
+  oidcJwksUrl: string;
+  upstreamLlmBaseUrl: string;
+  hasMasterDeepSeekApiKey: boolean;
+  masterDeepSeekApiKeyPreview?: string;
+}
+
+export interface AdminConfigResponse {
+  filePath: string;
+  fileExists: boolean;
+  updatedAt?: string;
+  runningInstances: number;
+  static: StaticConfigView;
+  dynamic: DynamicConfigView;
+  defaults: DynamicConfigView;
+  overriddenFields: Partial<Record<DynamicFieldKey, boolean>>;
+  requiresInstanceRefresh?: boolean;
+  affectedContainerFields?: DynamicFieldKey[];
+}
+
+export type FieldKind =
+  | 'duration'
+  | 'cpu'
+  | 'bytes'
+  | 'tokens'
+  | 'bool'
+  | 'secret'
+  | 'url_optional'
+  | 'url_required'
+  | 'text_required'
+  | 'text_optional'
+  | 'hostname';
+
+export interface ConfigFieldDef {
+  key: DynamicFieldKey;
+  group: ConfigGroupId;
+  essential?: boolean;
+  type: FieldKind;
+  label: string;
+  env: string;
+  effect: EffectTiming;
+  desc: string;
+  minSeconds?: number;
+  minBytes?: number;
+  defaultUnit?: ByteUnit;
+  placeholder?: string;
+}
+
+export interface LLMModelSpec {
+  id: string;
+  name?: string;
+  contextWindow?: number;
+  maxTokens?: number;
+  input?: string[];
+  reasoningEfforts?: Partial<Record<ReasoningLevel, string>>;
+}
+
+export interface ProviderView {
+  providerId: string;
+  displayName: string;
+  protocol: string;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyPreview?: string;
+  models: LLMModelSpec[];
+  enabled: boolean;
+  isDefault: boolean;
+  defaultModelId?: string;
+  updatedAt: string;
+}
+
+export interface ReasoningRow {
+  level: ReasoningLevel;
+  value: string;
+}
+
+export interface DraftModel {
+  id: string;
+  name: string;
+  contextWindow: number | string;
+  maxTokens: number | string;
+  input: string[];
+  reasoningEnabled: boolean;
+  reasoningRows: ReasoningRow[];
+}
+
+export interface RefreshSummary {
+  totalRunning: number;
+  restarted: string[];
+  skippedActive: string[];
+  failed: string[];
+}
+
+export interface ConfirmOptions {
+  title?: string;
+  message?: string;
+  confirmText?: string;
+  danger?: boolean;
+  extraCheckboxLabel?: string;
+  extraChecked?: boolean;
+}
+
+export interface ConfirmResult {
+  confirmed: boolean;
+  extraChecked: boolean;
+}
+
+export interface AppState {
+  activeView: ViewId;
+  activeCategory: CategoryFilter;
+  searchQuery: string;
+  configData: AdminConfigResponse | null;
+  draftValues: Partial<Record<NonSecretFieldKey, string | number | boolean>>;
+  pendingResets: Partial<Record<DynamicFieldKey, boolean>>;
+  secretAction: SecretAction;
+  secretDraft: string;
+  fieldErrors: Partial<Record<DynamicFieldKey, string>>;
+  savingConfig: boolean;
+  providers: ProviderView[];
+  draftModels: DraftModel[];
+  discovered: LLMModelSpec[];
+}

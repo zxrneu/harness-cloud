@@ -113,3 +113,22 @@ func TestJWKSLookupCooldownOnUnknownKid(t *testing.T) {
 		t.Fatalf("expected still 1 JWKS fetch, got %d", got)
 	}
 }
+
+func TestUpdateDynamicAuthTogglesDevLoginAndResetsJWKS(t *testing.T) {
+	a := New(Options{SigningSecret: "test-secret-0123456789abcdef", AllowDevLogin: true})
+
+	// Dev login initially allowed.
+	rec1 := httptest.NewRecorder()
+	a.HandleDevLogin(rec1, httptest.NewRequest(http.MethodGet, "/auth/login?user=alice", nil))
+	if rec1.Code != http.StatusFound {
+		t.Fatalf("expected 302 when dev login enabled, got %d", rec1.Code)
+	}
+
+	// Disable dev login at runtime.
+	a.UpdateDynamicAuth(false, "https://issuer.example", "https://issuer.example/jwks.json")
+	rec2 := httptest.NewRecorder()
+	a.HandleDevLogin(rec2, httptest.NewRequest(http.MethodGet, "/auth/login?user=alice", nil))
+	if rec2.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after disabling dev login dynamically, got %d", rec2.Code)
+	}
+}

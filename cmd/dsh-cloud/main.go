@@ -45,18 +45,25 @@ func main() {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
-	if cfg.AllowDevLogin {
+
+	runtimeCfg, err := config.NewRuntimeStore(cfg)
+	if err != nil {
+		logger.Error("failed to load runtime config overrides", "path", filepath.Join(cfg.DataDir, config.RuntimeConfigFilename), "error", err)
+		os.Exit(1)
+	}
+	effective := runtimeCfg.Current()
+	if effective.AllowDevLogin {
 		logger.Warn("dev login is enabled (/auth/login?user=<tenant>); disable with --allow-dev-login=false in production")
 	}
 
-	st, err := store.Open(filepath.Join(cfg.DataDir, "dsh-cloud.sqlite"))
+	st, err := store.Open(filepath.Join(effective.DataDir, "dsh-cloud.sqlite"))
 	if err != nil {
 		logger.Error("failed to open sqlite store", "error", err)
 		os.Exit(1)
 	}
 	defer st.Close()
 
-	llmProxy, err := llmproxy.New(cfg.UpstreamLLMBaseURL, cfg.MasterDeepSeekAPIKey, st)
+	llmProxy, err := llmproxy.New(effective.UpstreamLLMBaseURL, effective.MasterDeepSeekAPIKey, st)
 	if err != nil {
 		logger.Error("failed to initialize LLM egress proxy", "error", err)
 		os.Exit(1)
@@ -67,41 +74,41 @@ func main() {
 	}
 
 	var driver runtime.RuntimeDriver
-	switch cfg.Driver {
+	switch effective.Driver {
 	case "podman":
 		driver = runtime.NewPodmanDriver(runtime.PodmanConfig{
-			Binary:       cfg.PodmanBinary,
-			Image:        cfg.ContainerImage,
-			DataDir:      cfg.DataDir,
-			DevRepoMount: cfg.DevRepoMount,
+			Binary:       effective.PodmanBinary,
+			Image:        effective.ContainerImage,
+			DataDir:      effective.DataDir,
+			DevRepoMount: effective.DevRepoMount,
 		})
 	case "firecracker":
 		driver = runtime.NewFirecrackerDriver(runtime.FirecrackerConfig{
-			DataDir:             cfg.DataDir,
-			KernelImagePath:     cfg.FirecrackerKernelPath,
-			RootfsImagePath:     cfg.FirecrackerRootfsPath,
-			JailerBinary:        cfg.FirecrackerJailerPath,
-			EnableSnapshotState: cfg.FirecrackerEnableSnap,
+			DataDir:             effective.DataDir,
+			KernelImagePath:     effective.FirecrackerKernelPath,
+			RootfsImagePath:     effective.FirecrackerRootfsPath,
+			JailerBinary:        effective.FirecrackerJailerPath,
+			EnableSnapshotState: effective.FirecrackerEnableSnap,
 		})
 	case "local":
-		cloudRoot := cfg.CloudRoot
+		cloudRoot := effective.CloudRoot
 		if cloudRoot == "" {
 			if wd, wdErr := os.Getwd(); wdErr == nil {
 				cloudRoot = wd
 			}
 		}
-		repoRoot := cfg.DevRepoMount
+		repoRoot := effective.DevRepoMount
 		if repoRoot == "" {
 			repoRoot = resolveDefaultRepoRoot(cloudRoot)
 		}
 		driver = runtime.NewLocalProcessDriver(runtime.LocalConfig{
-			DataDir:   cfg.DataDir,
+			DataDir:   effective.DataDir,
 			RepoRoot:  repoRoot,
 			CloudRoot: cloudRoot,
 		})
 	}
 
-	manager := orchestrator.NewManager(cfg, st, driver, llmProxy, logger)
+	manager := orchestrator.NewManager(effective, st, driver, llmProxy, logger)
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
@@ -112,19 +119,33 @@ func main() {
 	manager.StartBackgroundLoops(rootCtx)
 
 	authenticator := auth.New(auth.Options{
-		SigningSecret: cfg.AuthSigningSecret,
-		AdminUsername: cfg.AdminUsername,
-		AdminPassword: cfg.AdminPassword,
-		AdminToken:    cfg.AdminToken,
-		OIDCIssuer:    cfg.OIDCIssuer,
-		OIDCJWKSURL:   cfg.OIDCJWKSURL,
-		SecureCookie:  cfg.IsPublicHTTPS(),
-		AllowDevLogin: cfg.AllowDevLogin,
+		SigningSecret: effective.AuthSigningSecret,
+		AdminUsername: effective.AdminUsername,
+		AdminPassword: effective.AdminPassword,
+		AdminToken:    effective.AdminToken,
+		OIDCIssuer:    effective.OIDCIssuer,
+		OIDCJWKSURL:   effective.OIDCJWKSURL,
+		SecureCookie:  effective.IsPublicHTTPS(),
+		AllowDevLogin: effective.AllowDevLogin,
 	})
 
-	proxy := gateway.NewProxy(authenticator, manager, cfg.IsPublicHTTPS(), cfg.WakeHoldTimeout)
-	portalHandler := portal.NewHandler(authenticator, manager, cfg.MaxImportArchiveBytes)
+	proxy := gateway.NewProxy(authenticator, manager, effective.IsPublicHTTPS(), effective.WakeHoldTimeout)
+	portalHandler := portal.NewHandler(authenticator, manager, effective.MaxImportArchiveBytes)
 	adminHandler := admin.NewHandler(authenticator, st, llmProxy, manager)
+	adminHandler.SetRuntimeConfig(runtimeCfg)
+
+	runtimeCfg.Subscribe(func(oldCfg, newCfg config.Config) {
+		manager.UpdateConfig(newCfg)
+		proxy.SetWakeHoldTimeout(newCfg.WakeHoldTimeout)
+		portalHandler.SetMaxImportBytes(newCfg.MaxImportArchiveBytes)
+		authenticator.UpdateDynamicAuth(newCfg.AllowDevLogin, newCfg.OIDCIssuer, newCfg.OIDCJWKSURL)
+		if oldCfg.UpstreamLLMBaseURL != newCfg.UpstreamLLMBaseURL || oldCfg.MasterDeepSeekAPIKey != newCfg.MasterDeepSeekAPIKey {
+			if err := llmProxy.UpdateLegacyUpstream(newCfg.UpstreamLLMBaseURL, newCfg.MasterDeepSeekAPIKey); err != nil {
+				logger.Warn("failed to hot-reload legacy LLM upstream", "error", err)
+			}
+		}
+		logger.Info("runtime configuration updated", "file", runtimeCfg.FilePath())
+	})
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -150,7 +171,7 @@ func main() {
 	}
 
 	go func() {
-		logger.Info("dsh-cloud LLM egress proxy listening", "addr", cfg.LLMProxyListenAddr, "upstream", cfg.UpstreamLLMBaseURL)
+		logger.Info("dsh-cloud LLM egress proxy listening", "addr", effective.LLMProxyListenAddr, "upstream", effective.UpstreamLLMBaseURL)
 		if err := llmSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("LLM proxy server failed", "error", err)
 			stopSignals()

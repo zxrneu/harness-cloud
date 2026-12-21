@@ -300,3 +300,49 @@ func TestUsageAccountingGeminiAssistantTextIsolationAndNonExpiringToken(t *testi
 		t.Fatalf("expected 429 after gemini quota reached, got %d", rec3.Code)
 	}
 }
+
+func TestUpdateLegacyUpstreamHotReload(t *testing.T) {
+	var seenKey string
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenKey = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv2.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "legacy.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	proxy, err := New("https://api.deepseek.com", "", st)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	vtok, err := proxy.IssueVirtualToken("alice", time.Hour)
+	if err != nil {
+		t.Fatalf("IssueVirtualToken: %v", err)
+	}
+
+	// Initially returns 503 because master API key is empty.
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodPost, "/internal/llm/v1/chat/completions", strings.NewReader(`{}`))
+	req1.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when master key empty, got %d", rec1.Code)
+	}
+
+	// Hot-reload legacy upstream URL and master key.
+	if err := proxy.UpdateLegacyUpstream(srv2.URL, "sk-reloaded-key"); err != nil {
+		t.Fatalf("UpdateLegacyUpstream: %v", err)
+	}
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/internal/llm/v1/chat/completions", strings.NewReader(`{}`))
+	req2.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || seenKey != "Bearer sk-reloaded-key" {
+		t.Fatalf("expected 200 with reloaded key, got status=%d auth=%q", rec2.Code, seenKey)
+	}
+}

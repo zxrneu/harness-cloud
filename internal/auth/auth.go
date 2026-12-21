@@ -110,6 +110,22 @@ func New(opts Options) *Authenticator {
 	}
 }
 
+// UpdateDynamicAuth hot-reloads dev login and OIDC settings, clearing cached JWKS keys when jwksURL changes.
+func (a *Authenticator) UpdateDynamicAuth(allowDevLogin bool, oidcIssuer, oidcJWKSURL string) {
+	nextIssuer := strings.TrimSpace(oidcIssuer)
+	nextJWKS := strings.TrimSpace(oidcJWKSURL)
+	a.mu.Lock()
+	jwksChanged := a.jwksURL != nextJWKS
+	a.allowDevLogin = allowDevLogin
+	a.oidcIssuer = nextIssuer
+	a.jwksURL = nextJWKS
+	if jwksChanged {
+		a.rsaKeys = make(map[string]*rsa.PublicKey)
+		a.jwksAt = time.Time{}
+	}
+	a.mu.Unlock()
+}
+
 type jwtHeader struct {
 	Alg string `json:"alg"`
 	Typ string `json:"typ,omitempty"`
@@ -329,7 +345,10 @@ func (a *Authenticator) VerifyToken(token string) (Principal, error) {
 			return Principal{}, errors.New("invalid hs256 signature")
 		}
 	case "RS256":
-		if a.jwksURL == "" {
+		a.mu.RLock()
+		jwksURL := a.jwksURL
+		a.mu.RUnlock()
+		if jwksURL == "" {
 			return Principal{}, errors.New("rs256 rejected: oidc jwks not configured")
 		}
 		pub, err := a.lookupRSAKey(hdr.Kid)
@@ -360,7 +379,10 @@ func (a *Authenticator) VerifyToken(token string) (Principal, error) {
 			return Principal{}, errors.New("invalid session token scope")
 		}
 	}
-	if hdr.Alg == "RS256" && a.oidcIssuer != "" && claims.Iss != a.oidcIssuer {
+	a.mu.RLock()
+	oidcIssuer := a.oidcIssuer
+	a.mu.RUnlock()
+	if hdr.Alg == "RS256" && oidcIssuer != "" && claims.Iss != oidcIssuer {
 		return Principal{}, errors.New("unexpected oidc issuer")
 	}
 	tenantID := claims.TenantID
@@ -379,7 +401,10 @@ func (a *Authenticator) VerifyToken(token string) (Principal, error) {
 
 // HandleDevLogin authenticates a local/development user via GET /auth/login?user=<tenant> when enabled.
 func (a *Authenticator) HandleDevLogin(w http.ResponseWriter, r *http.Request) {
-	if !a.allowDevLogin {
+	a.mu.RLock()
+	allowed := a.allowDevLogin
+	a.mu.RUnlock()
+	if !allowed {
 		http.Error(w, "dev login disabled", http.StatusNotFound)
 		return
 	}
@@ -425,6 +450,7 @@ type jwksDocument struct {
 
 func (a *Authenticator) lookupRSAKey(kid string) (*rsa.PublicKey, error) {
 	a.mu.RLock()
+	jwksURL := a.jwksURL
 	sinceFetch := time.Since(a.jwksAt)
 	if !a.jwksAt.IsZero() && sinceFetch < a.jwksTTL {
 		if key, ok := a.rsaKeys[kid]; ok {
@@ -438,7 +464,10 @@ func (a *Authenticator) lookupRSAKey(kid string) (*rsa.PublicKey, error) {
 	}
 	a.mu.RUnlock()
 
-	resp, err := a.httpClient.Get(a.jwksURL)
+	if jwksURL == "" {
+		return nil, errors.New("rs256 rejected: oidc jwks not configured")
+	}
+	resp, err := a.httpClient.Get(jwksURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetch jwks: %w", err)
 	}

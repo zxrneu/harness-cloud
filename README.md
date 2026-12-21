@@ -27,9 +27,9 @@ Each tenant owns one persistent `/home/dsh` volume holding `/home/dsh/.dsh` (`$D
 .
 ├── cmd/dsh-cloud/          # CLI entrypoint and HTTP server wiring
 ├── internal/
-│   ├── admin/              # /admin web console and /cloud-api/v1/admin/llm/* REST API
+│   ├── admin/              # /admin web console (TypeScript frontend/src/ -> go:embed assets/) & config*/llm/* APIs
 │   ├── auth/               # HS256 session cookies, RS256 OIDC JWKS, dedicated admin auth
-│   ├── config/             # CLI flags and DSH_CLOUD_* environment variable config
+│   ├── config/             # CLI flags, DSH_CLOUD_* env vars, and runtime-config.json override store
 │   ├── gateway/            # /u/<tenant>/ reverse proxy, WS tunnel, waking screen
 │   ├── llmproxy/           # Host-side virtual-token LLM egress proxy and token accounting
 │   ├── orchestrator/       # Lifecycle manager, singleflight boot, idle reaper, schedule wake, LLM patch renderer
@@ -91,20 +91,34 @@ go run ./cmd/dsh-cloud \
 ### First Sign-In & Admin Console
 
 - **Tenant workspace**: Open `http://127.0.0.1:8090/auth/login?user=alice` (or visit `http://127.0.0.1:8090/` and enter a tenant ID) to sign in and wake Alice's isolated DSH workspace at `/u/alice/`.
-- **Admin LLM console**: Open `http://127.0.0.1:8090/admin` and sign in with the configured admin credentials (default `admin` / `admin123` when `--allow-dev-login=true`) to add unified LLM providers, test connectivity, discover models, set the default model, and refresh running instances.
+- **Admin console**: Open `http://127.0.0.1:8090/admin` and sign in with the configured admin credentials (default `admin` / `admin123` when `--allow-dev-login=true`) to access the Dynamic Config Center, Unified LLM Catalog, and Read-Only Node Overview (with Dark / Light / System theme switching).
 
-## Admin Console & Unified LLM Management
+## Admin Console: Dynamic Config & Unified LLM Management
 
-Administrators manage shared LLM providers via `/admin` or the `/cloud-api/v1/admin/llm/*` REST API:
+### Dynamic Runtime Configuration (`runtime-config.json`)
+
+Administrators can hot-reload control-plane settings at runtime via `/admin` (Dynamic Config Center) or `/cloud-api/v1/admin/config*` without restarting `dsh-cloud`:
+
+- **Override model & precedence**: Startup CLI flags and environment variables form the immutable baseline. UI edits are persisted atomically to `<data-dir>/runtime-config.json` (`0600`, storing only overridden fields and surviving restarts) with precedence: `runtime-config.json` > CLI flags > environment variables > built-in defaults.
+- **20 hot-reloadable settings & effective timing**:
+  - **Immediate**: `idleTimeout`, `idleCheckInterval` (resets reaper ticker), `scheduleWakeLead` (resets schedule-wake ticker), `scheduleMinAwake`, `wakeHoldTimeout`, `maxImportArchiveBytes`, `allowDevLogin`, `oidcIssuer`, `oidcJwksUrl` (invalidates cached JWKS), `upstreamLlmBaseUrl`, and `masterDeepSeekApiKey` (stored host-only, always redacted in API responses, protected against cross-origin exfiltration).
+  - **Next boot / stop**: `bootTimeout`, `stopGracePeriod`, `defaultCpuMilli`, `defaultMemoryBytes`, `outboundHttpProxy`, `containerImage` (Podman), and `llmProxyContainerHost`. When container-level settings change while instances are running, the console prompts to rolling-refresh running instances.
+  - **New tenants**: `defaultDiskQuotaBytes` and `defaultLlmTokenQuota` (applied to newly created tenants without mutating existing tenant quotas).
+- **Host editing & reset**: Operators may edit `<data-dir>/runtime-config.json` directly on the host and trigger **Reload from disk** (`POST /cloud-api/v1/admin/config/reload`) to validate and apply live (invalid JSON is rejected without disturbing live state), or reset individual/all fields back to startup defaults (`POST /cloud-api/v1/admin/config/reset`).
+- **Node & static overview**: Startup-only parameters (listen addresses, public URL, driver, data directory, Firecracker paths, and boolean secret-presence indicators) are shown read-only under **Node Overview**.
+
+### Unified LLM Catalog
+
+Administrators manage shared LLM providers via `/admin#llm` or the `/cloud-api/v1/admin/llm/*` REST API:
 
 - **Supported protocols**: `openai-completions`, `openai-responses`, `anthropic-messages`, `google-generative-ai`.
 - **Host-side key isolation**: Real upstream API keys are stored only in SQLite on the host and redacted in API responses (`apiKeyPreview`). Tenant instances receive a generated Cordis overlay (`cloud-llm.patch.yml`) pointing each enabled provider's `baseURL` to the host LLM proxy (`/internal/llm/p/<providerId>`) with the per-boot `dsh_vt_*` virtual token.
 - **Model capabilities**: Each model entry supports `id`, `name`, `contextWindow`, `maxTokens`, `input` (`text`, `image`), and `reasoningEfforts` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
-- **Live updates**: Saving or deleting a provider reloads the host LLM proxy immediately. Calling `POST /cloud-api/v1/admin/llm/refresh-instances` (or clicking Refresh in `/admin`) restarts running tenant instances so they pick up updated model catalogs; pass `?force=1` to interrupt active tasks.
+- **Live updates**: Saving or deleting a provider reloads the host LLM proxy immediately. Calling `POST /cloud-api/v1/admin/llm/refresh-instances` (or clicking **Apply to Running Instances** in `/admin`) restarts running tenant instances so they pick up updated model catalogs; pass `?force=1` to interrupt active tasks.
 
 ## Configuration
 
-All settings can be configured via environment variables; common options also accept CLI flags (flags override environment variables).
+All settings can be configured via environment variables; common options also accept CLI flags (flags override environment variables). The 20 dynamic settings listed above can additionally be overridden and hot-reloaded at runtime via `/admin` or `<data-dir>/runtime-config.json`.
 
 ### Server, Driver & Storage
 
@@ -141,7 +155,7 @@ All settings can be configured via environment variables; common options also ac
 | — | `DSH_CLOUD_UPSTREAM_LLM_URL` | `https://api.deepseek.com` | Upstream URL for legacy single-provider LLM proxy fallback |
 | — | `DEEPSEEK_API_KEY` | `""` | Master upstream API key for legacy single-provider fallback |
 | — | `DSH_CLOUD_OUTBOUND_HTTP_PROXY` | `""` | Optional HTTP/HTTPS outbound proxy injected into guest containers |
-| `--idle-timeout` | `DSH_CLOUD_IDLE_TIMEOUT` | `20m` | Idle duration before scale-to-zero |
+| `--idle-timeout` | `DSH_CLOUD_IDLE_TIMEOUT` | `10m` | Idle duration before scale-to-zero |
 | — | `DSH_CLOUD_IDLE_CHECK_INTERVAL` | `15s` | Background reaper and schedule-wake polling interval |
 | — | `DSH_CLOUD_SCHEDULE_WAKE_LEAD` | `15s` | Lead time to wake a stopped instance before `nextScheduledAt` |
 | — | `DSH_CLOUD_SCHEDULE_MIN_AWAKE` | `2m` | Minimum awake window after a scheduled wake |
@@ -195,9 +209,13 @@ Requires `dsh_cloud_admin_session` cookie (from `/admin/login`) or `Authorizatio
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/admin` | Built-in web console for managing unified LLM providers |
+| `GET` | `/admin` | Built-in web console (Dynamic Config Center, Unified LLM Catalog, and Read-Only Node Overview with light/dark theme) |
 | `GET` / `POST` | `/admin/login` | Admin login page (form or JSON `{username, password}`) |
 | `GET` | `/admin/logout` | Clears `dsh_cloud_admin_session` cookie |
+| `GET` | `/cloud-api/v1/admin/config` | Returns read-only node info, effective dynamic config, startup defaults, and override flags (secrets redacted) |
+| `PUT` | `/cloud-api/v1/admin/config` | Persists dynamic overrides atomically to `<data-dir>/runtime-config.json` (`0600`) and hot-reloads live subsystems |
+| `POST` | `/cloud-api/v1/admin/config/reload` | Reloads and validates `<data-dir>/runtime-config.json` from disk without restarting |
+| `POST` | `/cloud-api/v1/admin/config/reset` | Resets selected fields or all dynamic overrides back to startup CLI/env defaults |
 | `GET` | `/cloud-api/v1/admin/llm/providers` | Lists all configured LLM providers (API keys redacted) |
 | `PUT` | `/cloud-api/v1/admin/llm/providers/<id>` | Creates or updates a provider and reloads the LLM proxy |
 | `DELETE` | `/cloud-api/v1/admin/llm/providers/<id>` | Deletes a provider and reloads the LLM proxy |
@@ -210,6 +228,7 @@ Requires `dsh_cloud_admin_session` cookie (from `/admin/login`) or `Authorizatio
 ```text
 <data-dir>/
 ├── dsh-cloud.sqlite                 # Control-plane DB (WAL mode): tenants, instances, llm_providers
+├── runtime-config.json              # Dynamic runtime override file (0600, host-editable & hot-reloadable)
 ├── tenants/<tenant>/home/           # Persistent volume mounted as /home/dsh
 │   ├── .dsh/                        # Standard $DSH_HOME (compatible with Desktop ~/.dsh)
 │   └── workspaces/default/          # Default agent workspace directory

@@ -1,0 +1,1889 @@
+import type {
+  AdminConfigResponse,
+  AppState,
+  ByteUnit,
+  CategoryFilter,
+  ConfigFieldDef,
+  ConfigGroupId,
+  ConfirmOptions,
+  ConfirmResult,
+  DraftModel,
+  DurationUnit,
+  DynamicConfigView,
+  DynamicFieldKey,
+  EffectTiming,
+  LLMModelSpec,
+  NonSecretFieldKey,
+  ProviderView,
+  ReasoningLevel,
+  ReasoningRow,
+  RefreshSummary,
+  ThemePreference,
+  ViewId,
+} from './types';
+
+const THEME_KEY = 'dsh-admin-color-scheme';
+const LEVELS: readonly ReasoningLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+
+// Dynamic configuration field catalog (all 20 hot-reloadable fields)
+const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
+  // Group 1: Lifecycle
+  {
+    key: 'idleTimeout',
+    group: 'lifecycle',
+    essential: true,
+    type: 'duration',
+    label: '空闲回收时长',
+    env: 'DSH_CLOUD_IDLE_TIMEOUT',
+    effect: 'immediate',
+    desc: '无流量且无活跃任务达到该时长后自动休眠',
+    minSeconds: 1,
+  },
+  {
+    key: 'idleCheckInterval',
+    group: 'lifecycle',
+    type: 'duration',
+    label: '空闲检测间隔',
+    env: 'DSH_CLOUD_IDLE_CHECK_INTERVAL',
+    effect: 'immediate',
+    desc: '后台巡检空闲实例的轮询周期',
+    minSeconds: 1,
+  },
+  {
+    key: 'scheduleWakeLead',
+    group: 'lifecycle',
+    type: 'duration',
+    label: '定时提前唤醒',
+    env: 'DSH_CLOUD_SCHEDULE_WAKE_LEAD',
+    effect: 'immediate',
+    desc: '定时任务到期前提前拉起休眠实例的时间',
+    minSeconds: 1,
+  },
+  {
+    key: 'scheduleMinAwake',
+    group: 'lifecycle',
+    type: 'duration',
+    label: '定时最短保活',
+    env: 'DSH_CLOUD_SCHEDULE_MIN_AWAKE',
+    effect: 'immediate',
+    desc: '定时唤醒后至少保持运行的时长',
+    minSeconds: 1,
+  },
+  {
+    key: 'bootTimeout',
+    group: 'lifecycle',
+    type: 'duration',
+    label: '冷启动超时',
+    env: 'DSH_CLOUD_BOOT_TIMEOUT',
+    effect: 'nextboot',
+    desc: '等待实例启动并就绪的最长时长',
+    minSeconds: 1,
+  },
+  {
+    key: 'wakeHoldTimeout',
+    group: 'lifecycle',
+    type: 'duration',
+    label: '请求等待冷启动超时',
+    env: 'DSH_CLOUD_WAKE_HOLD_TIMEOUT',
+    effect: 'immediate',
+    desc: 'API 请求等待休眠实例唤醒的最长时长',
+    minSeconds: 1,
+  },
+  {
+    key: 'stopGracePeriod',
+    group: 'lifecycle',
+    type: 'duration',
+    label: '优雅停机宽限期',
+    env: 'DSH_CLOUD_STOP_GRACE',
+    effect: 'nextboot',
+    desc: 'SIGTERM 后等待优雅退出的宽限时间',
+    minSeconds: 1,
+  },
+
+  // Group 2: Quotas
+  {
+    key: 'defaultCpuMilli',
+    group: 'quotas',
+    essential: true,
+    type: 'cpu',
+    label: '默认 CPU 配额',
+    env: 'DSH_CLOUD_CPU_MILLI',
+    effect: 'nextboot',
+    desc: '每个租户容器分配的 vCPU 核数',
+  },
+  {
+    key: 'defaultMemoryBytes',
+    group: 'quotas',
+    essential: true,
+    type: 'bytes',
+    label: '默认内存上限',
+    env: 'DSH_CLOUD_MEMORY_BYTES',
+    effect: 'nextboot',
+    desc: '每个租户容器的内存硬限制（最低 64 MiB）',
+    minBytes: 64 * MIB,
+    defaultUnit: 'GiB',
+  },
+  {
+    key: 'defaultDiskQuotaBytes',
+    group: 'quotas',
+    essential: true,
+    type: 'bytes',
+    label: '默认磁盘配额',
+    env: 'DSH_CLOUD_DISK_QUOTA_BYTES',
+    effect: 'newtenant',
+    desc: '新租户的初始磁盘配额（0 表示不限制）',
+    minBytes: 0,
+    defaultUnit: 'GiB',
+  },
+  {
+    key: 'defaultLlmTokenQuota',
+    group: 'quotas',
+    essential: true,
+    type: 'tokens',
+    label: '默认 LLM Token 配额',
+    env: 'DSH_CLOUD_LLM_TOKEN_QUOTA',
+    effect: 'newtenant',
+    desc: '新租户的累计 Token 上限（0 表示不限制）',
+  },
+  {
+    key: 'maxImportArchiveBytes',
+    group: 'quotas',
+    type: 'bytes',
+    label: '归档导入上限',
+    env: 'DSH_CLOUD_MAX_IMPORT_BYTES',
+    effect: 'immediate',
+    desc: '单次上传 $DSH_HOME 归档的最大体积',
+    minBytes: 1 * MIB,
+    defaultUnit: 'MiB',
+  },
+
+  // Group 3: Network & Runtime
+  {
+    key: 'outboundHttpProxy',
+    group: 'network',
+    essential: true,
+    type: 'url_optional',
+    label: '容器出口代理',
+    env: 'DSH_CLOUD_OUTBOUND_HTTP_PROXY',
+    effect: 'nextboot',
+    desc: '容器内 HTTP/HTTPS 代理地址，留空直连',
+    placeholder: '直连（可选 http://proxy:3128）',
+  },
+  {
+    key: 'containerImage',
+    group: 'network',
+    type: 'text_required',
+    label: 'Podman Guest 镜像',
+    env: 'DSH_CLOUD_IMAGE',
+    effect: 'nextboot',
+    desc: 'Podman 驱动拉起实例使用的 OCI 镜像',
+    placeholder: 'localhost/dsh-cloud-guest:latest',
+  },
+  {
+    key: 'llmProxyContainerHost',
+    group: 'network',
+    type: 'hostname',
+    label: 'LLM 代理主机名',
+    env: 'DSH_CLOUD_LLM_PROXY_CONTAINER_HOST',
+    effect: 'nextboot',
+    desc: '容器访问宿主机 LLM 代理的主机名',
+    placeholder: 'host.containers.internal',
+  },
+
+  // Group 4: Auth & Fallback LLM
+  {
+    key: 'allowDevLogin',
+    group: 'auth',
+    essential: true,
+    type: 'bool',
+    label: '本地开发登录',
+    env: 'DSH_CLOUD_ALLOW_DEV_LOGIN',
+    effect: 'immediate',
+    desc: '允许通过 /auth/login?user=<tenant> 快速登录',
+  },
+  {
+    key: 'oidcIssuer',
+    group: 'auth',
+    type: 'text_optional',
+    label: 'OIDC Issuer',
+    env: 'DSH_CLOUD_OIDC_ISSUER',
+    effect: 'immediate',
+    desc: 'RS256 OIDC JWT 期望的 iss 声明',
+    placeholder: 'https://accounts.example.com',
+  },
+  {
+    key: 'oidcJwksUrl',
+    group: 'auth',
+    type: 'url_optional',
+    label: 'OIDC JWKS URL',
+    env: 'DSH_CLOUD_OIDC_JWKS_URL',
+    effect: 'immediate',
+    desc: '验签 OIDC JWT 的公钥地址，变更清空缓存',
+    placeholder: 'https://accounts.example.com/.well-known/jwks.json',
+  },
+  {
+    key: 'upstreamLlmBaseUrl',
+    group: 'auth',
+    type: 'url_required',
+    label: '单上游回退地址',
+    env: 'DSH_CLOUD_UPSTREAM_LLM_URL',
+    effect: 'immediate',
+    desc: '未配置统一 LLM 目录时的默认上游地址',
+    placeholder: 'https://api.deepseek.com',
+  },
+  {
+    key: 'masterDeepSeekApiKey',
+    group: 'auth',
+    type: 'secret',
+    label: '单上游回退 API Key',
+    env: 'DEEPSEEK_API_KEY',
+    effect: 'immediate',
+    desc: '仅存宿主机，用于单上游回退路径',
+  },
+];
+
+const FIELD_BY_KEY = Object.fromEntries(
+  CONFIG_FIELDS.map((f) => [f.key, f]),
+) as Record<DynamicFieldKey, ConfigFieldDef>;
+
+const EFFECT_META: Record<EffectTiming, { text: string; dot: string }> = {
+  immediate: { text: '立即生效', dot: 'e-immediate' },
+  nextboot: { text: '下次启动生效', dot: 'e-nextboot' },
+  newtenant: { text: '新租户生效', dot: 'e-newtenant' },
+};
+
+const VIEW_META: Record<ViewId, { title: string; subtitle: string }> = {
+  config: {
+    title: '动态配置',
+    subtitle: '修改即写入 runtime-config.json 并实时生效',
+  },
+  llm: {
+    title: '统一 LLM',
+    subtitle: '集中管理多厂商模型目录与宿主机侧 API Key 代理',
+  },
+  overview: {
+    title: '节点概览',
+    subtitle: '只读展示启动参数、运行驱动、数据目录与安全状态',
+  },
+};
+
+const state: AppState = {
+  activeView: 'config',
+  activeCategory: 'essential',
+  searchQuery: '',
+  configData: null,
+  draftValues: {},
+  pendingResets: {},
+  secretAction: 'keep',
+  secretDraft: '',
+  fieldErrors: {},
+  savingConfig: false,
+  providers: [],
+  draftModels: [],
+  discovered: [],
+};
+
+// Typed DOM lookup helper
+function byId<T extends HTMLElement>(id: string): T {
+  const el = document.getElementById(id);
+  if (!el) {
+    throw new Error(`Missing required DOM element #${id}`);
+  }
+  return el as T;
+}
+
+const toastEl = byId<HTMLDivElement>('toast');
+const sidebarEl = byId<HTMLElement>('sidebar');
+const mobileMenuBtn = byId<HTMLButtonElement>('btn-mobile-menu');
+const confirmDialog = byId<HTMLDialogElement>('confirm-dialog');
+
+let toastTimer: number | null = null;
+
+function esc(value: unknown): string {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => {
+    switch (c) {
+      case '&':
+        return '&amp;';
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      case '"':
+        return '&quot;';
+      default:
+        return '&#39;';
+    }
+  });
+}
+
+function showToast(msg: string, ok: boolean): void {
+  toastEl.textContent = msg;
+  toastEl.className = `toast ${ok ? 'is-ok' : 'is-err'}`;
+  toastEl.hidden = false;
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+  }
+  toastTimer = window.setTimeout(() => {
+    toastEl.hidden = true;
+  }, ok ? 5500 : 8000);
+}
+
+async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, init);
+  if (!resp.ok) {
+    const text = (await resp.text()).trim();
+    throw new Error(text || `HTTP ${resp.status}`);
+  }
+  return (await resp.json()) as T;
+}
+
+function askConfirm(opts: ConfirmOptions): Promise<ConfirmResult> {
+  return new Promise((resolve) => {
+    byId<HTMLHeadingElement>('confirm-title').textContent = opts.title ?? '确认操作';
+    byId<HTMLParagraphElement>('confirm-desc').textContent = opts.message ?? '';
+    const okBtn = byId<HTMLButtonElement>('confirm-ok-btn');
+    okBtn.textContent = opts.confirmText ?? '确认';
+    okBtn.className = `btn ${opts.danger ? 'btn-danger' : 'btn-primary'}`;
+
+    const extraWrap = byId<HTMLLabelElement>('confirm-extra-wrap');
+    const extraCheck = byId<HTMLInputElement>('confirm-extra-checkbox');
+    const extraLabel = byId<HTMLSpanElement>('confirm-extra-label');
+    if (opts.extraCheckboxLabel) {
+      extraWrap.hidden = false;
+      extraCheck.checked = Boolean(opts.extraChecked);
+      extraLabel.textContent = opts.extraCheckboxLabel;
+    } else {
+      extraWrap.hidden = true;
+      extraCheck.checked = false;
+    }
+
+    confirmDialog.returnValue = '';
+    const onClose = (): void => {
+      confirmDialog.removeEventListener('close', onClose);
+      const confirmed = confirmDialog.returnValue === 'confirm';
+      confirmDialog.returnValue = '';
+      resolve({ confirmed, extraChecked: extraCheck.checked });
+    };
+    confirmDialog.addEventListener('close', onClose);
+    confirmDialog.showModal();
+  });
+}
+
+// Theme management (dark / light / system) synced across tabs
+function applyTheme(pref: string | null): void {
+  const val: ThemePreference = pref === 'light' || pref === 'dark' || pref === 'system' ? pref : 'dark';
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+  if (meta) {
+    meta.content = val === 'system' ? 'light dark' : val;
+  }
+  document.querySelectorAll<HTMLButtonElement>('.theme-btn').forEach((btn) => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.theme === val));
+  });
+}
+
+function initTheme(): void {
+  let stored: string | null = 'dark';
+  try {
+    stored = localStorage.getItem(THEME_KEY) ?? 'dark';
+  } catch {
+    stored = 'dark';
+  }
+  applyTheme(stored);
+
+  document.querySelectorAll<HTMLButtonElement>('.theme-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.theme ?? 'dark';
+      try {
+        localStorage.setItem(THEME_KEY, next);
+      } catch {
+        // Ignore storage restrictions; apply theme in memory regardless.
+      }
+      applyTheme(next);
+    });
+  });
+
+  window.addEventListener('storage', (ev: StorageEvent) => {
+    if (ev.key === THEME_KEY) {
+      applyTheme(ev.newValue ?? 'dark');
+    }
+  });
+}
+
+function isViewId(v: string): v is ViewId {
+  return v === 'config' || v === 'llm' || v === 'overview';
+}
+
+function switchView(view: ViewId, updateHash = true): void {
+  state.activeView = view;
+  byId<HTMLHeadingElement>('page-title').textContent = VIEW_META[view].title;
+  byId<HTMLParagraphElement>('page-subtitle').textContent = VIEW_META[view].subtitle;
+
+  document.querySelectorAll<HTMLButtonElement>('.nav-item').forEach((btn) => {
+    const active = btn.dataset.nav === view;
+    btn.classList.toggle('is-active', active);
+    if (active) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
+  });
+
+  (['config', 'llm', 'overview'] as const).forEach((v) => {
+    byId<HTMLElement>(`view-${v}`).hidden = v !== view;
+  });
+
+  byId<HTMLButtonElement>('btn-reload-disk').hidden = view !== 'config';
+
+  if (updateHash) {
+    try {
+      history.replaceState(null, '', `#${view}`);
+    } catch {
+      // Ignore history errors in restricted contexts.
+    }
+  }
+
+  if (sidebarEl.classList.contains('is-open')) {
+    sidebarEl.classList.remove('is-open');
+    mobileMenuBtn.setAttribute('aria-expanded', 'false');
+  }
+}
+
+// Duration & unit helpers
+function parseGoDurationToSeconds(str: unknown): number | null {
+  if (!str) return null;
+  const s = String(str).trim();
+  const single = s.match(/^(\d+(?:\.\d+)?)(h|m|s|ms)$/);
+  if (single) {
+    const n = parseFloat(single[1]);
+    if (single[2] === 'h') return n * 3600;
+    if (single[2] === 'm') return n * 60;
+    if (single[2] === 's') return n;
+    if (single[2] === 'ms') return n / 1000;
+  }
+  let total = 0;
+  let matched = false;
+  const rest = s.replace(/(\d+(?:\.\d+)?)(h|m|s)/g, (_m, num: string, unit: string) => {
+    matched = true;
+    const v = parseFloat(num);
+    if (unit === 'h') total += v * 3600;
+    else if (unit === 'm') total += v * 60;
+    else if (unit === 's') total += v;
+    return '';
+  });
+  return matched && rest === '' ? total : null;
+}
+
+function splitDurationDisplay(str: unknown): { num: number; unit: DurationUnit } {
+  const sec = parseGoDurationToSeconds(str);
+  if (sec === null || sec <= 0) return { num: 15, unit: 's' };
+  if (sec >= 3600 && sec % 3600 === 0) return { num: sec / 3600, unit: 'h' };
+  if (sec >= 60 && sec % 60 === 0) return { num: sec / 60, unit: 'm' };
+  return { num: Math.round(sec), unit: 's' };
+}
+
+function formatDurationCanonical(num: string | number, unit: string): string {
+  const n = Number(num);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const totalSec = unit === 'h' ? Math.round(n * 3600) : unit === 'm' ? Math.round(n * 60) : Math.round(n);
+  if (totalSec <= 0) return '';
+  if (totalSec % 3600 === 0) return `${totalSec / 3600}h`;
+  if (totalSec % 60 === 0) return `${totalSec / 60}m`;
+  return `${totalSec}s`;
+}
+
+function splitBytesDisplay(bytes: unknown, preferredUnit?: ByteUnit): { num: number; unit: ByteUnit } {
+  const b = Number(bytes) || 0;
+  if (b === 0) return { num: 0, unit: preferredUnit ?? 'GiB' };
+  if (b >= GIB && b % GIB === 0) return { num: b / GIB, unit: 'GiB' };
+  if (b >= MIB && b % MIB === 0) return { num: b / MIB, unit: 'MiB' };
+  if (b >= GIB) return { num: Number((b / GIB).toFixed(2)), unit: 'GiB' };
+  return { num: Number((b / MIB).toFixed(1)), unit: 'MiB' };
+}
+
+function formatBytesHuman(bytes: unknown): string {
+  const b = Number(bytes) || 0;
+  if (b === 0) return '0（不限制）';
+  if (b >= GIB && b % GIB === 0) return `${b / GIB} GiB`;
+  if (b >= MIB && b % MIB === 0) return `${b / MIB} MiB`;
+  if (b >= GIB) return `${(b / GIB).toFixed(2)} GiB`;
+  return `${(b / MIB).toFixed(1)} MiB`;
+}
+
+function formatDefaultValue(field: ConfigFieldDef, defaults: DynamicConfigView): string {
+  if (field.type === 'secret') {
+    return defaults.hasMasterDeepSeekApiKey
+      ? `已配置 (${defaults.masterDeepSeekApiKeyPreview ?? ''})`
+      : '未设置';
+  }
+  const v = defaults[field.key as NonSecretFieldKey];
+  if (field.type === 'duration') return String(v);
+  if (field.type === 'cpu') return `${(Number(v) / 1000).toFixed(2).replace(/\.?0+$/, '')} vCPU (${v} mCPU)`;
+  if (field.type === 'bytes') return formatBytesHuman(v);
+  if (field.type === 'tokens') return Number(v) === 0 ? '0（不限制）' : `${Number(v).toLocaleString('en-US')} tokens`;
+  if (field.type === 'bool') return v ? '开启' : '关闭';
+  return v ? String(v) : '（空）';
+}
+
+function hydrateConfigDraft(data: AdminConfigResponse): void {
+  state.configData = data;
+  state.draftValues = {};
+  state.pendingResets = {};
+  state.fieldErrors = {};
+  state.secretAction = 'keep';
+  state.secretDraft = '';
+
+  CONFIG_FIELDS.forEach((f) => {
+    if (f.key === 'masterDeepSeekApiKey') return;
+    state.draftValues[f.key] = data.dynamic[f.key];
+  });
+}
+
+function isFieldDirty(key: DynamicFieldKey): boolean {
+  if (!state.configData) return false;
+  if (key === 'masterDeepSeekApiKey') {
+    return state.secretAction !== 'keep';
+  }
+  if (state.pendingResets[key]) {
+    return Boolean(state.configData.overriddenFields[key]);
+  }
+  return state.draftValues[key] !== state.configData.dynamic[key];
+}
+
+function getDirtyKeys(): DynamicFieldKey[] {
+  return CONFIG_FIELDS.map((f) => f.key).filter(isFieldDirty);
+}
+
+function updateDirtyBar(): void {
+  const dirtyKeys = getDirtyKeys();
+  const bar = byId<HTMLDivElement>('dirty-bar');
+  byId<HTMLElement>('dirty-count').textContent = String(dirtyKeys.length);
+  byId<HTMLSpanElement>('dirty-fields-preview').textContent = dirtyKeys.length
+    ? dirtyKeys.slice(0, 4).join(', ') + (dirtyKeys.length > 4 ? ' …' : '')
+    : '';
+  bar.hidden = dirtyKeys.length === 0;
+
+  const devWarn = byId<HTMLDivElement>('dev-login-warning');
+  const devOn = Boolean(state.draftValues.allowDevLogin);
+  const jwks = String(state.draftValues.oidcJwksUrl ?? '').trim();
+  devWarn.hidden = devOn || jwks !== '';
+}
+
+function renderConfigSummary(): void {
+  const d = state.configData;
+  if (!d) return;
+
+  byId<HTMLSpanElement>('sidebar-driver').textContent = d.static.driver;
+  byId<HTMLSpanElement>('sidebar-running').textContent = `${d.runningInstances} 实例`;
+  byId<HTMLSpanElement>('cfg-running-count').textContent = String(d.runningInstances);
+  const pathEl = byId<HTMLElement>('cfg-file-path');
+  pathEl.textContent = d.filePath;
+  pathEl.title = d.filePath;
+
+  const statusChip = byId<HTMLSpanElement>('cfg-file-status');
+  statusChip.textContent = d.fileExists ? '0600 已持久化' : '基线默认';
+  statusChip.className = `dot-tag ${d.fileExists ? 'dot-ok' : 'dot-muted'}`;
+
+  const updatedEl = byId<HTMLSpanElement>('cfg-updated-at');
+  if (d.updatedAt) {
+    const dt = new Date(d.updatedAt);
+    updatedEl.textContent = `同步于 ${dt.toLocaleTimeString('zh-CN', { hour12: false })}`;
+  } else {
+    updatedEl.textContent = '沿用启动参数';
+  }
+
+  const overrideCount = CONFIG_FIELDS.filter((f) => Boolean(d.overriddenFields[f.key])).length;
+  byId<HTMLSpanElement>('cfg-override-count').textContent = String(overrideCount);
+  byId<HTMLButtonElement>('btn-reset-all').disabled = overrideCount === 0;
+
+  const navBadge = byId<HTMLSpanElement>('nav-override-count');
+  navBadge.textContent = String(overrideCount);
+  navBadge.hidden = overrideCount === 0;
+}
+
+const RESET_ICON_SVG =
+  '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>' +
+  '</svg>';
+
+function renderConfigCardHTML(field: ConfigFieldDef): string {
+  const d = state.configData;
+  if (!d) return '';
+  const overridden = Boolean(d.overriddenFields[field.key]) && !state.pendingResets[field.key];
+  const dirty = isFieldDirty(field.key);
+  const errText = state.fieldErrors[field.key] ?? '';
+  const eff = EFFECT_META[field.effect];
+  const val = field.key === 'masterDeepSeekApiKey' ? '' : state.draftValues[field.key];
+  const defText = formatDefaultValue(field, d.defaults);
+
+  let controlHTML = '';
+  let subInfoHTML = '';
+
+  if (field.type === 'duration') {
+    const parts = splitDurationDisplay(val);
+    controlHTML =
+      `<div class="joined-input">` +
+        `<input type="number" min="1" step="1" data-cfg-num="${field.key}" value="${esc(parts.num)}" aria-label="${esc(field.label)}数值" />` +
+        `<select data-cfg-unit="${field.key}" aria-label="${esc(field.label)}单位">` +
+          `<option value="s"${parts.unit === 's' ? ' selected' : ''}>秒</option>` +
+          `<option value="m"${parts.unit === 'm' ? ' selected' : ''}>分钟</option>` +
+          `<option value="h"${parts.unit === 'h' ? ' selected' : ''}>小时</option>` +
+        `</select>` +
+      `</div>`;
+  } else if (field.type === 'cpu') {
+    const vcpu = Number((Number(val) / 1000).toFixed(2));
+    controlHTML =
+      `<div class="joined-input">` +
+        `<input type="number" min="0.1" max="256" step="0.25" data-cfg-cpu="${field.key}" value="${esc(vcpu)}" aria-label="${esc(field.label)} (vCPU)" />` +
+        `<span class="joined-suffix">vCPU</span>` +
+      `</div>`;
+  } else if (field.type === 'bytes') {
+    const bParts = splitBytesDisplay(val, field.defaultUnit);
+    controlHTML =
+      `<div class="joined-input">` +
+        `<input type="number" min="${field.minBytes === 0 ? '0' : '1'}" step="any" data-cfg-bytes-num="${field.key}" value="${esc(bParts.num)}" aria-label="${esc(field.label)}数值" />` +
+        `<select data-cfg-bytes-unit="${field.key}" aria-label="${esc(field.label)}单位">` +
+          `<option value="MiB"${bParts.unit === 'MiB' ? ' selected' : ''}>MiB</option>` +
+          `<option value="GiB"${bParts.unit === 'GiB' ? ' selected' : ''}>GiB</option>` +
+        `</select>` +
+      `</div>`;
+  } else if (field.type === 'tokens') {
+    controlHTML =
+      `<div class="joined-input joined-wide">` +
+        `<input type="number" min="0" step="1000" data-cfg-tokens="${field.key}" value="${esc(val)}" aria-label="${esc(field.label)}" />` +
+        `<button type="button" class="joined-btn" data-cfg-unlimited="${field.key}">不限制</button>` +
+      `</div>`;
+  } else if (field.type === 'bool') {
+    const checked = Boolean(val);
+    controlHTML =
+      `<label class="switch-control" aria-label="${esc(field.label)}">` +
+        `<input type="checkbox" data-cfg-bool="${field.key}"${checked ? ' checked' : ''} />` +
+        `<span class="switch-track" aria-hidden="true"></span>` +
+      `</label>`;
+  } else if (field.type === 'secret') {
+    let statusText = d.dynamic.hasMasterDeepSeekApiKey
+      ? `已设 ${d.dynamic.masterDeepSeekApiKeyPreview ?? ''}`
+      : '未配置';
+    if (state.secretAction === 'set') statusText = '待写入新密钥';
+    else if (state.secretAction === 'clear') statusText = '待清空密钥';
+    else if (state.secretAction === 'reset') statusText = '待恢复启动默认';
+
+    controlHTML =
+      `<div class="secret-control">` +
+        `<input type="password" id="cfg-secret-input" data-cfg-secret="masterDeepSeekApiKey" autocomplete="new-password" placeholder="${esc(statusText)}" value="${esc(state.secretDraft)}" />` +
+        `<button type="button" class="icon-btn" data-toggle-secret="cfg-secret-input" aria-pressed="false" aria-label="显示密钥">` +
+          `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>` +
+        `</button>` +
+        `<button type="button" class="btn btn-ghost btn-xs" data-cfg-clear-secret="1">清空</button>` +
+      `</div>`;
+    subInfoHTML = `<span data-readout="masterDeepSeekApiKey">${esc(statusText)}</span>`;
+  } else {
+    const inputType = field.type === 'url_optional' || field.type === 'url_required' ? 'url' : 'text';
+    const required = field.type === 'text_required' || field.type === 'url_required' || field.type === 'hostname';
+    controlHTML =
+      `<div class="text-control"><input type="${inputType}" data-cfg-text="${field.key}" value="${esc(val ?? '')}" placeholder="${esc(field.placeholder ?? '')}" autocorrect="off" autocapitalize="none" spellcheck="false"${required ? ' required' : ''} /></div>`;
+  }
+
+  let extraNote = '';
+  if (
+    (field.key === 'containerImage' && d.static.driver !== 'podman') ||
+    ((field.key === 'defaultCpuMilli' || field.key === 'defaultMemoryBytes' || field.key === 'outboundHttpProxy') &&
+      d.static.driver === 'local')
+  ) {
+    extraNote = `<span class="chip chip-muted">${esc(d.static.driver)} 忽略</span>`;
+  }
+
+  const canReset = overridden || dirty;
+  if (overridden || dirty) {
+    subInfoHTML = `${subInfoHTML ? `${subInfoHTML} · ` : ''}<span>默认 ${esc(defText)}</span>`;
+  }
+
+  const rowClasses = ['setting-row'];
+  if (overridden) rowClasses.push('is-overridden');
+  if (dirty) rowClasses.push('is-dirty');
+  if (errText) rowClasses.push('is-invalid');
+
+  return (
+    `<div class="${rowClasses.join(' ')}" data-card-key="${field.key}">` +
+      `<div class="setting-info">` +
+        `<div class="setting-title-line">` +
+          `<span class="e-dot ${eff.dot}" title="${eff.text}"></span>` +
+          `<span class="setting-label">${esc(field.label)}</span>` +
+          (overridden ? '<span class="chip chip-override">已覆盖</span>' : '') +
+          extraNote +
+          `<span class="setting-env">${esc(field.env)}</span>` +
+        `</div>` +
+        `<p class="setting-desc" title="${esc(field.desc)}">${esc(field.desc)}</p>` +
+      `</div>` +
+      `<div class="setting-control-col">` +
+        `<div class="setting-control-main">` +
+          controlHTML +
+          `<button type="button" class="reset-icon-btn" data-cfg-reset="${field.key}" title="恢复启动默认：${esc(defText)}" aria-label="恢复 ${esc(field.label)} 为启动默认"${canReset ? '' : ' disabled'}>${RESET_ICON_SVG}</button>` +
+        `</div>` +
+        (subInfoHTML ? `<div class="setting-sub-row">${subInfoHTML}</div>` : '') +
+        (errText ? `<div class="cfg-error" role="alert">${esc(errText)}</div>` : '') +
+      `</div>` +
+    `</div>`
+  );
+}
+
+function renderConfigGrid(): void {
+  if (!state.configData) return;
+  renderConfigSummary();
+
+  const q = state.searchQuery.trim().toLowerCase();
+  const matchesQuery = (f: ConfigFieldDef): boolean =>
+    !q ||
+    f.label.toLowerCase().includes(q) ||
+    f.key.toLowerCase().includes(q) ||
+    f.env.toLowerCase().includes(q) ||
+    f.desc.toLowerCase().includes(q);
+
+  const essentialSec = document.querySelector<HTMLElement>('.setting-section[data-group="essential"]');
+  const essentialGrid = byId<HTMLDivElement>('grid-essential');
+  const groups: readonly ConfigGroupId[] = ['lifecycle', 'quotas', 'network', 'auth'];
+
+  // When searching, always search across all 4 grouped sections so nothing is hidden.
+  const showEssential = state.activeCategory === 'essential' && !q;
+  if (essentialSec) essentialSec.hidden = !showEssential;
+  if (showEssential) {
+    essentialGrid.innerHTML = CONFIG_FIELDS.filter((f) => f.essential).map(renderConfigCardHTML).join('');
+  } else {
+    essentialGrid.innerHTML = '';
+  }
+
+  groups.forEach((g) => {
+    const groupEl = document.querySelector<HTMLElement>(`.setting-section[data-group="${g}"]`);
+    const gridEl = byId<HTMLDivElement>(`grid-${g}`);
+    let groupVisible = false;
+    if (q || state.activeCategory === 'all') {
+      groupVisible = true;
+    } else if (state.activeCategory === 'resources') {
+      groupVisible = g === 'quotas' || g === 'network';
+    } else if (state.activeCategory === g) {
+      groupVisible = true;
+    }
+
+    const fields = groupVisible ? CONFIG_FIELDS.filter((f) => f.group === g && matchesQuery(f)) : [];
+    if (groupEl) groupEl.hidden = !groupVisible || fields.length === 0;
+    gridEl.innerHTML = fields.map(renderConfigCardHTML).join('');
+  });
+  updateDirtyBar();
+}
+
+function validateFieldValue(field: ConfigFieldDef, val: unknown): string {
+  if (field.type === 'duration') {
+    const sec = parseGoDurationToSeconds(val);
+    if (sec === null || sec < (field.minSeconds ?? 1)) {
+      return `请输入大于等于 ${field.minSeconds ?? 1} 秒的有效时长`;
+    }
+  } else if (field.type === 'cpu') {
+    const n = Number(val);
+    if (!Number.isInteger(n) || n < 100 || n > 256000) {
+      return 'CPU 配额需在 0.1 – 256 vCPU 之间';
+    }
+  } else if (field.type === 'bytes') {
+    const b = Number(val);
+    if (!Number.isFinite(b) || b < (field.minBytes ?? 0)) {
+      return `最小允许值为 ${formatBytesHuman(field.minBytes ?? 0)}`;
+    }
+  } else if (field.type === 'tokens') {
+    const t = Number(val);
+    if (!Number.isInteger(t) || t < 0) {
+      return 'Token 配额必须为非负整数（0 表示不限制）';
+    }
+  } else if (field.type === 'url_required') {
+    try {
+      const u = new URL(String(val ?? '').trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '必须以 http:// 或 https:// 开头';
+    } catch {
+      return '请输入有效的 http:// 或 https:// URL';
+    }
+  } else if (field.type === 'url_optional') {
+    const trimmed = String(val ?? '').trim();
+    if (trimmed) {
+      try {
+        const uo = new URL(trimmed);
+        const allowed =
+          field.key === 'outboundHttpProxy' ? ['http:', 'https:', 'socks5:', 'socks5h:'] : ['http:', 'https:'];
+        if (!allowed.includes(uo.protocol)) return `协议不受支持，请使用 ${allowed.join(' / ')}`;
+      } catch {
+        return '请输入合法 URL 或留空';
+      }
+    }
+  } else if (field.type === 'text_required') {
+    const s = String(val ?? '').trim();
+    if (!s || /\s/.test(s)) return '不能为空且不能包含空格';
+  } else if (field.type === 'hostname') {
+    const h = String(val ?? '').trim();
+    if (!h || /[\s/:]/.test(h)) return '请输入合法主机名（不含协议和端口）';
+  }
+  return '';
+}
+
+function refreshSingleCardState(key: DynamicFieldKey): void {
+  const row = document.querySelector<HTMLDivElement>(`.setting-row[data-card-key="${key}"]`);
+  if (!row || !state.configData) return;
+  const overridden = Boolean(state.configData.overriddenFields[key]) && !state.pendingResets[key];
+  const dirty = isFieldDirty(key);
+  const errText = state.fieldErrors[key] ?? '';
+  row.classList.toggle('is-overridden', overridden);
+  row.classList.toggle('is-dirty', dirty);
+  row.classList.toggle('is-invalid', Boolean(errText));
+  const resetBtn = row.querySelector<HTMLButtonElement>('[data-cfg-reset]');
+  if (resetBtn) resetBtn.disabled = !(overridden || dirty);
+
+  const existingErr = row.querySelector<HTMLDivElement>('.cfg-error');
+  if (errText) {
+    if (existingErr) {
+      existingErr.textContent = errText;
+    } else {
+      const errDiv = document.createElement('div');
+      errDiv.className = 'cfg-error';
+      errDiv.setAttribute('role', 'alert');
+      errDiv.textContent = errText;
+      row.querySelector('.setting-control-col')?.appendChild(errDiv);
+    }
+  } else if (existingErr) {
+    existingErr.remove();
+  }
+  updateDirtyBar();
+}
+
+function bindConfigFormEvents(): void {
+  const form = byId<HTMLFormElement>('dynamic-config-form');
+
+  form.addEventListener('input', (ev: Event) => {
+    const el = ev.target;
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
+
+    const durKey = (el.getAttribute('data-cfg-num') ?? el.getAttribute('data-cfg-unit')) as NonSecretFieldKey | null;
+    if (durKey) {
+      const numEl = form.querySelector<HTMLInputElement>(`[data-cfg-num="${durKey}"]`);
+      const unitEl = form.querySelector<HTMLSelectElement>(`[data-cfg-unit="${durKey}"]`);
+      if (!numEl || !unitEl) return;
+      const formatted = formatDurationCanonical(numEl.value, unitEl.value);
+      delete state.pendingResets[durKey];
+      state.draftValues[durKey] = formatted || `${numEl.value}${unitEl.value}`;
+      state.fieldErrors[durKey] = '';
+      const ro = form.querySelector<HTMLDivElement>(`[data-readout="${durKey}"]`);
+      if (ro) ro.textContent = `Go 时长值：${formatted || '无效'}`;
+      refreshSingleCardState(durKey);
+      return;
+    }
+
+    const cpuKey = el.getAttribute('data-cfg-cpu') as NonSecretFieldKey | null;
+    if (cpuKey) {
+      const milli = Math.round(Number(el.value) * 1000);
+      delete state.pendingResets[cpuKey];
+      state.draftValues[cpuKey] = Number.isFinite(milli) ? milli : 0;
+      state.fieldErrors[cpuKey] = '';
+      const roCpu = form.querySelector<HTMLDivElement>(`[data-readout="${cpuKey}"]`);
+      if (roCpu) roCpu.textContent = `= ${Number.isFinite(milli) ? milli : 0} mCPU`;
+      refreshSingleCardState(cpuKey);
+      return;
+    }
+
+    const bytesKey = (el.getAttribute('data-cfg-bytes-num') ??
+      el.getAttribute('data-cfg-bytes-unit')) as NonSecretFieldKey | null;
+    if (bytesKey) {
+      const bNum = form.querySelector<HTMLInputElement>(`[data-cfg-bytes-num="${bytesKey}"]`);
+      const bUnit = form.querySelector<HTMLSelectElement>(`[data-cfg-bytes-unit="${bytesKey}"]`);
+      if (!bNum || !bUnit) return;
+      const mult = bUnit.value === 'GiB' ? GIB : MIB;
+      const bytes = Math.round(Number(bNum.value) * mult);
+      delete state.pendingResets[bytesKey];
+      state.draftValues[bytesKey] = Number.isFinite(bytes) ? bytes : -1;
+      state.fieldErrors[bytesKey] = '';
+      const roB = form.querySelector<HTMLDivElement>(`[data-readout="${bytesKey}"]`);
+      if (roB) roB.textContent = `= ${Number.isFinite(bytes) && bytes >= 0 ? bytes.toLocaleString('en-US') : '无效'} bytes`;
+      refreshSingleCardState(bytesKey);
+      return;
+    }
+
+    const tokKey = el.getAttribute('data-cfg-tokens') as NonSecretFieldKey | null;
+    if (tokKey) {
+      const tok = el.value === '' ? -1 : Number(el.value);
+      delete state.pendingResets[tokKey];
+      state.draftValues[tokKey] = tok;
+      state.fieldErrors[tokKey] = '';
+      const roT = form.querySelector<HTMLDivElement>(`[data-readout="${tokKey}"]`);
+      if (roT) {
+        roT.textContent =
+          tok === 0 ? '当前：不限制 Token 消耗' : tok > 0 ? `上限：${tok.toLocaleString('en-US')} tokens` : '无效数值';
+      }
+      refreshSingleCardState(tokKey);
+      return;
+    }
+
+    const textKey = el.getAttribute('data-cfg-text') as NonSecretFieldKey | null;
+    if (textKey) {
+      delete state.pendingResets[textKey];
+      state.draftValues[textKey] = el.value;
+      state.fieldErrors[textKey] = '';
+      refreshSingleCardState(textKey);
+      return;
+    }
+
+    if (el.getAttribute('data-cfg-secret')) {
+      state.secretDraft = el.value;
+      state.secretAction = el.value.trim() ? 'set' : 'keep';
+      state.fieldErrors.masterDeepSeekApiKey = '';
+      const roSec = form.querySelector<HTMLDivElement>('[data-readout="masterDeepSeekApiKey"]');
+      if (roSec && state.configData) {
+        roSec.textContent =
+          state.secretAction === 'set'
+            ? '待保存：将写入新的上游 API Key'
+            : state.configData.dynamic.hasMasterDeepSeekApiKey
+              ? `当前有效：${state.configData.dynamic.masterDeepSeekApiKeyPreview ?? ''}`
+              : '当前未配置回退密钥';
+      }
+      refreshSingleCardState('masterDeepSeekApiKey');
+    }
+  });
+
+  form.addEventListener('change', (ev: Event) => {
+    const el = ev.target;
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
+    const boolKey = el.getAttribute('data-cfg-bool') as NonSecretFieldKey | null;
+    if (boolKey && el instanceof HTMLInputElement) {
+      delete state.pendingResets[boolKey];
+      state.draftValues[boolKey] = el.checked;
+      refreshSingleCardState(boolKey);
+    } else if (el.getAttribute('data-cfg-unit') || el.getAttribute('data-cfg-bytes-unit')) {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  });
+
+  form.addEventListener(
+    'blur',
+    (ev: FocusEvent) => {
+      if (!(ev.target instanceof Element)) return;
+      const card = ev.target.closest<HTMLDivElement>('.setting-row');
+      if (!card) return;
+      const key = card.dataset.cardKey as DynamicFieldKey | undefined;
+      if (!key) return;
+      const field = FIELD_BY_KEY[key];
+      if (!field || field.type === 'secret' || field.type === 'bool') return;
+      state.fieldErrors[key] = validateFieldValue(field, state.draftValues[key as NonSecretFieldKey]);
+      refreshSingleCardState(key);
+    },
+    true,
+  );
+
+  form.addEventListener('click', (ev: MouseEvent) => {
+    if (!(ev.target instanceof Element)) return;
+    const btn = ev.target.closest('button');
+    if (!btn) return;
+
+    const unlimitedKey = btn.getAttribute('data-cfg-unlimited') as NonSecretFieldKey | null;
+    if (unlimitedKey) {
+      delete state.pendingResets[unlimitedKey];
+      state.draftValues[unlimitedKey] = 0;
+      state.fieldErrors[unlimitedKey] = '';
+      renderConfigGrid();
+      return;
+    }
+
+    if (btn.getAttribute('data-cfg-clear-secret')) {
+      state.secretDraft = '';
+      state.secretAction = 'clear';
+      renderConfigGrid();
+      return;
+    }
+
+    const resetKey = btn.getAttribute('data-cfg-reset') as DynamicFieldKey | null;
+    if (resetKey && state.configData) {
+      if (resetKey === 'masterDeepSeekApiKey') {
+        state.secretDraft = '';
+        state.secretAction = state.configData.overriddenFields.masterDeepSeekApiKey ? 'reset' : 'keep';
+      } else {
+        state.draftValues[resetKey] = state.configData.defaults[resetKey];
+        if (state.configData.overriddenFields[resetKey]) {
+          state.pendingResets[resetKey] = true;
+        } else {
+          delete state.pendingResets[resetKey];
+        }
+        state.fieldErrors[resetKey] = '';
+      }
+      renderConfigGrid();
+    }
+  });
+
+  form.addEventListener('submit', (ev: SubmitEvent) => {
+    ev.preventDefault();
+    void saveDynamicConfig();
+  });
+
+  byId<HTMLButtonElement>('btn-discard-config').addEventListener('click', () => {
+    if (!state.configData) return;
+    hydrateConfigDraft(state.configData);
+    renderConfigGrid();
+    showToast('已放弃未保存更改', true);
+  });
+}
+
+async function saveDynamicConfig(): Promise<void> {
+  if (!state.configData || state.savingConfig) return;
+  const dirtyKeys = getDirtyKeys();
+  if (dirtyKeys.length === 0) return;
+
+  let firstInvalidKey: DynamicFieldKey | null = null;
+  for (const key of dirtyKeys) {
+    const f = FIELD_BY_KEY[key];
+    if (!f || f.type === 'secret' || f.type === 'bool' || state.pendingResets[key]) continue;
+    const msg = validateFieldValue(f, state.draftValues[key as NonSecretFieldKey]);
+    state.fieldErrors[key] = msg;
+    if (msg && !firstInvalidKey) firstInvalidKey = key;
+  }
+
+  if (firstInvalidKey) {
+    const currentlyVisible = Boolean(document.querySelector(`.setting-row[data-card-key="${firstInvalidKey}"]`));
+    if (!currentlyVisible || state.searchQuery.trim() !== '') {
+      state.activeCategory = 'all';
+      state.searchQuery = '';
+      byId<HTMLInputElement>('cfg-search').value = '';
+      document.querySelectorAll<HTMLButtonElement>('.pill-btn').forEach((p) => {
+        const isAll = p.dataset.cat === 'all';
+        p.classList.toggle('is-active', isAll);
+        p.setAttribute('aria-selected', String(isAll));
+      });
+    }
+    renderConfigGrid();
+    const badCard = document.querySelector<HTMLInputElement>(`.setting-row[data-card-key="${firstInvalidKey}"] input`);
+    if (badCard) {
+      badCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      badCard.focus();
+    }
+    showToast('部分配置值校验未通过，请检查标红项', false);
+    return;
+  }
+
+  const turningOffDev = state.configData.dynamic.allowDevLogin && !state.draftValues.allowDevLogin;
+  const jwksEmpty = !String(state.draftValues.oidcJwksUrl ?? '').trim();
+  if (turningOffDev && jwksEmpty) {
+    const res = await askConfirm({
+      title: '确认关闭本地开发登录？',
+      message:
+        '当前尚未配置 OIDC JWKS URL，关闭本地开发登录后普通租户将无法通过 /auth/login 登录。管理员控制台 (/admin) 不受影响。',
+      confirmText: '确认关闭并保存',
+      danger: true,
+    });
+    if (!res.confirmed) return;
+  }
+
+  const overrides: Record<string, unknown> = {};
+  dirtyKeys.forEach((key) => {
+    if (key === 'masterDeepSeekApiKey') return;
+    overrides[key] = state.pendingResets[key] ? null : state.draftValues[key];
+  });
+
+  const payload: Record<string, unknown> = { overrides };
+  if (state.secretAction !== 'keep') {
+    payload.masterDeepSeekApiKeyAction = state.secretAction;
+    if (state.secretAction === 'set') {
+      payload.masterDeepSeekApiKey = state.secretDraft.trim();
+    }
+  }
+
+  const saveBtn = byId<HTMLButtonElement>('btn-save-config');
+  state.savingConfig = true;
+  saveBtn.disabled = true;
+  try {
+    const data = await fetchJSON<AdminConfigResponse>('/cloud-api/v1/admin/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    hydrateConfigDraft(data);
+    renderConfigGrid();
+    renderOverview();
+    showToast('动态配置已保存至 runtime-config.json 并热生效', true);
+    maybeShowRefreshBanner(data);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`保存配置失败：${msg}`, false);
+  } finally {
+    state.savingConfig = false;
+    saveBtn.disabled = false;
+  }
+}
+
+function maybeShowRefreshBanner(data: AdminConfigResponse | null): void {
+  const banner = byId<HTMLDivElement>('refresh-banner');
+  if (data && data.requiresInstanceRefresh) {
+    const names = (data.affectedContainerFields ?? []).map((k) => FIELD_BY_KEY[k]?.label ?? k);
+    byId<HTMLSpanElement>('refresh-banner-text').textContent =
+      `已更新容器级参数（${names.join('、')}）。当前有 ${data.runningInstances} 个运行中实例，可立即滚动刷新使其生效。`;
+    banner.hidden = false;
+  }
+}
+
+async function loadAdminConfig(): Promise<void> {
+  try {
+    const data = await fetchJSON<AdminConfigResponse>('/cloud-api/v1/admin/config', { cache: 'no-store' });
+    hydrateConfigDraft(data);
+    renderConfigGrid();
+    renderOverview();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`加载动态配置失败：${msg}`, false);
+  }
+}
+
+function renderOverview(): void {
+  const d = state.configData;
+  const grid = byId<HTMLDivElement>('overview-grid');
+  if (!d) return;
+  const s = d.static;
+
+  const row = (k: string, v: string): string =>
+    `<div class="kv-row"><span class="kv-key">${esc(k)}</span><span class="kv-val">${v}</span></div>`;
+  const boolBadge = (ok: boolean, yesText: string, noText: string): string =>
+    `<span class="chip ${ok ? 'chip-immediate' : 'chip-muted'}">${esc(ok ? yesText : noText)}</span>`;
+
+  grid.innerHTML =
+    `<section class="panel">` +
+      `<div class="panel-head"><div><h2>节点与网络入口</h2><p class="muted-text">控制面监听地址与对外访问基址（启动期只读）</p></div></div>` +
+      `<div class="kv-list">` +
+        row('Node ID', esc(s.nodeId)) +
+        row('运行时驱动 (Driver)', `<span class="chip chip-nextboot">${esc(s.driver)}</span>`) +
+        row('对外网关监听', esc(s.listenAddr)) +
+        row('内部 LLM 代理监听', esc(s.llmProxyListenAddr)) +
+        row('公网访问 URL', `${esc(s.publicBaseUrl)} ${boolBadge(s.isPublicHttps, 'HTTPS', 'HTTP')}`) +
+        row('当前运行中租户实例', esc(String(d.runningInstances))) +
+      `</div>` +
+    `</section>` +
+    `<section class="panel">` +
+      `<div class="panel-head"><div><h2>存储路径与本地工具链</h2><p class="muted-text">持久化目录、动态覆盖文件与运行时二进制路径</p></div></div>` +
+      `<div class="kv-list">` +
+        row('数据根目录 (DataDir)', esc(s.dataDir)) +
+        row('动态覆盖文件', esc(d.filePath)) +
+        row('Podman / Docker 命令', esc(s.podmanBinary || '—')) +
+        row('CloudRoot', esc(s.cloudRoot || '（当前工作目录）')) +
+        row('DevRepoMount', esc(s.devRepoMount || '（自动探测子模块）')) +
+      `</div>` +
+    `</section>` +
+    `<section class="panel">` +
+      `<div class="panel-head"><div><h2>安全与管理员凭据状态</h2><p class="muted-text">所有敏感密钥仅驻留宿主机，此处仅显示配置状态</p></div></div>` +
+      `<div class="kv-list">` +
+        row('管理员账号', esc(s.adminUsername)) +
+        row('管理员密码', boolBadge(s.hasAdminPassword, '已配置', '未设置')) +
+        row('静态 Admin Bearer Token', boolBadge(s.hasAdminToken, '已启用', '未设置')) +
+        row('会话 HS256 签名密钥', boolBadge(s.hasAuthSigningSecret, '已就绪', '未设置')) +
+        row('本地开发登录（实时）', boolBadge(d.dynamic.allowDevLogin, '开启', '已关闭')) +
+      `</div>` +
+    `</section>` +
+    `<section class="panel">` +
+      `<div class="panel-head"><div><h2>Firecracker MicroVM (Phase 2)</h2><p class="muted-text">Linux KVM 虚拟机内核与镜像配置</p></div></div>` +
+      `<div class="kv-list">` +
+        row('Kernel 镜像路径', esc(s.firecrackerKernelPath || '—')) +
+        row('Rootfs 镜像路径', esc(s.firecrackerRootfsPath || '—')) +
+        row('Jailer 路径', esc(s.firecrackerJailerPath || '—')) +
+        row('快照状态支持', boolBadge(s.firecrackerEnableSnap, '已启用', '未启用')) +
+      `</div>` +
+    `</section>`;
+}
+
+async function triggerRefreshInstances(): Promise<void> {
+  const res = await askConfirm({
+    title: '应用配置到运行中实例？',
+    message:
+      '将对所有运行中的租户实例执行优雅滚动重启，以同步最新统一 LLM 目录与容器级配置。存在活跃任务的实例默认会被跳过。',
+    confirmText: '开始滚动刷新',
+    extraCheckboxLabel: '强制中断正在运行任务的实例（force=1）',
+    extraChecked: false,
+  });
+  if (!res.confirmed) return;
+
+  showToast('正在滚动刷新运行中的租户实例…', true);
+  try {
+    const url = `/cloud-api/v1/admin/llm/refresh-instances${res.extraChecked ? '?force=1' : ''}`;
+    const summary = await fetchJSON<RefreshSummary>(url, { method: 'POST' });
+    byId<HTMLDivElement>('refresh-banner').hidden = true;
+    showToast(
+      `刷新完成：重启 ${(summary.restarted ?? []).length} 个，跳过活跃任务 ${(summary.skippedActive ?? []).length} 个，失败 ${(summary.failed ?? []).length} 个`,
+      (summary.failed ?? []).length === 0,
+    );
+    await loadAdminConfig();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`刷新失败：${msg}`, false);
+  }
+}
+
+// ===========================================================================
+// Unified LLM Providers section
+// ===========================================================================
+const listEl = byId<HTMLDivElement>('provider-list');
+const editorEl = byId<HTMLDivElement>('models-editor');
+const defaultSelectEl = byId<HTMLSelectElement>('f-default-model');
+const providerForm = byId<HTMLFormElement>('provider-form');
+
+function newEmptyModel(): DraftModel {
+  return {
+    id: '',
+    name: '',
+    contextWindow: 128000,
+    maxTokens: 8192,
+    input: ['text'],
+    reasoningEnabled: false,
+    reasoningRows: [],
+  };
+}
+
+function fromApiModel(m: LLMModelSpec): DraftModel {
+  const rows: ReasoningRow[] = [];
+  if (m.reasoningEfforts) {
+    LEVELS.forEach((lvl) => {
+      if (Object.prototype.hasOwnProperty.call(m.reasoningEfforts, lvl)) {
+        rows.push({ level: lvl, value: m.reasoningEfforts?.[lvl] ?? '' });
+      }
+    });
+  }
+  return {
+    id: m.id ?? '',
+    name: m.name ?? '',
+    contextWindow: m.contextWindow ?? '',
+    maxTokens: m.maxTokens ?? '',
+    input: m.input && m.input.length ? m.input.slice() : ['text'],
+    reasoningEnabled: rows.length > 0,
+    reasoningRows: rows,
+  };
+}
+
+function toApiModel(m: DraftModel): LLMModelSpec {
+  const out: LLMModelSpec = { id: m.id.trim(), input: m.input.length ? m.input : ['text'] };
+  if (m.name.trim()) out.name = m.name.trim();
+  if (Number(m.contextWindow) > 0) out.contextWindow = Number(m.contextWindow);
+  if (Number(m.maxTokens) > 0) out.maxTokens = Number(m.maxTokens);
+  if (m.reasoningEnabled && m.reasoningRows.length > 0) {
+    const map: Partial<Record<ReasoningLevel, string>> = {};
+    m.reasoningRows.forEach((r) => {
+      map[r.level] = r.level === 'off' ? r.value.trim() : r.value.trim() || r.level;
+    });
+    out.reasoningEfforts = map;
+  }
+  return out;
+}
+
+function syncDefaultModelSelect(selectedId?: string): void {
+  const current = selectedId !== undefined ? selectedId : defaultSelectEl.value;
+  let opts = '<option value="">（自动取首个模型）</option>';
+  state.draftModels.forEach((m) => {
+    if (!m.id.trim()) return;
+    const label = m.name ? `${m.name} (${m.id})` : m.id;
+    opts += `<option value="${esc(m.id)}"${m.id === current ? ' selected' : ''}>${esc(label)}</option>`;
+  });
+  defaultSelectEl.innerHTML = opts;
+}
+
+function renderModelsEditor(): void {
+  if (!state.draftModels.length) {
+    editorEl.innerHTML = '<div class="muted-text">请点击“+ 添加模型”或“从上游拉取模型”。</div>';
+    syncDefaultModelSelect();
+    return;
+  }
+  editorEl.innerHTML = state.draftModels
+    .map((m, idx) => {
+      const hasText = m.input.includes('text');
+      const hasImage = m.input.includes('image');
+      let reasoningHTML = '';
+      if (m.reasoningEnabled) {
+        const rowsHTML = m.reasoningRows
+          .map((r, rIdx) => {
+            const opts = LEVELS.map(
+              (l) => `<option value="${l}"${r.level === l ? ' selected' : ''}>${l}</option>`,
+            ).join('');
+            const ph = r.level === 'off' ? '留空表示关闭指令' : r.level;
+            return (
+              `<div class="reasoning-row" data-ridx="${rIdx}">` +
+                `<select data-rfield="level">${opts}</select>` +
+                `<input type="text" data-rfield="value" value="${esc(r.value)}" placeholder="API 发送值（默认 ${ph}）" />` +
+                `<button type="button" class="btn btn-danger btn-xs" data-raction="del">删</button>` +
+              `</div>`
+            );
+          })
+          .join('');
+        reasoningHTML =
+          `<div class="reasoning-rows">${rowsHTML}` +
+          `<div><button type="button" class="btn btn-secondary btn-xs" data-maction="add-level">+ 添加思考档位</button></div></div>`;
+      }
+
+      return (
+        `<div class="model-item" data-midx="${idx}">` +
+          `<div class="model-item-head">` +
+            `<span class="model-item-title">${esc(m.id || `模型 #${idx + 1}`)}</span>` +
+            `<button type="button" class="btn btn-danger btn-xs" data-maction="remove">移除</button>` +
+          `</div>` +
+          `<div class="form-grid-2">` +
+            `<div class="field"><label>模型 ID *</label><input type="text" data-mfield="id" value="${esc(m.id)}" placeholder="deepseek-chat" autocorrect="off" autocapitalize="none" spellcheck="false" required /></div>` +
+            `<div class="field"><label>显示名称</label><input type="text" data-mfield="name" value="${esc(m.name)}" placeholder="DeepSeek Chat" /></div>` +
+          `</div>` +
+          `<div class="form-grid-2">` +
+            `<div class="field"><label>上下文窗口 (tokens)</label><input type="number" min="1" data-mfield="contextWindow" value="${esc(m.contextWindow)}" placeholder="128000" /></div>` +
+            `<div class="field"><label>最大输出 (tokens)</label><input type="number" min="1" data-mfield="maxTokens" value="${esc(m.maxTokens)}" placeholder="8192" /></div>` +
+          `</div>` +
+          `<div class="checks-row">` +
+            `<span class="muted-text">输入模态：</span>` +
+            `<label class="check-inline"><input type="checkbox" data-minput="text"${hasText ? ' checked' : ''} /> 文本 (Text)</label>` +
+            `<label class="check-inline"><input type="checkbox" data-minput="image"${hasImage ? ' checked' : ''} /> 图像 (Image)</label>` +
+          `</div>` +
+          `<div class="reasoning-box">` +
+            `<label class="check-inline"><input type="checkbox" data-mfield="reasoningEnabled"${m.reasoningEnabled ? ' checked' : ''} /> 启用思考强度（Reasoning Levels）</label>` +
+            reasoningHTML +
+          `</div>` +
+        `</div>`
+      );
+    })
+    .join('');
+  syncDefaultModelSelect();
+}
+
+function fillProviderForm(p: ProviderView | null): void {
+  const idInput = byId<HTMLInputElement>('f-id');
+  idInput.value = p ? p.providerId : '';
+  idInput.readOnly = Boolean(p);
+  byId<HTMLInputElement>('f-name').value = p ? p.displayName : '';
+  byId<HTMLSelectElement>('f-protocol').value = p ? p.protocol : 'anthropic-messages';
+  byId<HTMLInputElement>('f-url').value = p ? p.baseUrl : '';
+  byId<HTMLInputElement>('f-key').value = '';
+  byId<HTMLInputElement>('f-enabled').checked = p ? Boolean(p.enabled) : true;
+  byId<HTMLInputElement>('f-default').checked = p ? Boolean(p.isDefault) : false;
+  byId<HTMLHeadingElement>('llm-form-title').textContent = p ? `编辑提供商：${p.providerId}` : '新增 LLM 提供商';
+  state.draftModels = p && p.models && p.models.length ? p.models.map(fromApiModel) : [newEmptyModel()];
+  renderModelsEditor();
+  syncDefaultModelSelect(p ? p.defaultModelId ?? '' : '');
+}
+
+function renderProviderList(): void {
+  byId<HTMLSpanElement>('nav-provider-count').textContent = String(state.providers.length);
+  if (!state.providers.length) {
+    listEl.innerHTML = '<div class="muted-text">尚未配置统一 LLM 提供商，可使用右侧快捷模板快速添加。</div>';
+    return;
+  }
+  listEl.innerHTML = state.providers
+    .map((p) => {
+      let badges = `<span class="chip chip-nextboot">${esc(p.protocol)}</span>`;
+      if (p.isDefault) badges += '<span class="chip chip-immediate">默认</span>';
+      if (!p.enabled) badges += '<span class="chip chip-danger">已禁用</span>';
+
+      const mRows = (p.models ?? [])
+        .map((m) => {
+          let caps = '';
+          const inputs = m.input && m.input.length ? m.input : ['text'];
+          if (inputs.includes('text')) caps += '<span class="chip chip-muted">文本</span>';
+          if (inputs.includes('image')) caps += '<span class="chip chip-newtenant">图像</span>';
+          if (m.reasoningEfforts && Object.keys(m.reasoningEfforts).length) {
+            caps += `<span class="chip chip-override">思考: ${esc(Object.keys(m.reasoningEfforts).join('/'))}</span>`;
+          }
+          return (
+            `<div class="model-summary">` +
+              `<div><code>${esc(m.id)}</code>${m.name ? ` <span class="muted-text">${esc(m.name)}</span>` : ''}</div>` +
+              `<div class="inline-actions">${caps}</div>` +
+            `</div>`
+          );
+        })
+        .join('');
+
+      return (
+        `<div class="provider-card" data-id="${esc(p.providerId)}">` +
+          `<div class="provider-title">${esc(p.displayName)} <code>(${esc(p.providerId)})</code> ${badges}</div>` +
+          `<div class="provider-sub">Base URL: <code>${esc(p.baseUrl)}</code></div>` +
+          `<div class="provider-sub">API Key: ${p.hasApiKey ? `<code>${esc(p.apiKeyPreview)}</code>` : '未设置'}${p.defaultModelId ? ` · 默认模型: <code>${esc(p.defaultModelId)}</code>` : ''}</div>` +
+          `<div class="model-summary-list">${mRows}</div>` +
+          `<div class="inline-actions">` +
+            `<button type="button" class="btn btn-secondary btn-xs" data-action="edit">编辑</button>` +
+            `<button type="button" class="btn btn-secondary btn-xs" data-action="test">测试连通性</button>` +
+            `<button type="button" class="btn btn-danger btn-xs" data-action="delete">删除</button>` +
+          `</div>` +
+        `</div>`
+      );
+    })
+    .join('');
+}
+
+async function loadProviders(): Promise<void> {
+  try {
+    const data = await fetchJSON<{ providers?: ProviderView[] }>('/cloud-api/v1/admin/llm/providers', {
+      cache: 'no-store',
+    });
+    state.providers = data.providers ?? [];
+    renderProviderList();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`加载提供商失败：${msg}`, false);
+  }
+}
+
+function renderDiscoverList(): void {
+  const q = byId<HTMLInputElement>('discover-filter').value.trim().toLowerCase();
+  const el = byId<HTMLDivElement>('discover-list');
+  const items = state.discovered.filter(
+    (m) => !q || m.id.toLowerCase().includes(q) || (m.name && m.name.toLowerCase().includes(q)),
+  );
+  if (!items.length) {
+    el.innerHTML = '<div class="muted-text">无匹配候选模型</div>';
+    return;
+  }
+  el.innerHTML = items
+    .map(
+      (m) =>
+        `<label class="discover-row"><input type="checkbox" value="${esc(m.id)}" /> <code>${esc(m.id)}</code> ${m.name ? `<span class="muted-text">${esc(m.name)}</span>` : ''}</label>`,
+    )
+    .join('');
+}
+
+function bindLLMEvents(): void {
+  editorEl.addEventListener('input', (ev: Event) => {
+    const target = ev.target;
+    if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) return;
+    const item = target.closest<HTMLDivElement>('.model-item');
+    if (!item) return;
+    const idx = Number(item.dataset.midx);
+    const m = state.draftModels[idx];
+    if (!m) return;
+
+    const field = target.getAttribute('data-mfield');
+    if (field === 'id' || field === 'name' || field === 'contextWindow' || field === 'maxTokens') {
+      m[field] = target.value;
+      if (field === 'id') {
+        const titleEl = item.querySelector('.model-item-title');
+        if (titleEl) titleEl.textContent = m.id || `模型 #${idx + 1}`;
+        syncDefaultModelSelect();
+      }
+      return;
+    }
+
+    const rRow = target.closest<HTMLDivElement>('.reasoning-row');
+    if (rRow) {
+      const rIdx = Number(rRow.dataset.ridx);
+      const rField = target.getAttribute('data-rfield');
+      const row = m.reasoningRows[rIdx];
+      if (row && rField === 'value') {
+        row.value = target.value;
+      }
+    }
+  });
+
+  editorEl.addEventListener('change', (ev: Event) => {
+    const target = ev.target;
+    if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) return;
+    const item = target.closest<HTMLDivElement>('.model-item');
+    if (!item) return;
+    const idx = Number(item.dataset.midx);
+    const m = state.draftModels[idx];
+    if (!m) return;
+
+    const minput = target.getAttribute('data-minput');
+    if (minput && target instanceof HTMLInputElement) {
+      const set = new Set(m.input);
+      if (target.checked) set.add(minput);
+      else set.delete(minput);
+      let forcedDefault = false;
+      if (set.size === 0) {
+        set.add('text');
+        forcedDefault = true;
+      }
+      m.input = Array.from(set);
+      if (forcedDefault) renderModelsEditor();
+      return;
+    }
+
+    if (target.getAttribute('data-mfield') === 'reasoningEnabled' && target instanceof HTMLInputElement) {
+      m.reasoningEnabled = target.checked;
+      if (m.reasoningEnabled && !m.reasoningRows.length) {
+        m.reasoningRows = [
+          { level: 'low', value: 'low' },
+          { level: 'medium', value: 'medium' },
+          { level: 'high', value: 'high' },
+        ];
+      }
+      renderModelsEditor();
+      return;
+    }
+
+    const rRow = target.closest<HTMLDivElement>('.reasoning-row');
+    if (rRow && target.getAttribute('data-rfield') === 'level') {
+      const rIdx = Number(rRow.dataset.ridx);
+      const nextLvl = target.value as ReasoningLevel;
+      const row = m.reasoningRows[rIdx];
+      if (row) {
+        row.level = nextLvl;
+        row.value = nextLvl === 'off' ? '' : nextLvl;
+        renderModelsEditor();
+      }
+    }
+  });
+
+  editorEl.addEventListener('click', (ev: MouseEvent) => {
+    if (!(ev.target instanceof Element)) return;
+    const item = ev.target.closest<HTMLDivElement>('.model-item');
+    if (!item) return;
+    const idx = Number(item.dataset.midx);
+    const m = state.draftModels[idx];
+    if (!m) return;
+
+    const mAct = ev.target.getAttribute('data-maction');
+    if (mAct === 'remove') {
+      state.draftModels.splice(idx, 1);
+      renderModelsEditor();
+      return;
+    }
+    if (mAct === 'add-level') {
+      const used = new Set(m.reasoningRows.map((r) => r.level));
+      const next = LEVELS.find((l) => !used.has(l));
+      if (!next) {
+        showToast('全部 7 个思考强度档位已添加', false);
+        return;
+      }
+      m.reasoningRows.push({ level: next, value: next === 'off' ? '' : next });
+      renderModelsEditor();
+      return;
+    }
+    if (ev.target.getAttribute('data-raction') === 'del') {
+      const rRow = ev.target.closest<HTMLDivElement>('.reasoning-row');
+      if (rRow) {
+        m.reasoningRows.splice(Number(rRow.dataset.ridx), 1);
+        renderModelsEditor();
+      }
+    }
+  });
+
+  document.querySelector('.presets')?.addEventListener('click', (ev: Event) => {
+    if (!(ev.target instanceof Element)) return;
+    const preset = ev.target.getAttribute('data-preset');
+    if (!preset) return;
+    const idEl = byId<HTMLInputElement>('f-id');
+    const nameEl = byId<HTMLInputElement>('f-name');
+    const protoEl = byId<HTMLSelectElement>('f-protocol');
+    const urlEl = byId<HTMLInputElement>('f-url');
+    idEl.readOnly = false;
+
+    if (preset === 'deepseek') {
+      idEl.value = 'deepseek-corp';
+      nameEl.value = 'DeepSeek 统一平台';
+      protoEl.value = 'anthropic-messages';
+      urlEl.value = 'https://api.deepseek.com/anthropic';
+      state.draftModels = [
+        { id: 'deepseek-chat', name: 'DeepSeek Chat', contextWindow: 128000, maxTokens: 8192, input: ['text'], reasoningEnabled: false, reasoningRows: [] },
+        {
+          id: 'deepseek-reasoner',
+          name: 'DeepSeek Reasoner',
+          contextWindow: 128000,
+          maxTokens: 32768,
+          input: ['text'],
+          reasoningEnabled: true,
+          reasoningRows: [
+            { level: 'low', value: 'low' },
+            { level: 'medium', value: 'medium' },
+            { level: 'high', value: 'high' },
+          ],
+        },
+      ];
+    } else if (preset === 'openai') {
+      idEl.value = 'openai-gateway';
+      nameEl.value = 'OpenAI 兼容网关';
+      protoEl.value = 'openai-completions';
+      urlEl.value = 'https://api.openai.com/v1';
+      state.draftModels = [
+        { id: 'gpt-4o', name: 'GPT-4o', contextWindow: 128000, maxTokens: 16384, input: ['text', 'image'], reasoningEnabled: false, reasoningRows: [] },
+      ];
+    } else if (preset === 'anthropic') {
+      idEl.value = 'anthropic-corp';
+      nameEl.value = 'Anthropic Claude';
+      protoEl.value = 'anthropic-messages';
+      urlEl.value = 'https://api.anthropic.com';
+      state.draftModels = [
+        {
+          id: 'claude-sonnet-4-6',
+          name: 'Claude Sonnet 4.6',
+          contextWindow: 200000,
+          maxTokens: 16384,
+          input: ['text', 'image'],
+          reasoningEnabled: true,
+          reasoningRows: [
+            { level: 'low', value: 'low' },
+            { level: 'medium', value: 'medium' },
+            { level: 'high', value: 'high' },
+          ],
+        },
+      ];
+    } else if (preset === 'gemini') {
+      idEl.value = 'gemini-corp';
+      nameEl.value = 'Google Gemini';
+      protoEl.value = 'google-generative-ai';
+      urlEl.value = 'https://generativelanguage.googleapis.com/v1beta';
+      state.draftModels = [
+        {
+          id: 'gemini-2.5-pro',
+          name: 'Gemini 2.5 Pro',
+          contextWindow: 1000000,
+          maxTokens: 65536,
+          input: ['text', 'image'],
+          reasoningEnabled: true,
+          reasoningRows: [
+            { level: 'low', value: 'low' },
+            { level: 'medium', value: 'medium' },
+            { level: 'high', value: 'high' },
+          ],
+        },
+      ];
+    }
+    renderModelsEditor();
+    syncDefaultModelSelect(state.draftModels[0]?.id ?? '');
+  });
+
+  byId<HTMLInputElement>('discover-filter').addEventListener('input', renderDiscoverList);
+  byId<HTMLButtonElement>('btn-discover-close').addEventListener('click', () => {
+    byId<HTMLDivElement>('discover-box').hidden = true;
+  });
+
+  byId<HTMLButtonElement>('btn-discover').addEventListener('click', async () => {
+    const payload = {
+      providerId: byId<HTMLInputElement>('f-id').value.trim(),
+      protocol: byId<HTMLSelectElement>('f-protocol').value,
+      baseUrl: byId<HTMLInputElement>('f-url').value.trim(),
+      apiKey: byId<HTMLInputElement>('f-key').value.trim(),
+    };
+    if (!payload.baseUrl) {
+      showToast('请先填写上游 Base URL', false);
+      return;
+    }
+    showToast('正在从上游拉取可用模型…', true);
+    try {
+      const data = await fetchJSON<{ models?: LLMModelSpec[] }>('/cloud-api/v1/admin/llm/discover-models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      state.discovered = data.models ?? [];
+      byId<HTMLDivElement>('discover-box').hidden = false;
+      renderDiscoverList();
+      showToast(`拉取到 ${state.discovered.length} 个上游模型`, true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`拉取模型失败：${msg}`, false);
+    }
+  });
+
+  byId<HTMLButtonElement>('btn-discover-apply').addEventListener('click', () => {
+    const checked = Array.from(document.querySelectorAll<HTMLInputElement>('#discover-list input:checked')).map(
+      (el) => el.value,
+    );
+    const existing = new Set(state.draftModels.map((m) => m.id.trim()));
+    state.draftModels = state.draftModels.filter((m) => m.id.trim() !== '');
+    checked.forEach((id) => {
+      if (existing.has(id)) return;
+      const found = state.discovered.find((d) => d.id === id);
+      if (found) state.draftModels.push(fromApiModel(found));
+    });
+    byId<HTMLDivElement>('discover-box').hidden = true;
+    renderModelsEditor();
+  });
+
+  listEl.addEventListener('click', async (ev: MouseEvent) => {
+    if (!(ev.target instanceof Element)) return;
+    const btn = ev.target.closest<HTMLButtonElement>('button[data-action]');
+    if (!btn) return;
+    const card = btn.closest<HTMLDivElement>('.provider-card');
+    const id = card?.dataset.id;
+    const action = btn.dataset.action;
+    if (!id || !action) return;
+    const target = state.providers.find((p) => p.providerId === id);
+    if (!target) return;
+
+    if (action === 'edit') {
+      fillProviderForm(target);
+    } else if (action === 'test') {
+      showToast(`正在测试 ${id} 连通性…`, true);
+      try {
+        const res = await fetchJSON<{ ok: boolean; message: string }>(
+          `/cloud-api/v1/admin/llm/providers/${encodeURIComponent(id)}/test`,
+          { method: 'POST' },
+        );
+        showToast(`[${id}] ${res.message}`, Boolean(res.ok));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(`测试失败：${msg}`, false);
+      }
+    } else if (action === 'delete') {
+      const res = await askConfirm({
+        title: '删除 LLM 提供商？',
+        message: `确认删除提供商 “${id}”？删除后宿主机 LLM 代理将立即停止转发该提供商的请求。`,
+        confirmText: '确认删除',
+        danger: true,
+      });
+      if (!res.confirmed) return;
+      try {
+        await fetchJSON(`/cloud-api/v1/admin/llm/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        showToast(`已删除 ${id}`, true);
+        fillProviderForm(null);
+        await loadProviders();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(`删除失败：${msg}`, false);
+      }
+    }
+  });
+
+  providerForm.addEventListener('submit', async (ev: SubmitEvent) => {
+    ev.preventDefault();
+    const id = byId<HTMLInputElement>('f-id').value.trim();
+    const payload = {
+      displayName: byId<HTMLInputElement>('f-name').value.trim(),
+      protocol: byId<HTMLSelectElement>('f-protocol').value,
+      baseUrl: byId<HTMLInputElement>('f-url').value.trim(),
+      apiKey: byId<HTMLInputElement>('f-key').value.trim(),
+      models: state.draftModels.filter((m) => m.id.trim() !== '').map(toApiModel),
+      enabled: byId<HTMLInputElement>('f-enabled').checked,
+      isDefault: byId<HTMLInputElement>('f-default').checked,
+      defaultModelId: defaultSelectEl.value,
+    };
+    try {
+      await fetchJSON(`/cloud-api/v1/admin/llm/providers/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      showToast(`已保存 ${id}（上游 Key/URL 已热生效；模型目录变更可点击右上角“应用到运行中实例”）`, true);
+      fillProviderForm(null);
+      await loadProviders();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`保存失败：${msg}`, false);
+    }
+  });
+
+  byId<HTMLButtonElement>('btn-add-model').addEventListener('click', () => {
+    state.draftModels.push(newEmptyModel());
+    renderModelsEditor();
+  });
+  byId<HTMLButtonElement>('btn-new-provider').addEventListener('click', () => fillProviderForm(null));
+  byId<HTMLButtonElement>('btn-reset-provider').addEventListener('click', () => fillProviderForm(null));
+}
+
+function initGlobalEvents(): void {
+  document.querySelectorAll<HTMLButtonElement>('.nav-item').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.nav ?? 'config';
+      switchView(isViewId(target) ? target : 'config', true);
+    });
+  });
+
+  mobileMenuBtn.addEventListener('click', () => {
+    const open = sidebarEl.classList.toggle('is-open');
+    mobileMenuBtn.setAttribute('aria-expanded', String(open));
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('.pill-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeCategory = (btn.dataset.cat ?? 'all') as CategoryFilter;
+      document.querySelectorAll<HTMLButtonElement>('.pill-btn').forEach((p) => {
+        const active = p === btn;
+        p.classList.toggle('is-active', active);
+        p.setAttribute('aria-selected', String(active));
+      });
+      renderConfigGrid();
+    });
+  });
+
+  byId<HTMLInputElement>('cfg-search').addEventListener('input', (ev: Event) => {
+    if (ev.target instanceof HTMLInputElement) {
+      state.searchQuery = ev.target.value;
+      renderConfigGrid();
+    }
+  });
+
+  byId<HTMLButtonElement>('btn-copy-path').addEventListener('click', async () => {
+    const text = byId<HTMLElement>('cfg-file-path').textContent ?? '';
+    if (!text || text === '—') return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('已复制配置文件路径', true);
+    } catch {
+      showToast('复制失败，请手动选中复制', false);
+    }
+  });
+
+  byId<HTMLButtonElement>('btn-reload-disk').addEventListener('click', async () => {
+    showToast('正在从磁盘重新加载 runtime-config.json…', true);
+    try {
+      const data = await fetchJSON<AdminConfigResponse>('/cloud-api/v1/admin/config/reload', { method: 'POST' });
+      hydrateConfigDraft(data);
+      renderConfigGrid();
+      renderOverview();
+      showToast('已从磁盘重载 runtime-config.json 并生效', true);
+      maybeShowRefreshBanner(data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`磁盘重载失败（已保留原运行配置）：${msg}`, false);
+    }
+  });
+
+  byId<HTMLButtonElement>('btn-reset-all').addEventListener('click', async () => {
+    const res = await askConfirm({
+      title: '全部恢复启动默认值？',
+      message: '将清空 runtime-config.json 中的所有自定义覆盖项，恢复为进程启动时的 CLI 参数与环境变量基线并立即生效。',
+      confirmText: '全部恢复默认',
+      danger: true,
+    });
+    if (!res.confirmed) return;
+
+    try {
+      const data = await fetchJSON<AdminConfigResponse>('/cloud-api/v1/admin/config/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ all: true }),
+      });
+      hydrateConfigDraft(data);
+      renderConfigGrid();
+      renderOverview();
+      showToast('已全部恢复为启动默认值', true);
+      maybeShowRefreshBanner(data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`恢复默认失败：${msg}`, false);
+    }
+  });
+
+  byId<HTMLButtonElement>('btn-refresh-instances').addEventListener('click', () => void triggerRefreshInstances());
+  byId<HTMLButtonElement>('btn-banner-refresh').addEventListener('click', () => void triggerRefreshInstances());
+  byId<HTMLButtonElement>('btn-banner-dismiss').addEventListener('click', () => {
+    byId<HTMLDivElement>('refresh-banner').hidden = true;
+  });
+
+  window.addEventListener('beforeunload', (ev: BeforeUnloadEvent) => {
+    if (getDirtyKeys().length > 0) {
+      ev.preventDefault();
+      ev.returnValue = '';
+    }
+  });
+
+  document.addEventListener('click', (ev: MouseEvent) => {
+    if (!(ev.target instanceof Element)) return;
+    const btn = ev.target.closest<HTMLButtonElement>('button[data-toggle-secret]');
+    if (!btn) return;
+    const targetId = btn.dataset.toggleSecret;
+    if (!targetId) return;
+    const target = document.getElementById(targetId);
+    if (!(target instanceof HTMLInputElement)) return;
+    const show = target.type === 'password';
+    target.type = show ? 'text' : 'password';
+    btn.setAttribute('aria-pressed', String(show));
+    btn.setAttribute('aria-label', show ? '隐藏密钥' : '显示密钥');
+  });
+}
+
+// Boot
+initTheme();
+initGlobalEvents();
+bindConfigFormEvents();
+bindLLMEvents();
+fillProviderForm(null);
+
+const initialHash = (window.location.hash || '').replace(/^#/, '');
+switchView(isViewId(initialHash) ? initialHash : 'config', false);
+
+void loadAdminConfig();
+void loadProviders();
+
+export {};

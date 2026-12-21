@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
@@ -19,9 +20,9 @@ import (
 
 // Handler exposes authenticated per-tenant lifecycle controls and Desktop-compatible $DSH_HOME export/import.
 type Handler struct {
-	auth            *auth.Authenticator
-	manager         *orchestrator.Manager
-	maxImportBytes  int64
+	auth           *auth.Authenticator
+	manager        *orchestrator.Manager
+	maxImportBytes atomic.Int64
 }
 
 // NewHandler creates the self-service /cloud-api/v1/me/* HTTP handler.
@@ -29,11 +30,26 @@ func NewHandler(a *auth.Authenticator, m *orchestrator.Manager, maxImportBytes i
 	if maxImportBytes <= 0 {
 		maxImportBytes = 512 * 1024 * 1024
 	}
-	return &Handler{
-		auth:           a,
-		manager:        m,
-		maxImportBytes: maxImportBytes,
+	h := &Handler{
+		auth:    a,
+		manager: m,
 	}
+	h.maxImportBytes.Store(maxImportBytes)
+	return h
+}
+
+// SetMaxImportBytes hot-updates the maximum allowed $DSH_HOME import archive size.
+func (h *Handler) SetMaxImportBytes(limit int64) {
+	if limit > 0 {
+		h.maxImportBytes.Store(limit)
+	}
+}
+
+func (h *Handler) importLimit() int64 {
+	if v := h.maxImportBytes.Load(); v > 0 {
+		return v
+	}
+	return 512 * 1024 * 1024
 }
 
 // Register mounts all /cloud-api/v1/me/* routes on mux.
@@ -197,10 +213,11 @@ func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	force := r.URL.Query().Get("force") == "1"
-	r.Body = http.MaxBytesReader(w, r.Body, h.maxImportBytes)
+	limit := h.importLimit()
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 
 	err = h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
-		return replaceDshHomeFromTarGz(volumePath, r.Body, h.maxImportBytes)
+		return replaceDshHomeFromTarGz(volumePath, r.Body, limit)
 	})
 	if err != nil {
 		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
