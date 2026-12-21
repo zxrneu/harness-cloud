@@ -1,3 +1,4 @@
+import { initInstancesModule } from './instances.js';
 const THEME_KEY = 'dsh-admin-color-scheme';
 const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const MIB = 1024 * 1024;
@@ -222,6 +223,10 @@ const EFFECT_META = {
     newtenant: { text: '新租户生效', dot: 'e-newtenant' },
 };
 const VIEW_META = {
+    instances: {
+        title: '实例管理',
+        subtitle: '管理所有租户实例生命周期、配额、磁盘占用与运行日志',
+    },
     config: {
         title: '动态配置',
         subtitle: '修改即写入 runtime-config.json 并实时生效',
@@ -236,7 +241,7 @@ const VIEW_META = {
     },
 };
 const state = {
-    activeView: 'config',
+    activeView: 'instances',
     activeCategory: 'essential',
     searchQuery: '',
     configData: null,
@@ -367,7 +372,7 @@ function initTheme() {
     });
 }
 function isViewId(v) {
-    return v === 'config' || v === 'llm' || v === 'overview';
+    return v === 'instances' || v === 'config' || v === 'llm' || v === 'overview';
 }
 function switchView(view, updateHash = true) {
     state.activeView = view;
@@ -381,10 +386,15 @@ function switchView(view, updateHash = true) {
         else
             btn.removeAttribute('aria-current');
     });
-    ['config', 'llm', 'overview'].forEach((v) => {
+    ['instances', 'config', 'llm', 'overview'].forEach((v) => {
         byId(`view-${v}`).hidden = v !== view;
     });
+    const onInstances = view === 'instances';
+    byId('btn-new-tenant').hidden = !onInstances;
+    byId('btn-toggle-poll').hidden = !onInstances;
+    byId('btn-reload-instances').hidden = !onInstances;
     byId('btn-reload-disk').hidden = view !== 'config';
+    instancesCtrl.onViewChange(onInstances);
     if (updateHash) {
         try {
             history.replaceState(null, '', `#${view}`);
@@ -563,6 +573,7 @@ function renderConfigSummary() {
     const navBadge = byId('nav-override-count');
     navBadge.textContent = String(overrideCount);
     navBadge.hidden = overrideCount === 0;
+    instancesCtrl.syncDefaults(d.dynamic.defaultLlmTokenQuota, d.dynamic.defaultDiskQuotaBytes);
 }
 const RESET_ICON_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>' +
@@ -1167,7 +1178,7 @@ async function triggerRefreshInstances() {
         const summary = await fetchJSON(url, { method: 'POST' });
         byId('refresh-banner').hidden = true;
         showToast(`刷新完成：重启 ${(summary.restarted ?? []).length} 个，跳过活跃任务 ${(summary.skippedActive ?? []).length} 个，失败 ${(summary.failed ?? []).length} 个`, (summary.failed ?? []).length === 0);
-        await loadAdminConfig();
+        await Promise.all([loadAdminConfig(), instancesCtrl.loadInstances({ silent: true })]);
     }
     catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1725,10 +1736,10 @@ function initGlobalEvents() {
         const open = sidebarEl.classList.toggle('is-open');
         mobileMenuBtn.setAttribute('aria-expanded', String(open));
     });
-    document.querySelectorAll('.pill-btn').forEach((btn) => {
+    document.querySelectorAll('#view-config .pill-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
             state.activeCategory = (btn.dataset.cat ?? 'all');
-            document.querySelectorAll('.pill-btn').forEach((p) => {
+            document.querySelectorAll('#view-config .pill-btn').forEach((p) => {
                 const active = p === btn;
                 p.classList.toggle('is-active', active);
                 p.setAttribute('aria-selected', String(active));
@@ -1825,13 +1836,29 @@ function initGlobalEvents() {
     });
 }
 // Boot
+const instancesCtrl = initInstancesModule({
+    byId,
+    esc,
+    showToast,
+    askConfirm,
+    isViewActive: () => state.activeView === 'instances',
+    onCountsUpdated: (running, _total, driver) => {
+        byId('sidebar-running').textContent = `${running} 实例`;
+        if (driver) {
+            byId('sidebar-driver').textContent = driver;
+        }
+    },
+});
 initTheme();
 initGlobalEvents();
 bindConfigFormEvents();
 bindLLMEvents();
 fillProviderForm(null);
 const initialHash = (window.location.hash || '').replace(/^#/, '');
-switchView(isViewId(initialHash) ? initialHash : 'config', false);
+const initialView = isViewId(initialHash) ? initialHash : 'instances';
+switchView(initialView, false);
+if (initialView !== 'instances') {
+    void instancesCtrl.loadInstances({ silent: true });
+}
 void loadAdminConfig();
 void loadProviders();
-export {};

@@ -1,8 +1,10 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -28,6 +30,7 @@ type LocalProcessDriver struct {
 	cfg   LocalConfig
 	mu    sync.Mutex
 	procs map[string]*exec.Cmd
+	logs  map[string]*logRingBuffer
 }
 
 // NewLocalProcessDriver constructs a host-process development RuntimeDriver.
@@ -38,6 +41,7 @@ func NewLocalProcessDriver(cfg LocalConfig) *LocalProcessDriver {
 	return &LocalProcessDriver{
 		cfg:   cfg,
 		procs: make(map[string]*exec.Cmd),
+		logs:  make(map[string]*logRingBuffer),
 	}
 }
 
@@ -121,8 +125,14 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 		"DEEPSEEK_API_KEY="+spec.LLMVirtualToken,
 		"DEEPSEEK_BASE_URL="+spec.LLMProxyBaseURL,
 	)
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
+	ringBuf := newLogRingBuffer(1000, 256*1024)
+	d.mu.Lock()
+	d.logs[spec.TenantID] = ringBuf
+	d.mu.Unlock()
+
+	logWriter := io.MultiWriter(os.Stderr, ringBuf)
+	cmd.Stdout = logWriter
+	cmd.Stderr = logWriter
 
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(secretFile)
@@ -194,4 +204,119 @@ func filteredHostEnv(environ []string) []string {
 // ListManaged returns no externally persisted local processes across daemon restarts.
 func (d *LocalProcessDriver) ListManaged(_ context.Context) ([]ManagedInstance, error) {
 	return nil, nil
+}
+
+// ReadLogs returns up to tail recent lines captured from the tenant's local child process.
+func (d *LocalProcessDriver) ReadLogs(_ context.Context, tenantID string, _ string, tail int) (string, error) {
+	if tail <= 0 {
+		tail = 200
+	}
+	if tail > 2000 {
+		tail = 2000
+	}
+	d.mu.Lock()
+	buf := d.logs[tenantID]
+	d.mu.Unlock()
+	if buf == nil {
+		return "", nil
+	}
+	return buf.Tail(tail), nil
+}
+
+// ClearLogs drops any buffered in-memory log lines for tenantID.
+func (d *LocalProcessDriver) ClearLogs(tenantID string) {
+	d.mu.Lock()
+	delete(d.logs, tenantID)
+	d.mu.Unlock()
+}
+
+type logRingBuffer struct {
+	mu         sync.Mutex
+	maxLines   int
+	maxBytes   int
+	lines      []string
+	totalBytes int
+	partial    bytes.Buffer
+}
+
+func newLogRingBuffer(maxLines, maxBytes int) *logRingBuffer {
+	if maxLines <= 0 {
+		maxLines = 1000
+	}
+	if maxBytes <= 0 {
+		maxBytes = 256 * 1024
+	}
+	return &logRingBuffer{
+		maxLines: maxLines,
+		maxBytes: maxBytes,
+		lines:    make([]string, 0, 64),
+	}
+}
+
+func (b *logRingBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	const maxLineBytes = 16 * 1024
+	n := len(p)
+	for len(p) > 0 {
+		idx := bytes.IndexByte(p, '\n')
+		if idx < 0 {
+			if b.partial.Len()+len(p) > maxLineBytes {
+				remaining := maxLineBytes - b.partial.Len()
+				if remaining > 0 {
+					b.partial.Write(p[:remaining])
+				}
+				b.appendLineLocked(strings.TrimRight(b.partial.String(), "\r"))
+				b.partial.Reset()
+			} else {
+				b.partial.Write(p)
+			}
+			break
+		}
+		chunk := p[:idx]
+		if b.partial.Len()+len(chunk) > maxLineBytes {
+			remaining := maxLineBytes - b.partial.Len()
+			if remaining > 0 {
+				b.partial.Write(chunk[:remaining])
+			}
+		} else {
+			b.partial.Write(chunk)
+		}
+		line := strings.TrimRight(b.partial.String(), "\r")
+		b.partial.Reset()
+		b.appendLineLocked(line)
+		p = p[idx+1:]
+	}
+	return n, nil
+}
+
+func (b *logRingBuffer) appendLineLocked(line string) {
+	entry := time.Now().UTC().Format(time.RFC3339) + " " + line
+	b.lines = append(b.lines, entry)
+	b.totalBytes += len(entry) + 1
+	for len(b.lines) > b.maxLines || (len(b.lines) > 1 && b.totalBytes > b.maxBytes) {
+		b.totalBytes -= len(b.lines[0]) + 1
+		b.lines = b.lines[1:]
+	}
+}
+
+func (b *logRingBuffer) Tail(n int) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	total := len(b.lines)
+	hasPartial := b.partial.Len() > 0
+	if total == 0 && !hasPartial {
+		return ""
+	}
+	out := make([]string, 0, total+1)
+	out = append(out, b.lines...)
+	if hasPartial {
+		out = append(out, time.Now().UTC().Format(time.RFC3339)+" "+strings.TrimRight(b.partial.String(), "\r"))
+	}
+	if n > 0 && len(out) > n {
+		out = out[len(out)-n:]
+	}
+	return strings.Join(out, "\n")
 }

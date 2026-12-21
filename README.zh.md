@@ -27,7 +27,7 @@
 .
 ├── cmd/dsh-cloud/          # CLI 入口与 HTTP 服务装配
 ├── internal/
-│   ├── admin/              # /admin 管理控制台（TypeScript 源码 frontend/src/ -> go:embed assets/）与 config*/llm/* 接口
+│   ├── admin/              # /admin 管理控制台（TypeScript 源码 frontend/src/ -> go:embed assets/）与 instances*/config*/llm/* 接口
 │   ├── auth/               # HS256 会话 Cookie、RS256 OIDC JWKS 与独立管理员鉴权
 │   ├── config/             # CLI 参数、DSH_CLOUD_* 环境变量与 runtime-config.json 动态覆盖存储
 │   ├── gateway/            # /u/<tenant>/ 反向代理、WebSocket 隧道与唤醒等待页
@@ -91,9 +91,19 @@ go run ./cmd/dsh-cloud \
 ### 首次登录与管理控制台
 
 - **租户工作区**：在浏览器打开 `http://127.0.0.1:8090/auth/login?user=alice`（或访问 `http://127.0.0.1:8090/` 输入租户 ID），即可登录并按需拉起 Alice 的隔离 DSH 工作区（`/u/alice/`）。
-- **管理员控制台**：打开 `http://127.0.0.1:8090/admin` 并使用管理员账号登录（`--allow-dev-login=true` 时默认 `admin` / `admin123`），内置「动态配置中心」「统一 LLM 目录」「节点与静态环境」三大模块，支持深色 / 浅色 / 跟随系统主题切换。
+- **管理员控制台**：打开 `http://127.0.0.1:8090/admin` 并使用管理员账号登录（`--allow-dev-login=true` 时默认 `admin` / `admin123`），默认进入「实例管理」页，并内置「动态配置」「统一 LLM」「节点概览」四大模块，支持深色 / 浅色 / 跟随系统主题切换。
 
-## 管理控制台：动态配置与统一 LLM 管理
+## 管理控制台：实例管理、动态配置与统一 LLM
+
+### 实例管理（`/admin#instances`）
+
+管理员可通过 `/admin`（默认落地页）或 `/cloud-api/v1/admin/instances*` REST 接口管理全部租户实例：
+
+- **全景监控与实时探针**：汇总总租户数、运行中/已停止/过渡态实例数、活跃任务数与累计 Token 消耗，提供状态筛选、搜索与页面可见感知的 5 秒智能自动轮询（支持暂停）。对运行中实例并发限流探测 `/_dsh_cloud/status`，实时展示 `runningAgents`、`queuedAgents`、`activeJobs` 与 `runningTerminals` 细分指标。
+- **单实例生命周期控制**：支持单个租户启动、停止与重启；遇到活跃任务时默认返回 `409 Conflict` 并引导二次确认强制执行（`?force=1`）。
+- **租户预创建与实时配额管理**：支持预创建租户（可自定义初始 LLM Token / 磁盘配额及勾选“创建后立即启动”）；在详情抽屉内可随时修改单租户 `llmTokenQuota`、`diskQuotaBytes` 或一键重置已用 Token（Token 配额调整与归零立即在 `llmproxy` 生效）。
+- **按需磁盘占用与运行日志**：支持按需扫描数据卷大小与文件数（`GET .../disk-usage`），并支持查看最近实例输出日志（`GET .../logs?tail=200`：`podman` 驱动调用 `podman logs`，`local` 驱动读取有界内存环形缓冲，`firecracker` Phase 1 友好提示暂不支持）。
+- **双模式安全删除**：先停止/静默实例并清理数据库控制面记录与 `runtime-secrets/<tenant>`。默认保留宿主机 `/home/dsh` 数据卷；勾选“同时彻底删除宿主机数据卷”时前后端均强制校验 `confirmTenantId == tenantId`，且删除路径严格限定在 `<data-dir>/tenants/<tenant>` 目录内。
 
 ### 动态配置中心（`runtime-config.json`）
 
@@ -203,15 +213,25 @@ go run ./cmd/dsh-cloud \
 | `GET` | `/cloud-api/v1/me/dsh-home/export` | 静默停机（支持 `?force=1`）并流式导出与桌面端兼容的 `.dsh` `.tar.gz` 归档 |
 | `POST` | `/cloud-api/v1/me/dsh-home/import` | 静默停机（支持 `?force=1`）、安全校验并原子替换请求体中的 `.dsh` `.tar.gz` 归档 |
 
-### 管理控制台与 LLM 管理 API
+### 管理控制台、实例与 LLM 管理 API
 
 需携带 `dsh_cloud_admin_session` Cookie（通过 `/admin/login` 获取）或 `Authorization: Bearer <DSH_CLOUD_ADMIN_TOKEN>`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/admin` | 内置管理控制台（动态配置中心 / 统一 LLM 目录 / 节点与静态环境概览，支持深色/浅色切换） |
+| `GET` | `/admin` | 内置管理控制台（实例管理 / 动态配置 / 统一 LLM / 节点概览，支持深色/浅色切换） |
 | `GET` / `POST` | `/admin/login` | 管理员登录页（支持表单或 JSON `{username, password}`） |
 | `GET` | `/admin/logout` | 清除 `dsh_cloud_admin_session` Cookie |
+| `GET` | `/cloud-api/v1/admin/instances` | 列出所有租户/实例、聚合统计指标与运行中实例实时 Guest 活跃度 |
+| `POST` | `/cloud-api/v1/admin/instances` | 预创建租户（`{tenantId, llmTokenQuota?, diskQuotaBytes?, startNow?}`） |
+| `GET` | `/cloud-api/v1/admin/instances/<tenant>` | 获取单个租户实时运行状态、元数据、配额与 Guest 活跃细分 |
+| `DELETE` | `/cloud-api/v1/admin/instances/<tenant>` | 停止/静默并删除租户控制面记录（支持 `force`、`deleteVolume` 与删卷二次确认 `confirmTenantId`） |
+| `POST` | `/cloud-api/v1/admin/instances/<tenant>/start` | 启动已存在的租户实例 |
+| `POST` | `/cloud-api/v1/admin/instances/<tenant>/stop` | 优雅停止实例（存在活跃任务返回 `409`，传 `?force=1` 强制停止） |
+| `POST` | `/cloud-api/v1/admin/instances/<tenant>/restart` | 重启租户实例（支持 `?force=1`） |
+| `PATCH` | `/cloud-api/v1/admin/instances/<tenant>/quotas` | 更新单租户 `llmTokenQuota` / `diskQuotaBytes` 或重置 `llmTokensUsed` |
+| `GET` | `/cloud-api/v1/admin/instances/<tenant>/disk-usage` | 按需统计租户持久化数据卷磁盘占用与文件数量 |
+| `GET` | `/cloud-api/v1/admin/instances/<tenant>/logs` | 读取实例最近日志（`?tail=200`，最大 `2000`；`podman` / `local` 驱动支持） |
 | `GET` | `/cloud-api/v1/admin/config` | 获取只读节点信息、当前生效动态配置、启动默认值与覆盖状态（密钥脱敏） |
 | `PUT` | `/cloud-api/v1/admin/config` | 更新动态配置覆盖项并原子写入 `<data-dir>/runtime-config.json`（`0600`）实时热生效 |
 | `POST` | `/cloud-api/v1/admin/config/reload` | 重新读取并校验宿主机 `<data-dir>/runtime-config.json` 并热加载 |

@@ -17,6 +17,7 @@
   <link rel="stylesheet" href="/admin/assets/css/layout.css" />
   <link rel="stylesheet" href="/admin/assets/css/config.css" />
   <link rel="stylesheet" href="/admin/assets/css/llm.css" />
+  <link rel="stylesheet" href="/admin/assets/css/instances.css" />
 </head>
 <body>
   <div class="console-shell">
@@ -43,7 +44,16 @@
         </div>
 
         <nav class="side-nav" aria-label="主导航">
-          <button type="button" class="nav-item is-active" data-nav="config" aria-current="page">
+          <button type="button" class="nav-item is-active" data-nav="instances" aria-current="page">
+            <svg class="nav-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>
+              <rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>
+            </svg>
+            <span class="nav-label">实例管理</span>
+            <span class="nav-count" id="nav-instance-count">0</span>
+          </button>
+
+          <button type="button" class="nav-item" data-nav="config">
             <svg class="nav-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
               <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
@@ -98,12 +108,28 @@
             </svg>
           </button>
           <div class="topbar-heading">
-            <h1 id="page-title">动态配置</h1>
-            <span id="page-subtitle" class="topbar-sub">修改即写入 runtime-config.json 并实时生效</span>
+            <h1 id="page-title">实例管理</h1>
+            <span id="page-subtitle" class="topbar-sub">管理所有租户实例生命周期、配额、磁盘占用与运行日志</span>
           </div>
         </div>
         <div class="topbar-actions">
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-reload-disk" title="从宿主机 runtime-config.json 重新加载">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-new-tenant">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+            </svg>
+            新建租户
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-poll" aria-pressed="true" title="暂停或恢复 5 秒自动轮询">
+            <span class="poll-dot" id="poll-dot" aria-hidden="true"></span>
+            <span id="poll-label">自动刷新 5s</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-reload-instances" title="立即刷新实例列表">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+            </svg>
+            刷新
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-reload-disk" title="从宿主机 runtime-config.json 重新加载" hidden>
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
             </svg>
@@ -135,8 +161,79 @@
       </div>
 
       <main class="main-content">
+        <!-- VIEW 0: Instance Management -->
+        <section id="view-instances" class="view-section" aria-label="实例管理">
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <span class="kpi-label">总租户数</span>
+              <span class="kpi-value" id="kpi-total">0</span>
+              <span class="kpi-sub" id="kpi-total-sub">已停止 0</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">运行中实例</span>
+              <span class="kpi-value is-ok" id="kpi-running">0</span>
+              <span class="kpi-sub" id="kpi-running-sub">过渡态 0</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">活跃任务实例</span>
+              <span class="kpi-value is-info" id="kpi-active">0</span>
+              <span class="kpi-sub" id="kpi-active-sub">含 Agent / Job / 终端</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">累计 LLM Token</span>
+              <span class="kpi-value" id="kpi-tokens">0</span>
+              <span class="kpi-sub" id="kpi-tokens-sub">全部租户合计</span>
+            </div>
+          </div>
+
+          <div class="toolbar-row">
+            <div class="seg-tabs" role="tablist" aria-label="实例状态筛选">
+              <button type="button" class="pill-btn is-active" data-inst-filter="all" role="tab" aria-selected="true">全部 <span class="tab-num" id="inst-tab-all">0</span></button>
+              <button type="button" class="pill-btn" data-inst-filter="running" role="tab" aria-selected="false">运行中 <span class="tab-num" id="inst-tab-running">0</span></button>
+              <button type="button" class="pill-btn" data-inst-filter="stopped" role="tab" aria-selected="false">已停止 <span class="tab-num" id="inst-tab-stopped">0</span></button>
+              <button type="button" class="pill-btn" data-inst-filter="transitioning" role="tab" aria-selected="false">过渡态 <span class="tab-num" id="inst-tab-transitioning">0</span></button>
+            </div>
+
+            <search class="search-box">
+              <label for="inst-search" class="visually-hidden">搜索租户或实例</label>
+              <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+              </svg>
+              <input id="inst-search" type="search" placeholder="搜索租户 ID / Runtime…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            </search>
+          </div>
+
+          <div class="instance-table-wrap" tabindex="0" role="region" aria-label="租户实例列表">
+            <table class="instance-table">
+              <caption class="visually-hidden">全部租户实例运行状态、流量、定时唤醒、LLM Token 配额与操作</caption>
+              <thead>
+                <tr>
+                  <th scope="col">租户 ID</th>
+                  <th scope="col">状态与活跃度</th>
+                  <th scope="col">运行时长 / 最近流量</th>
+                  <th scope="col">下次定时唤醒</th>
+                  <th scope="col">LLM Token 用量</th>
+                  <th scope="col" class="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody id="instances-tbody">
+                <tr><td colspan="6" class="muted-text" style="padding:1.5rem;text-align:center;">加载中…</td></tr>
+              </tbody>
+            </table>
+            <div id="instances-empty" class="empty-state" hidden>
+              <strong id="instances-empty-title">暂无租户实例</strong>
+              <span id="instances-empty-desc">点击右上角「新建租户」预创建实例，或等待用户首次登录自动拉起。</span>
+            </div>
+          </div>
+
+          <div class="instances-footer">
+            <span id="inst-footer-meta">共 0 个租户</span>
+            <span id="inst-last-sync">尚未同步</span>
+          </div>
+        </section>
+
         <!-- VIEW 1: Dynamic Config Center -->
-        <section id="view-config" class="view-section" aria-labelledby="page-title">
+        <section id="view-config" class="view-section" hidden aria-labelledby="page-title">
           <!-- Tabs + Search -->
           <div class="toolbar-row">
             <div class="seg-tabs" role="tablist" aria-label="配置分类">
@@ -360,6 +457,204 @@
       </main>
     </div>
   </div>
+
+  <!-- Instance Detail Slide-Over Drawer -->
+  <dialog id="instance-drawer" class="drawer-dialog" closedby="any" aria-labelledby="drawer-tenant-id">
+    <div class="drawer-header">
+      <div class="drawer-title-group">
+        <div class="drawer-title-row">
+          <h2 id="drawer-tenant-id">—</h2>
+          <span id="drawer-state-badge" class="state-badge state-stopped">已停止</span>
+          <span id="drawer-active-badge" class="chip chip-nextboot" hidden>活跃任务</span>
+        </div>
+        <span id="drawer-subtitle" class="drawer-subtitle">—</span>
+      </div>
+      <div class="drawer-header-actions">
+        <button type="button" class="btn btn-primary btn-xs" id="drawer-btn-start" hidden>启动</button>
+        <button type="button" class="btn btn-secondary btn-xs" id="drawer-btn-restart" hidden>重启</button>
+        <button type="button" class="btn btn-danger btn-xs" id="drawer-btn-stop" hidden>停止</button>
+        <button type="button" class="icon-btn" id="drawer-btn-close" aria-label="关闭详情抽屉">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="drawer-toolbar">
+      <div class="seg-tabs" role="tablist" aria-label="实例详情标签页">
+        <button type="button" class="pill-btn is-active" data-drawer-tab="overview" role="tab" aria-selected="true">概览与配额</button>
+        <button type="button" class="pill-btn" data-drawer-tab="logs" role="tab" aria-selected="false">运行日志</button>
+      </div>
+      <button type="button" class="btn btn-ghost btn-xs" id="drawer-btn-refresh">刷新详情</button>
+    </div>
+
+    <div id="drawer-feedback" class="drawer-feedback" role="status" aria-live="polite" hidden></div>
+
+    <div class="drawer-body" id="drawer-panel-overview" role="tabpanel">
+      <div id="drawer-error-callout" class="callout callout-warn" hidden>
+        <div class="callout-body">
+          <strong>最近启动/运行错误</strong>
+          <span id="drawer-error-text"></span>
+        </div>
+      </div>
+
+      <section class="drawer-section" id="drawer-activity-section" hidden>
+        <div class="drawer-section-head">
+          <h3>Guest 实时活跃度</h3>
+          <span id="drawer-probe-status" class="chip chip-immediate">探针正常</span>
+        </div>
+        <div class="activity-grid" id="drawer-activity-grid"></div>
+      </section>
+
+      <section class="drawer-section">
+        <div class="drawer-section-head">
+          <h3>运行元数据</h3>
+        </div>
+        <div class="kv-list" id="drawer-meta-kv"></div>
+      </section>
+
+      <section class="drawer-section">
+        <div class="drawer-section-head">
+          <h3>磁盘空间</h3>
+          <button type="button" class="btn btn-secondary btn-xs" id="drawer-btn-disk">计算当前占用</button>
+        </div>
+        <div id="drawer-disk-body" class="disk-summary">
+          <span class="muted-text">点击右上角按钮按需扫描租户数据卷占用。</span>
+        </div>
+      </section>
+
+      <section class="drawer-section">
+        <div class="drawer-section-head">
+          <h3>单租户配额管理</h3>
+          <span class="chip chip-immediate">Token 配额立即生效</span>
+        </div>
+        <form id="drawer-quota-form" class="quota-form">
+          <div class="quota-form-grid">
+            <div class="field">
+              <label for="dq-token-quota">LLM Token 配额（0 = 不限）</label>
+              <input id="dq-token-quota" type="number" min="0" step="1000" inputmode="numeric" />
+            </div>
+            <div class="field">
+              <label for="dq-disk-num">磁盘配额（0 = 不限）</label>
+              <div class="quota-unit-row">
+                <input id="dq-disk-num" type="number" min="0" step="any" inputmode="decimal" />
+                <select id="dq-disk-unit" aria-label="磁盘配额单位">
+                  <option value="MiB">MiB</option>
+                  <option value="GiB">GiB</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div class="quota-form-actions">
+            <span id="dq-used-hint" class="muted-text">已消耗 0 tokens</span>
+            <div class="inline-actions">
+              <button type="button" class="btn btn-ghost btn-xs" id="drawer-btn-reset-tokens">重置已用 Token</button>
+              <button type="submit" class="btn btn-primary btn-xs" id="drawer-btn-save-quotas">保存配额</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <section class="drawer-section danger-zone">
+        <div class="drawer-section-head">
+          <h3>危险操作</h3>
+        </div>
+        <div class="danger-row">
+          <p>停止实例并从控制面移除该租户；可在弹窗中选择是否同时彻底删除宿主机数据卷。</p>
+          <button type="button" class="btn btn-danger btn-xs" id="drawer-btn-delete">删除租户</button>
+        </div>
+      </section>
+    </div>
+
+    <div class="drawer-body" id="drawer-panel-logs" role="tabpanel" hidden>
+      <div class="logs-controls">
+        <div class="inline-actions">
+          <label for="logs-tail-select" class="muted-text">显示行数</label>
+          <select id="logs-tail-select">
+            <option value="50">最近 50 行</option>
+            <option value="200" selected>最近 200 行</option>
+            <option value="500">最近 500 行</option>
+            <option value="1000">最近 1000 行</option>
+          </select>
+        </div>
+        <div class="inline-actions">
+          <button type="button" class="btn btn-secondary btn-xs" id="logs-btn-refresh">刷新日志</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="logs-btn-copy">复制</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="logs-btn-bottom">滚到底部</button>
+        </div>
+      </div>
+      <div id="logs-notice" class="callout callout-info" style="margin-top:0;" hidden>
+        <div class="callout-body"><span id="logs-notice-text"></span></div>
+      </div>
+      <pre id="logs-viewer" class="logs-viewer">点击「运行日志」或「刷新日志」加载输出…</pre>
+    </div>
+  </dialog>
+
+  <!-- Pre-Create Tenant Dialog -->
+  <dialog id="create-tenant-dialog" class="modal-dialog modal-wide" aria-labelledby="ct-title">
+    <form id="create-tenant-form" class="modal-form" novalidate>
+      <div class="modal-head">
+        <h2 id="ct-title">新建租户实例</h2>
+      </div>
+      <div id="ct-error" class="alert alert-danger" style="margin-bottom:0;" hidden></div>
+      <div class="field">
+        <label for="ct-id">租户 ID（小写英文/数字/短横线/下划线）*</label>
+        <input id="ct-id" type="text" placeholder="alice" pattern="[a-z0-9][a-z0-9_\-]{0,62}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required />
+      </div>
+      <div class="quota-form-grid">
+        <div class="field">
+          <label for="ct-token-quota">LLM Token 配额（留空沿用默认）</label>
+          <input id="ct-token-quota" type="number" min="0" step="1000" inputmode="numeric" placeholder="默认：0（不限）" />
+        </div>
+        <div class="field">
+          <label for="ct-disk-num">磁盘配额（留空沿用默认）</label>
+          <div class="quota-unit-row">
+            <input id="ct-disk-num" type="number" min="0" step="any" inputmode="decimal" placeholder="默认" />
+            <select id="ct-disk-unit" aria-label="新建磁盘配额单位">
+              <option value="GiB" selected>GiB</option>
+              <option value="MiB">MiB</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <label class="check-inline modal-extra">
+        <input id="ct-start-now" type="checkbox" />
+        <span>创建后立即启动实例</span>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="ct-cancel-btn">取消</button>
+        <button type="submit" class="btn btn-primary btn-sm" id="ct-submit-btn">创建租户</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Dual-Mode Delete Tenant Dialog -->
+  <dialog id="delete-tenant-dialog" class="modal-dialog modal-wide" aria-labelledby="del-title">
+    <form id="delete-tenant-form" class="modal-form">
+      <div class="modal-head">
+        <h2 id="del-title">删除租户</h2>
+      </div>
+      <div id="del-error" class="alert alert-danger" style="margin-bottom:0;" hidden></div>
+      <p id="del-desc" class="modal-desc"></p>
+      <label id="del-force-wrap" class="check-inline modal-extra" hidden>
+        <input id="del-force-check" type="checkbox" />
+        <span>强制中断正在运行的任务（force=1）</span>
+      </label>
+      <label class="check-inline modal-extra">
+        <input id="del-volume-check" type="checkbox" />
+        <span>同时彻底删除宿主机数据卷（不可恢复）</span>
+      </label>
+      <div id="del-confirm-wrap" class="delete-confirm-box" hidden>
+        <label for="del-confirm-input">请输入租户 ID <code id="del-confirm-target"></code> 以确认永久删除宿主机目录：<code id="del-volume-path"></code></label>
+        <input id="del-confirm-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="输入完整租户 ID" />
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="del-cancel-btn">取消</button>
+        <button type="submit" class="btn btn-danger btn-sm" id="del-submit-btn">确认删除</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Native Modal Dialog for Confirmations -->
   <dialog id="confirm-dialog" class="modal-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-desc">

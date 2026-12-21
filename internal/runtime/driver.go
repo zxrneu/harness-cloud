@@ -2,10 +2,14 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"time"
 )
+
+// ErrLogsUnsupported indicates the runtime driver does not support online log inspection.
+var ErrLogsUnsupported = errors.New("runtime: logs are not supported by this driver")
 
 // NetworkPolicy defines the isolation boundary enforced around every tenant runtime instance.
 type NetworkPolicy struct {
@@ -68,4 +72,9 @@ type RuntimeDriver interface {
 	Start(ctx context.Context, spec StartSpec) (*InstanceHandle, error)
 	Stop(ctx context.Context, tenantID string, runtimeID string, grace time.Duration) error
 	ListManaged(ctx context.Context) ([]ManagedInstance, error)
+}
+
+// LogReader is an optional interface implemented by RuntimeDrivers that expose recent instance logs.
+type LogReader interface {
+	ReadLogs(ctx context.Context, tenantID string, runtimeID string, tail int) (string, error)
 }

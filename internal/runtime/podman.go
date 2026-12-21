@@ -266,6 +266,34 @@ func parseDockerLabels(raw string) map[string]string {
 	return labels
 }
 
+// ReadLogs returns the last tail lines of combined stdout/stderr from a running Podman or Docker container.
+func (d *PodmanDriver) ReadLogs(ctx context.Context, tenantID string, runtimeID string, tail int) (string, error) {
+	if tail <= 0 {
+		tail = 200
+	}
+	if tail > 2000 {
+		tail = 2000
+	}
+	target := strings.TrimSpace(runtimeID)
+	if target == "" {
+		target = containerNameForTenant(tenantID)
+	}
+	cmd := exec.CommandContext(ctx, d.cfg.Binary, "logs", "--timestamps", "--tail", strconv.Itoa(tail), target)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		lower := strings.ToLower(string(out) + " " + err.Error())
+		if strings.Contains(lower, "no such container") || strings.Contains(lower, "no container with name or id") {
+			return "", nil
+		}
+		return "", fmt.Errorf("podman: logs %s: %w: %s", target, err, strings.TrimSpace(string(out)))
+	}
+	const maxLogBytes = 512 * 1024
+	if len(out) > maxLogBytes {
+		out = out[len(out)-maxLogBytes:]
+	}
+	return string(out), nil
+}
+
 func (d *PodmanDriver) runPodman(ctx context.Context, args ...string) error {
 	_, err := d.runPodmanOutput(ctx, args...)
 	return err

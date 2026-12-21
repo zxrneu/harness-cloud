@@ -1,5 +1,8 @@
 export type ThemePreference = 'dark' | 'light' | 'system';
-export type ViewId = 'config' | 'llm' | 'overview';
+export type ViewId = 'instances' | 'config' | 'llm' | 'overview';
+export type InstanceState = 'stopped' | 'starting' | 'running' | 'stopping';
+export type InstanceFilter = 'all' | 'running' | 'stopped' | 'transitioning';
+export type DrawerTab = 'overview' | 'logs';
 export type ConfigGroupId = 'lifecycle' | 'quotas' | 'network' | 'auth';
 export type CategoryFilter = 'essential' | 'lifecycle' | 'resources' | 'auth' | 'all';
 export type EffectTiming = 'immediate' | 'nextboot' | 'newtenant';
@@ -161,6 +164,72 @@ export interface RefreshSummary {
   restarted: string[];
   skippedActive: string[];
   failed: string[];
+}
+
+export interface GuestActivity {
+  runningAgents: number;
+  queuedAgents: number;
+  activeJobs: number;
+  runningTerminals: number;
+}
+
+export interface AdminInstanceView {
+  tenantId: string;
+  state: InstanceState;
+  driver: string;
+  nodeId: string;
+  runtimeId?: string;
+  endpoint?: string;
+  volumePath: string;
+  diskQuotaBytes: number;
+  llmTokenQuota: number;
+  llmTokensUsed: number;
+  startedAt?: string;
+  lastTrafficAt: string;
+  minAwakeUntil?: string;
+  nextScheduledAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  activeTasks: boolean;
+  activity?: GuestActivity;
+  probeOk?: boolean;
+  quiesced?: boolean;
+  lastError?: string;
+}
+
+export interface InstancesListResponse {
+  instances: AdminInstanceView[];
+  total: number;
+  running: number;
+  stopped: number;
+  transitioning: number;
+  activeTasksCount: number;
+  totalTokensUsed: number;
+  driver: string;
+  nodeId: string;
+  publicBaseUrl: string;
+  defaultLlmTokenQuota: number;
+  defaultDiskQuotaBytes: number;
+}
+
+export interface DiskUsageView {
+  tenantId: string;
+  volumePath: string;
+  usedBytes: number;
+  fileCount: number;
+  quotaBytes: number;
+  exists: boolean;
+  computedAt: string;
+}
+
+export interface InstanceLogsView {
+  tenantId: string;
+  driver: string;
+  state: InstanceState;
+  supported: boolean;
+  tail: number;
+  logs: string;
+  message?: string;
 }
 
 export interface ConfirmOptions {

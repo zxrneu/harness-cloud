@@ -2,12 +2,15 @@ package orchestrator
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -501,4 +504,126 @@ func (d *captureSpecDriver) Start(ctx context.Context, spec runtime.StartSpec) (
 		d.onCapture(spec)
 	}
 	return d.fakeDriver.Start(ctx, spec)
+}
+
+type logCapableFakeDriver struct {
+	fakeDriver
+	logs map[string]string
+}
+
+func (d *logCapableFakeDriver) ReadLogs(_ context.Context, tenantID, _ string, _ int) (string, error) {
+	return d.logs[tenantID], nil
+}
+
+func TestAdminInstanceLifecycleQuotasDiskLogsAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.BootTimeout = 5 * time.Second
+	cfg.DefaultLLMTokenQuota = 10000
+	cfg.DefaultDiskQuotaBytes = 10 * 1024 * 1024
+	_ = cfg.Validate()
+
+	st, err := store.Open(filepath.Join(dir, "admin-ops.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	drv := &logCapableFakeDriver{
+		fakeDriver: fakeDriver{dataDir: dir},
+		logs:       map[string]string{"alice": "2026-12-22T00:00:00Z guest ready"},
+	}
+	proxy, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	ctx := context.Background()
+
+	// 1. Provision tenant without starting, verify duplicate rejection.
+	view, err := mgr.ProvisionTenant(ctx, "alice", nil, nil, false)
+	if err != nil {
+		t.Fatalf("ProvisionTenant: %v", err)
+	}
+	if view.State != store.StateStopped || view.LLMTokenQuota != 10000 {
+		t.Fatalf("unexpected provisioned view: %+v", view)
+	}
+	if _, err := mgr.ProvisionTenant(ctx, "alice", nil, nil, false); !errors.Is(err, ErrTenantAlreadyExists) {
+		t.Fatalf("expected ErrTenantAlreadyExists, got %v", err)
+	}
+
+	// 2. Write files into tenant volume and compute disk usage on demand.
+	sampleFile := filepath.Join(view.VolumePath, ".dsh", "history.json")
+	if err := os.WriteFile(sampleFile, []byte("hello world 12345"), 0o600); err != nil {
+		t.Fatalf("write sample file: %v", err)
+	}
+	usage, err := mgr.ComputeDiskUsage(ctx, "alice")
+	if err != nil {
+		t.Fatalf("ComputeDiskUsage: %v", err)
+	}
+	if !usage.Exists || usage.UsedBytes != 17 || usage.FileCount != 1 {
+		t.Fatalf("unexpected disk usage: %+v", usage)
+	}
+
+	// 3. Start, list with live probe, read logs, update quotas & reset tokens.
+	started, err := mgr.StartExistingInstance(ctx, "alice")
+	if err != nil {
+		t.Fatalf("StartExistingInstance: %v", err)
+	}
+	if started.State != store.StateRunning || started.ProbeOK == nil || !*started.ProbeOK {
+		t.Fatalf("expected running probed instance, got %+v", started)
+	}
+
+	list, err := mgr.ListInstances(ctx)
+	if err != nil || len(list) != 1 || list[0].State != store.StateRunning {
+		t.Fatalf("unexpected ListInstances: len=%d err=%v", len(list), err)
+	}
+
+	logsView, err := mgr.ReadInstanceLogs(ctx, "alice", 50)
+	if err != nil || !logsView.Supported || !strings.Contains(logsView.Logs, "guest ready") {
+		t.Fatalf("unexpected logsView: %+v err=%v", logsView, err)
+	}
+
+	_ = st.AddLLMTokens(ctx, "alice", 500)
+	newQuota := int64(25000)
+	updated, err := mgr.UpdateTenantQuotas(ctx, "alice", &newQuota, nil, true)
+	if err != nil || updated.LLMTokenQuota != 25000 || updated.LLMTokensUsed != 0 {
+		t.Fatalf("unexpected UpdateTenantQuotas: %+v err=%v", updated, err)
+	}
+
+	// 4. Active tasks block graceful stop/delete until force=true.
+	drv.activeTasks.Store(true)
+	if _, err := mgr.StopExistingInstance(ctx, "alice", false); !errors.Is(err, ErrActiveTasksBlockStop) {
+		t.Fatalf("expected ErrActiveTasksBlockStop on stop, got %v", err)
+	}
+	if err := mgr.DeleteTenant(ctx, "alice", false, false); !errors.Is(err, ErrActiveTasksBlockStop) {
+		t.Fatalf("expected ErrActiveTasksBlockStop on delete, got %v", err)
+	}
+
+	// 5. Restart with force=true succeeds.
+	restarted, err := mgr.RestartInstance(ctx, "alice", true)
+	if err != nil || restarted.State != store.StateRunning {
+		t.Fatalf("RestartInstance(force=true): %+v err=%v", restarted, err)
+	}
+
+	// 6. Delete keeping host volume preserves files on disk.
+	if err := mgr.DeleteTenant(ctx, "alice", true, false); err != nil {
+		t.Fatalf("DeleteTenant(keep volume): %v", err)
+	}
+	if _, err := os.Stat(sampleFile); err != nil {
+		t.Fatalf("expected host volume preserved when deleteVolume=false: %v", err)
+	}
+	if _, err := mgr.GetInstanceDetail(ctx, "alice"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows after delete, got %v", err)
+	}
+
+	// 7. Provision bob and delete with deleteVolume=true removes <DataDir>/tenants/bob.
+	bobView, err := mgr.ProvisionTenant(ctx, "bob", nil, nil, false)
+	if err != nil {
+		t.Fatalf("ProvisionTenant bob: %v", err)
+	}
+	if err := mgr.DeleteTenant(ctx, "bob", false, true); err != nil {
+		t.Fatalf("DeleteTenant(deleteVolume=true): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "tenants", "bob")); !os.IsNotExist(err) {
+		t.Fatalf("expected bob tenant dir removed, stat err=%v (vol=%s)", err, bobView.VolumePath)
+	}
 }

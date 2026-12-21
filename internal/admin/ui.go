@@ -8,7 +8,7 @@ import (
 )
 
 //go:generate tsc -p frontend/tsconfig.json
-//go:embed assets/index.html assets/login.html assets/app.js assets/css/*.css
+//go:embed assets/index.html assets/login.html assets/*.js assets/css/*.css
 var adminAssets embed.FS
 
 func serveAdminPage(w http.ResponseWriter, adminUser string) {
@@ -49,11 +49,11 @@ func (h *Handler) handleAdminAsset(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/admin/assets/")
 	var assetPath, contentType string
 	switch name {
-	case "css/tokens.css", "css/layout.css", "css/config.css", "css/llm.css":
+	case "css/tokens.css", "css/layout.css", "css/config.css", "css/llm.css", "css/instances.css":
 		assetPath = "assets/" + name
 		contentType = "text/css; charset=utf-8"
-	case "app.js":
-		assetPath = "assets/app.js"
+	case "app.js", "instances.js":
+		assetPath = "assets/" + name
 		contentType = "text/javascript; charset=utf-8"
 	default:
 		http.NotFound(w, r)

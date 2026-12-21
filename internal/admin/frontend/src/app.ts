@@ -1,3 +1,4 @@
+import { initInstancesModule } from './instances.js';
 import type {
   AdminConfigResponse,
   AppState,
@@ -255,6 +256,10 @@ const EFFECT_META: Record<EffectTiming, { text: string; dot: string }> = {
 };
 
 const VIEW_META: Record<ViewId, { title: string; subtitle: string }> = {
+  instances: {
+    title: '实例管理',
+    subtitle: '管理所有租户实例生命周期、配额、磁盘占用与运行日志',
+  },
   config: {
     title: '动态配置',
     subtitle: '修改即写入 runtime-config.json 并实时生效',
@@ -270,7 +275,7 @@ const VIEW_META: Record<ViewId, { title: string; subtitle: string }> = {
 };
 
 const state: AppState = {
-  activeView: 'config',
+  activeView: 'instances',
   activeCategory: 'essential',
   searchQuery: '',
   configData: null,
@@ -412,7 +417,7 @@ function initTheme(): void {
 }
 
 function isViewId(v: string): v is ViewId {
-  return v === 'config' || v === 'llm' || v === 'overview';
+  return v === 'instances' || v === 'config' || v === 'llm' || v === 'overview';
 }
 
 function switchView(view: ViewId, updateHash = true): void {
@@ -427,11 +432,17 @@ function switchView(view: ViewId, updateHash = true): void {
     else btn.removeAttribute('aria-current');
   });
 
-  (['config', 'llm', 'overview'] as const).forEach((v) => {
+  (['instances', 'config', 'llm', 'overview'] as const).forEach((v) => {
     byId<HTMLElement>(`view-${v}`).hidden = v !== view;
   });
 
+  const onInstances = view === 'instances';
+  byId<HTMLButtonElement>('btn-new-tenant').hidden = !onInstances;
+  byId<HTMLButtonElement>('btn-toggle-poll').hidden = !onInstances;
+  byId<HTMLButtonElement>('btn-reload-instances').hidden = !onInstances;
   byId<HTMLButtonElement>('btn-reload-disk').hidden = view !== 'config';
+
+  instancesCtrl.onViewChange(onInstances);
 
   if (updateHash) {
     try {
@@ -597,6 +608,8 @@ function renderConfigSummary(): void {
   const navBadge = byId<HTMLSpanElement>('nav-override-count');
   navBadge.textContent = String(overrideCount);
   navBadge.hidden = overrideCount === 0;
+
+  instancesCtrl.syncDefaults(d.dynamic.defaultLlmTokenQuota, d.dynamic.defaultDiskQuotaBytes);
 }
 
 const RESET_ICON_SVG =
@@ -1203,7 +1216,7 @@ async function triggerRefreshInstances(): Promise<void> {
       `刷新完成：重启 ${(summary.restarted ?? []).length} 个，跳过活跃任务 ${(summary.skippedActive ?? []).length} 个，失败 ${(summary.failed ?? []).length} 个`,
       (summary.failed ?? []).length === 0,
     );
-    await loadAdminConfig();
+    await Promise.all([loadAdminConfig(), instancesCtrl.loadInstances({ silent: true })]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     showToast(`刷新失败：${msg}`, false);
@@ -1774,10 +1787,10 @@ function initGlobalEvents(): void {
     mobileMenuBtn.setAttribute('aria-expanded', String(open));
   });
 
-  document.querySelectorAll<HTMLButtonElement>('.pill-btn').forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>('#view-config .pill-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.activeCategory = (btn.dataset.cat ?? 'all') as CategoryFilter;
-      document.querySelectorAll<HTMLButtonElement>('.pill-btn').forEach((p) => {
+      document.querySelectorAll<HTMLButtonElement>('#view-config .pill-btn').forEach((p) => {
         const active = p === btn;
         p.classList.toggle('is-active', active);
         p.setAttribute('aria-selected', String(active));
@@ -1874,6 +1887,20 @@ function initGlobalEvents(): void {
 }
 
 // Boot
+const instancesCtrl = initInstancesModule({
+  byId,
+  esc,
+  showToast,
+  askConfirm,
+  isViewActive: () => state.activeView === 'instances',
+  onCountsUpdated: (running, _total, driver) => {
+    byId<HTMLSpanElement>('sidebar-running').textContent = `${running} 实例`;
+    if (driver) {
+      byId<HTMLSpanElement>('sidebar-driver').textContent = driver;
+    }
+  },
+});
+
 initTheme();
 initGlobalEvents();
 bindConfigFormEvents();
@@ -1881,7 +1908,11 @@ bindLLMEvents();
 fillProviderForm(null);
 
 const initialHash = (window.location.hash || '').replace(/^#/, '');
-switchView(isViewId(initialHash) ? initialHash : 'config', false);
+const initialView: ViewId = isViewId(initialHash) ? initialHash : 'instances';
+switchView(initialView, false);
+if (initialView !== 'instances') {
+  void instancesCtrl.loadInstances({ silent: true });
+}
 
 void loadAdminConfig();
 void loadProviders();

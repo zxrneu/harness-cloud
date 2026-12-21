@@ -38,6 +38,11 @@ type RuntimeDriver interface {
     Stop(ctx context.Context, tenantID string, runtimeID string, grace time.Duration) error
     ListManaged(ctx context.Context) ([]ManagedInstance, error)
 }
+
+// 可选扩展接口：支持在 /admin 实例管理页在线查看运行日志的驱动可额外实现
+type LogReader interface {
+    ReadLogs(ctx context.Context, tenantID string, runtimeID string, tail int) (string, error)
+}
 ```
 
 ### 1.2 一次冷启动的通用内部流程
@@ -72,6 +77,7 @@ type RuntimeDriver interface {
 | **入向流量通道** | `127.0.0.1:<随机端口>` | `127.0.0.1:<随机端口>` → 容器 `3080` | `virtio-vsock`（宿主机 UDS 握手直连 Guest `3080`） |
 | **出向网络隔离** | 共享宿主机网络（无隔离） | Linux Rootless Podman 独立 `pasta` 网络（无共享网桥） | 每租户独立 `/30` TAP + `nftables`（阻断横向、RFC1918、IMDS） |
 | **崩溃恢复 (`ListManaged`)** | 不支持跨进程重启发现 | 支持（按 `dsh.cloud.managed=true` 标签回收） | 支持（按状态目录/PID 回收孤儿 VM、TAP 与规则） |
+| **在线日志 (`LogReader`)** | 支持（每租户有界内存环形缓冲，同时透传 stderr） | 支持（运行中调用 `podman/docker logs --tail`） | Phase 1 暂不支持（控制台友好提示） |
 
 ---
 

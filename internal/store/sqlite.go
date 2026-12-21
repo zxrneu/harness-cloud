@@ -55,6 +55,12 @@ type InstanceRecord struct {
 	UpdatedAt       time.Time
 }
 
+// TenantInstanceRecord joins a tenant's durable metadata/quotas with its persisted instance state.
+type TenantInstanceRecord struct {
+	Tenant   TenantRecord
+	Instance InstanceRecord
+}
+
 // LLMModelSpec describes one model entry exposed under an admin-managed LLM provider.
 type LLMModelSpec struct {
 	ID               string            `json:"id"`
@@ -160,6 +166,9 @@ CREATE TABLE IF NOT EXISTS llm_providers (
 	return nil
 }
 
+// ErrTenantAlreadyExists indicates a tenant_id already exists when performing an exclusive create.
+var ErrTenantAlreadyExists = errors.New("store: tenant already exists")
+
 // EnsureTenant creates a tenant and stopped instance record if absent, or returns the existing tenant.
 func (s *Store) EnsureTenant(ctx context.Context, rec TenantRecord) (TenantRecord, error) {
 	now := formatTime(time.Now())
@@ -185,6 +194,48 @@ ON CONFLICT(tenant_id) DO NOTHING
 `, rec.TenantID, string(StateStopped), now, now)
 	if err != nil {
 		return TenantRecord{}, fmt.Errorf("store: upsert instance: %w", err)
+	}
+
+	out, err := getTenantTx(ctx, tx, rec.TenantID)
+	if err != nil {
+		return TenantRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TenantRecord{}, err
+	}
+	return out, nil
+}
+
+// CreateTenant atomically inserts a new tenant and stopped instance record, returning ErrTenantAlreadyExists if present.
+func (s *Store) CreateTenant(ctx context.Context, rec TenantRecord) (TenantRecord, error) {
+	now := formatTime(time.Now())
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TenantRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+INSERT INTO tenants (tenant_id, node_id, driver, volume_path, disk_quota_bytes, llm_token_quota, llm_tokens_used, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+ON CONFLICT(tenant_id) DO NOTHING
+`, rec.TenantID, rec.NodeID, rec.Driver, rec.VolumePath, rec.DiskQuotaBytes, rec.LLMTokenQuota, now, now)
+	if err != nil {
+		return TenantRecord{}, fmt.Errorf("store: create tenant: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return TenantRecord{}, err
+	}
+	if affected == 0 {
+		return TenantRecord{}, ErrTenantAlreadyExists
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO instances (tenant_id, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at)
+VALUES (?, ?, '', '', ?, NULL, ?)
+`, rec.TenantID, string(StateStopped), now, now); err != nil {
+		return TenantRecord{}, fmt.Errorf("store: create instance: %w", err)
 	}
 
 	out, err := getTenantTx(ctx, tx, rec.TenantID)
@@ -345,6 +396,139 @@ WHERE tenant_id = ?
 		return errors.New("store: tenant not found")
 	}
 	return err
+}
+
+// ListTenantInstances returns all persisted tenants joined with their durable instance state,
+// ordered newest tenant first then lexicographically by tenant_id.
+func (s *Store) ListTenantInstances(ctx context.Context) ([]TenantInstanceRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT
+	t.tenant_id, t.node_id, t.driver, t.volume_path, t.disk_quota_bytes,
+	t.llm_token_quota, t.llm_tokens_used, t.created_at, t.updated_at,
+	COALESCE(i.state, ?), COALESCE(i.runtime_id, ''), COALESCE(i.endpoint, ''),
+	COALESCE(i.last_traffic_at, t.created_at), i.next_scheduled_at, COALESCE(i.updated_at, t.updated_at)
+FROM tenants t
+LEFT JOIN instances i ON t.tenant_id = i.tenant_id
+ORDER BY t.created_at DESC, t.tenant_id ASC
+`, string(StateStopped))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TenantInstanceRecord, 0)
+	for rows.Next() {
+		rec, err := scanTenantInstance(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// GetTenantInstance returns one tenant joined with its persisted instance state, or sql.ErrNoRows if absent.
+func (s *Store) GetTenantInstance(ctx context.Context, tenantID string) (TenantInstanceRecord, error) {
+	row := s.db.QueryRowContext(ctx, `
+SELECT
+	t.tenant_id, t.node_id, t.driver, t.volume_path, t.disk_quota_bytes,
+	t.llm_token_quota, t.llm_tokens_used, t.created_at, t.updated_at,
+	COALESCE(i.state, ?), COALESCE(i.runtime_id, ''), COALESCE(i.endpoint, ''),
+	COALESCE(i.last_traffic_at, t.created_at), i.next_scheduled_at, COALESCE(i.updated_at, t.updated_at)
+FROM tenants t
+LEFT JOIN instances i ON t.tenant_id = i.tenant_id
+WHERE t.tenant_id = ?
+`, string(StateStopped), tenantID)
+	return scanTenantInstance(row)
+}
+
+// UpdateTenantQuotas atomically updates a tenant's LLM token quota, disk quota, and/or resets used tokens.
+func (s *Store) UpdateTenantQuotas(ctx context.Context, tenantID string, llmTokenQuota *int64, diskQuotaBytes *int64, resetUsedTokens bool) (TenantRecord, error) {
+	if llmTokenQuota != nil && *llmTokenQuota < 0 {
+		return TenantRecord{}, errors.New("store: llmTokenQuota must be >= 0")
+	}
+	if diskQuotaBytes != nil && *diskQuotaBytes < 0 {
+		return TenantRecord{}, errors.New("store: diskQuotaBytes must be >= 0")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TenantRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, err := getTenantTx(ctx, tx, tenantID)
+	if err != nil {
+		return TenantRecord{}, err
+	}
+	nextTokenQuota := cur.LLMTokenQuota
+	if llmTokenQuota != nil {
+		nextTokenQuota = *llmTokenQuota
+	}
+	nextDiskQuota := cur.DiskQuotaBytes
+	if diskQuotaBytes != nil {
+		nextDiskQuota = *diskQuotaBytes
+	}
+	nextUsed := cur.LLMTokensUsed
+	if resetUsedTokens {
+		nextUsed = 0
+	}
+	now := formatTime(time.Now())
+	if _, err := tx.ExecContext(ctx, `
+UPDATE tenants
+SET llm_token_quota = ?, disk_quota_bytes = ?, llm_tokens_used = ?, updated_at = ?
+WHERE tenant_id = ?
+`, nextTokenQuota, nextDiskQuota, nextUsed, now, tenantID); err != nil {
+		return TenantRecord{}, fmt.Errorf("store: update tenant quotas: %w", err)
+	}
+
+	updated, err := getTenantTx(ctx, tx, tenantID)
+	if err != nil {
+		return TenantRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TenantRecord{}, err
+	}
+	return updated, nil
+}
+
+// DeleteTenant removes a tenant and cascades to its instances row, returning sql.ErrNoRows if absent.
+func (s *Store) DeleteTenant(ctx context.Context, tenantID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM tenants WHERE tenant_id = ?`, tenantID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return sql.ErrNoRows
+	}
+	return err
+}
+
+func scanTenantInstance(row scanner) (TenantInstanceRecord, error) {
+	var rec TenantInstanceRecord
+	var tCreatedStr, tUpdatedStr string
+	var iStateStr, iLastStr, iUpdatedStr string
+	var iNextStr sql.NullString
+	if err := row.Scan(
+		&rec.Tenant.TenantID, &rec.Tenant.NodeID, &rec.Tenant.Driver, &rec.Tenant.VolumePath,
+		&rec.Tenant.DiskQuotaBytes, &rec.Tenant.LLMTokenQuota, &rec.Tenant.LLMTokensUsed,
+		&tCreatedStr, &tUpdatedStr,
+		&iStateStr, &rec.Instance.RuntimeID, &rec.Instance.Endpoint,
+		&iLastStr, &iNextStr, &iUpdatedStr,
+	); err != nil {
+		return TenantInstanceRecord{}, err
+	}
+	rec.Tenant.CreatedAt, _ = time.Parse(time.RFC3339Nano, tCreatedStr)
+	rec.Tenant.UpdatedAt, _ = time.Parse(time.RFC3339Nano, tUpdatedStr)
+	rec.Instance.TenantID = rec.Tenant.TenantID
+	rec.Instance.State = InstanceState(iStateStr)
+	rec.Instance.LastTrafficAt, _ = time.Parse(time.RFC3339Nano, iLastStr)
+	rec.Instance.UpdatedAt, _ = time.Parse(time.RFC3339Nano, iUpdatedStr)
+	if iNextStr.Valid && iNextStr.String != "" {
+		if t, parseErr := time.Parse(time.RFC3339Nano, iNextStr.String); parseErr == nil {
+			rec.Instance.NextScheduledAt = &t
+		}
+	}
+	return rec, nil
 }
 
 // ListLLMProviders returns all admin-configured LLM providers ordered by default first, then ID.

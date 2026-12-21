@@ -27,7 +27,7 @@ Each tenant owns one persistent `/home/dsh` volume holding `/home/dsh/.dsh` (`$D
 .
 ├── cmd/dsh-cloud/          # CLI entrypoint and HTTP server wiring
 ├── internal/
-│   ├── admin/              # /admin web console (TypeScript frontend/src/ -> go:embed assets/) & config*/llm/* APIs
+│   ├── admin/              # /admin web console (TypeScript frontend/src/ -> go:embed assets/) & instances*/config*/llm/* APIs
 │   ├── auth/               # HS256 session cookies, RS256 OIDC JWKS, dedicated admin auth
 │   ├── config/             # CLI flags, DSH_CLOUD_* env vars, and runtime-config.json override store
 │   ├── gateway/            # /u/<tenant>/ reverse proxy, WS tunnel, waking screen
@@ -91,9 +91,19 @@ go run ./cmd/dsh-cloud \
 ### First Sign-In & Admin Console
 
 - **Tenant workspace**: Open `http://127.0.0.1:8090/auth/login?user=alice` (or visit `http://127.0.0.1:8090/` and enter a tenant ID) to sign in and wake Alice's isolated DSH workspace at `/u/alice/`.
-- **Admin console**: Open `http://127.0.0.1:8090/admin` and sign in with the configured admin credentials (default `admin` / `admin123` when `--allow-dev-login=true`) to access the Dynamic Config Center, Unified LLM Catalog, and Read-Only Node Overview (with Dark / Light / System theme switching).
+- **Admin console**: Open `http://127.0.0.1:8090/admin` and sign in with the configured admin credentials (default `admin` / `admin123` when `--allow-dev-login=true`) to access **Instance Management** (default landing view), **Dynamic Config Center**, **Unified LLM Catalog**, and **Read-Only Node Overview** (with Dark / Light / System theme switching).
 
-## Admin Console: Dynamic Config & Unified LLM Management
+## Admin Console: Instance Management, Dynamic Config & Unified LLM
+
+### Instance Management (`/admin#instances`)
+
+Administrators can monitor and operate all tenant instances directly from `/admin` (default view) or `/cloud-api/v1/admin/instances*`:
+
+- **Fleet overview & live telemetry**: Displays total/running/stopped/transitioning counts, active-task summary, cumulative LLM token usage, and a responsive filterable/searchable table with visibility-aware 5-second auto-polling (pausable). Running instances are probed with bounded concurrency (`/_dsh_cloud/status`) to surface granular `runningAgents`, `queuedAgents`, `activeJobs`, and `runningTerminals`.
+- **Single-instance lifecycle**: Start, stop, or restart individual tenants. Stopping or restarting an instance with active tasks returns `409 Conflict` and prompts for explicit `force=1` confirmation.
+- **Tenant provisioning & live quotas**: Pre-create tenants with optional custom LLM token/disk quotas and an optional "start immediately" flag; update per-tenant `llmTokenQuota` / `diskQuotaBytes` or reset `llmTokensUsed` (token quota edits and resets take immediate effect in `llmproxy`).
+- **On-demand disk usage & logs**: Inspect tenant volume usage on demand (`GET .../disk-usage`) and view recent stdout/stderr logs (`GET .../logs?tail=200`) via `podman logs` (`--driver podman`) or the bounded in-memory ring buffer (`--driver local`; Firecracker Phase 1 reports unsupported gracefully).
+- **Dual-mode tenant deletion**: Stops/quiesces the instance and deletes SQLite control-plane records plus `runtime-secrets/<tenant>`. Host `/home/dsh` volumes are preserved by default; deleting the host volume requires explicit opt-in (`deleteVolume=true`) and exact `confirmTenantId` confirmation, strictly confined to `<data-dir>/tenants/<tenant>`.
 
 ### Dynamic Runtime Configuration (`runtime-config.json`)
 
@@ -203,15 +213,25 @@ Requires `dsh_cloud_session` cookie or `Authorization: Bearer <jwt>`.
 | `GET` | `/cloud-api/v1/me/dsh-home/export` | Quiesces, stops (`?force=1`), and streams a Desktop-compatible `.dsh` `.tar.gz` archive |
 | `POST` | `/cloud-api/v1/me/dsh-home/import` | Quiesces, stops (`?force=1`), validates, and atomically swaps `.dsh` from a `.tar.gz` request body |
 
-### Admin Console & LLM Management API
+### Admin Console, Instance & LLM Management API
 
 Requires `dsh_cloud_admin_session` cookie (from `/admin/login`) or `Authorization: Bearer <DSH_CLOUD_ADMIN_TOKEN>`.
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/admin` | Built-in web console (Dynamic Config Center, Unified LLM Catalog, and Read-Only Node Overview with light/dark theme) |
+| `GET` | `/admin` | Built-in web console (Instance Management, Dynamic Config Center, Unified LLM Catalog, and Node Overview with light/dark theme) |
 | `GET` / `POST` | `/admin/login` | Admin login page (form or JSON `{username, password}`) |
 | `GET` | `/admin/logout` | Clears `dsh_cloud_admin_session` cookie |
+| `GET` | `/cloud-api/v1/admin/instances` | Lists all tenants/instances with aggregate counters and live Guest activity probes |
+| `POST` | `/cloud-api/v1/admin/instances` | Pre-creates a tenant (`{tenantId, llmTokenQuota?, diskQuotaBytes?, startNow?}`) |
+| `GET` | `/cloud-api/v1/admin/instances/<tenant>` | Returns single-tenant live detail, metadata, quotas, and Guest activity |
+| `DELETE` | `/cloud-api/v1/admin/instances/<tenant>` | Stops/quiesces and deletes tenant records (`force`, `deleteVolume`, and `confirmTenantId` when deleting volume) |
+| `POST` | `/cloud-api/v1/admin/instances/<tenant>/start` | Starts an existing tenant instance |
+| `POST` | `/cloud-api/v1/admin/instances/<tenant>/stop` | Gracefully stops an instance (`409` on active tasks; `?force=1` overrides) |
+| `POST` | `/cloud-api/v1/admin/instances/<tenant>/restart` | Restarts an existing tenant instance (`?force=1` supported) |
+| `PATCH` | `/cloud-api/v1/admin/instances/<tenant>/quotas` | Updates `llmTokenQuota` / `diskQuotaBytes` and/or resets `llmTokensUsed` |
+| `GET` | `/cloud-api/v1/admin/instances/<tenant>/disk-usage` | Computes on-demand disk consumption and file count for the tenant's volume |
+| `GET` | `/cloud-api/v1/admin/instances/<tenant>/logs` | Reads recent stdout/stderr logs (`?tail=200`, max `2000`; supported on `podman` and `local`) |
 | `GET` | `/cloud-api/v1/admin/config` | Returns read-only node info, effective dynamic config, startup defaults, and override flags (secrets redacted) |
 | `PUT` | `/cloud-api/v1/admin/config` | Persists dynamic overrides atomically to `<data-dir>/runtime-config.json` (`0600`) and hot-reloads live subsystems |
 | `POST` | `/cloud-api/v1/admin/config/reload` | Reloads and validates `<data-dir>/runtime-config.json` from disk without restarting |

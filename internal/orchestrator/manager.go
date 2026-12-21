@@ -30,17 +30,20 @@ const GatewaySecretHeader = "x-dsh-cloud-gateway-secret"
 // GuestStatusPath is the exact status probe route served by @deepseek-ai/dsh-cloud-guest.
 const GuestStatusPath = "/_dsh_cloud/status"
 
+// GuestActivity reports granular live workload counts from @deepseek-ai/dsh-cloud-guest.
+type GuestActivity struct {
+	RunningAgents    int `json:"runningAgents"`
+	QueuedAgents     int `json:"queuedAgents"`
+	ActiveJobs       int `json:"activeJobs"`
+	RunningTerminals int `json:"runningTerminals"`
+}
+
 // GuestStatus mirrors CloudGuestStatusSnapshot from @deepseek-ai/dsh-cloud-guest.
 type GuestStatus struct {
-	Ready           bool    `json:"ready"`
-	ActiveTasks     bool    `json:"activeTasks"`
-	NextScheduledAt *string `json:"nextScheduledAt"`
-	Activity        struct {
-		RunningAgents    int `json:"runningAgents"`
-		QueuedAgents     int `json:"queuedAgents"`
-		ActiveJobs       int `json:"activeJobs"`
-		RunningTerminals int `json:"runningTerminals"`
-	} `json:"activity"`
+	Ready           bool          `json:"ready"`
+	ActiveTasks     bool          `json:"activeTasks"`
+	NextScheduledAt *string       `json:"nextScheduledAt"`
+	Activity        GuestActivity `json:"activity"`
 }
 
 // ActiveInstance holds the live handle and per-boot gateway secret for a running tenant.

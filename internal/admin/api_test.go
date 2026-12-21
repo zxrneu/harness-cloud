@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,11 +13,13 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
 	"github.com/deepseek-ai/dsh-cloud/internal/config"
 	"github.com/deepseek-ai/dsh-cloud/internal/llmproxy"
 	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
+	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
@@ -417,11 +420,13 @@ func TestAdminDynamicConfigAPIAndEmbeddedAssets(t *testing.T) {
 
 	// 5. Embedded static assets serve split CSS files and JS cleanly and reject unknown files.
 	for path, wantCT := range map[string]string{
-		"/admin/assets/css/tokens.css": "text/css",
-		"/admin/assets/css/layout.css": "text/css",
-		"/admin/assets/css/config.css": "text/css",
-		"/admin/assets/css/llm.css":    "text/css",
-		"/admin/assets/app.js":         "text/javascript",
+		"/admin/assets/css/tokens.css":    "text/css",
+		"/admin/assets/css/layout.css":    "text/css",
+		"/admin/assets/css/config.css":    "text/css",
+		"/admin/assets/css/llm.css":       "text/css",
+		"/admin/assets/css/instances.css": "text/css",
+		"/admin/assets/app.js":            "text/javascript",
+		"/admin/assets/instances.js":      "text/javascript",
 	} {
 		recA := httptest.NewRecorder()
 		mux.ServeHTTP(recA, httptest.NewRequest(http.MethodGet, path, nil))
@@ -464,5 +469,197 @@ func TestAdminDynamicConfigAPIAndEmbeddedAssets(t *testing.T) {
 	mux.ServeHTTP(recBadReset, reqBadReset)
 	if recBadReset.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 rejecting upstreamLlmBaseUrl reset with active custom key, got %d: %s", recBadReset.Code, recBadReset.Body.String())
+	}
+}
+
+type adminTestDriver struct {
+	dataDir     string
+	activeTasks atomic.Bool
+	servers     map[string]*httptest.Server
+}
+
+func (d *adminTestDriver) Name() string { return "local" }
+
+func (d *adminTestDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
+	p := filepath.Join(d.dataDir, "tenants", tenantID, "home")
+	if err := os.MkdirAll(filepath.Join(p, ".dsh"), 0o700); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+func (d *adminTestDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.InstanceHandle, error) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == orchestrator.GuestStatusPath {
+			if r.Header.Get(orchestrator.GatewaySecretHeader) != spec.GatewaySecret {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(orchestrator.GuestStatus{
+				Ready:       true,
+				ActiveTasks: d.activeTasks.Load(),
+				Activity: orchestrator.GuestActivity{
+					RunningAgents: 1,
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	if d.servers == nil {
+		d.servers = make(map[string]*httptest.Server)
+	}
+	d.servers[spec.TenantID] = srv
+	addr := srv.Listener.Addr().String()
+	return &runtime.InstanceHandle{
+		RuntimeID: "test-" + spec.TenantID,
+		Endpoint:  srv.URL,
+		Transport: srv.Client().Transport,
+		DialRaw: func(ctx context.Context) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		},
+	}, nil
+}
+
+func (d *adminTestDriver) Stop(_ context.Context, tenantID, _ string, _ time.Duration) error {
+	if srv := d.servers[tenantID]; srv != nil {
+		srv.Close()
+		delete(d.servers, tenantID)
+	}
+	return nil
+}
+
+func (d *adminTestDriver) ListManaged(_ context.Context) ([]runtime.ManagedInstance, error) {
+	return nil, nil
+}
+
+func (d *adminTestDriver) ReadLogs(_ context.Context, tenantID, _ string, _ int) (string, error) {
+	return "2026-12-22T00:00:00Z boot ok " + tenantID, nil
+}
+
+func TestAdminInstancesAPI(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.BootTimeout = 5 * time.Second
+	cfg.AdminUsername = "admin"
+	cfg.AdminPassword = "pw"
+	cfg.AdminToken = "adm-inst-token"
+	_ = cfg.Validate()
+
+	st, err := store.Open(filepath.Join(dir, "inst-api.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	drv := &adminTestDriver{dataDir: dir}
+	lp, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	mgr := orchestrator.NewManager(cfg, st, drv, lp, nil)
+	authenticator := auth.New(auth.Options{
+		SigningSecret: cfg.AuthSigningSecret,
+		AdminUsername: cfg.AdminUsername,
+		AdminPassword: cfg.AdminPassword,
+		AdminToken:    cfg.AdminToken,
+	})
+
+	mux := http.NewServeMux()
+	NewHandler(authenticator, st, lp, mgr).Register(mux)
+
+	doReq := func(method, path, body string, extraHeaders map[string]string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		var rBody *bytes.Buffer
+		if body != "" {
+			rBody = bytes.NewBufferString(body)
+		} else {
+			rBody = &bytes.Buffer{}
+		}
+		req := httptest.NewRequest(method, path, rBody)
+		req.Header.Set("Authorization", "Bearer adm-inst-token")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range extraHeaders {
+			req.Header.Set(k, v)
+		}
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Unauthorized rejected (401); cross-site POST rejected (403).
+	unauthRec := httptest.NewRecorder()
+	mux.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/cloud-api/v1/admin/instances", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated, got %d", unauthRec.Code)
+	}
+	csrfRec := doReq(http.MethodPost, "/cloud-api/v1/admin/instances", `{"tenantId":"alice"}`, map[string]string{"Sec-Fetch-Site": "cross-site"})
+	if csrfRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 cross-site POST, got %d", csrfRec.Code)
+	}
+
+	// 2. Provision alice and start immediately.
+	createRec := doReq(http.MethodPost, "/cloud-api/v1/admin/instances", `{"tenantId":"alice","llmTokenQuota":50000,"startNow":true}`, nil)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST instances expected 201, got %d: %s", createRec.Code, createRec.Body.String())
+	}
+	dupRec := doReq(http.MethodPost, "/cloud-api/v1/admin/instances", `{"tenantId":"alice"}`, nil)
+	if dupRec.Code != http.StatusConflict {
+		t.Fatalf("duplicate POST expected 409, got %d", dupRec.Code)
+	}
+
+	// 3. List instances reports 1 running with live activity.
+	listRec := doReq(http.MethodGet, "/cloud-api/v1/admin/instances", "", nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET instances expected 200, got %d", listRec.Code)
+	}
+	var listResp instancesListResponse
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if listResp.Total != 1 || listResp.Running != 1 || listResp.Instances[0].Activity == nil || listResp.Instances[0].Activity.RunningAgents != 1 {
+		t.Fatalf("unexpected list response: %+v", listResp)
+	}
+
+	// 4. Active tasks conflict on stop (409), force=1 succeeds (200).
+	drv.activeTasks.Store(true)
+	stopConflict := doReq(http.MethodPost, "/cloud-api/v1/admin/instances/alice/stop", "", nil)
+	if stopConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on stop with activeTasks, got %d", stopConflict.Code)
+	}
+	stopForce := doReq(http.MethodPost, "/cloud-api/v1/admin/instances/alice/stop?force=1", "", nil)
+	if stopForce.Code != http.StatusOK {
+		t.Fatalf("expected 200 on forced stop, got %d: %s", stopForce.Code, stopForce.Body.String())
+	}
+
+	// 5. Start & restart, quotas PATCH, disk-usage, and logs.
+	if rec := doReq(http.MethodPost, "/cloud-api/v1/admin/instances/alice/start", "", nil); rec.Code != http.StatusOK {
+		t.Fatalf("start expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/cloud-api/v1/admin/instances/alice/restart?force=1", "", nil); rec.Code != http.StatusOK {
+		t.Fatalf("restart expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	_ = st.AddLLMTokens(context.Background(), "alice", 321)
+	if rec := doReq(http.MethodPatch, "/cloud-api/v1/admin/instances/alice/quotas", `{"llmTokenQuota":80000,"resetUsedTokens":true}`, nil); rec.Code != http.StatusOK {
+		t.Fatalf("PATCH quotas expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/cloud-api/v1/admin/instances/alice/disk-usage", "", nil); rec.Code != http.StatusOK {
+		t.Fatalf("GET disk-usage expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	logsRec := doReq(http.MethodGet, "/cloud-api/v1/admin/instances/alice/logs?tail=100", "", nil)
+	if logsRec.Code != http.StatusOK || !strings.Contains(logsRec.Body.String(), "boot ok alice") {
+		t.Fatalf("GET logs unexpected: code=%d body=%s", logsRec.Code, logsRec.Body.String())
+	}
+
+	// 6. Delete with deleteVolume=true requires matching confirmTenantId (400 if mismatch).
+	badDel := doReq(http.MethodDelete, "/cloud-api/v1/admin/instances/alice", `{"force":true,"deleteVolume":true,"confirmTenantId":"wrong"}`, nil)
+	if badDel.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on mismatched confirmTenantId, got %d", badDel.Code)
+	}
+	goodDel := doReq(http.MethodDelete, "/cloud-api/v1/admin/instances/alice", `{"force":true,"deleteVolume":true,"confirmTenantId":"alice"}`, nil)
+	if goodDel.Code != http.StatusOK {
+		t.Fatalf("expected 200 on confirmed delete, got %d: %s", goodDel.Code, goodDel.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "tenants", "alice")); !os.IsNotExist(err) {
+		t.Fatalf("expected alice host volume deleted, stat err=%v", err)
 	}
 }
