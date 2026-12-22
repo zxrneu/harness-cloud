@@ -148,7 +148,7 @@ Gateway (Host 127.0.0.1)
 │     ├─ /run/dsh-cloud-llm ◄─ bind mount (:ro 统一 LLM 补丁)      │
 │     └─ LLM 请求 ──► host.containers.internal:18091               │
 └──────────────────────────┬────────────────────────┘
-                           │ pasta:--map-gw (独立用户态网络，无共享网桥)
+                           │ pasta:--map-host-loopback,169.254.1.2 (独立用户态网络，无共享网桥)
                            ▼
                     Host LLM Proxy (127.0.0.1:18091)
 ```
@@ -156,8 +156,8 @@ Gateway (Host 127.0.0.1)
 关键实现细节：
 1. **Linux Rootless 权限映射（`--userns=keep-id:uid=1000,gid=1000`）**：
    把宿主机当前非特权用户直接映射成容器内的 `uid=1000, gid=1000`，这样宿主机上 `0700` 权限的租户目录挂进容器 `/home/dsh` 后天然可读写，无需 `chown` 或 root 权限。
-2. **无共享网桥网络（`--network=pasta:--map-gw`）**：
-   传统容器常用一个共享 bridge（如 `docker0`），同一宿主机上的容器彼此可能通过内网 IP 探测。Rootless Podman 配合 `pasta` 为每个容器建立**完全独立的用户态网络命名空间**，租户间无二层/三层互通；`--map-gw` 将 `host.containers.internal` 映射回宿主机 loopback，使 `llmproxy` 可以继续仅监听 `127.0.0.1`。
+2. **无共享网桥网络（`--network=pasta:--map-host-loopback,169.254.1.2`）**：
+   传统容器常用一个共享 bridge（如 `docker0`），同一宿主机上的容器彼此可能通过内网 IP 探测。Rootless Podman 配合 `pasta` 为每个容器建立**完全独立的用户态网络命名空间**，租户间无二层/三层互通；`--map-host-loopback,169.254.1.2` 将 Podman 写入 `/etc/hosts` 的 `host.containers.internal`（`169.254.1.2`）直接映射回宿主机 loopback，使 `llmproxy` 可以继续仅监听 `127.0.0.1` 且不劫持默认网关。
 3. **Docker 兼容分支**：
    当 `DSH_CLOUD_PODMAN_BIN=docker` 时，驱动自动识别并切换为 `--user <hostUID>:<hostGID>` 与 `--add-host=host.containers.internal:host-gateway`，同时兼容 Docker 的按行 JSON `ps` 输出格式。
 4. **内层二次沙箱（`Landlock`）**：

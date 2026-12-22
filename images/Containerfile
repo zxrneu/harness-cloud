@@ -42,7 +42,8 @@ RUN python3 -m venv /opt/dsh-python \
       openpyxl \
       Pillow \
       lxml \
-      XlsxWriter
+      XlsxWriter \
+    && printf 'export PATH="/opt/dsh-python/bin:${PATH}"\n' > /etc/profile.d/dsh-python.sh
 
 ENV PATH="/opt/dsh-python/bin:${PATH}"
 

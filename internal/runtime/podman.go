@@ -142,7 +142,8 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 	}
 
 	// Rootless Linux Podman uses isolated pasta user-mode networking (zero shared tenant bridge) + keep-id uid 1000.
-	// `--map-gw` maps host.containers.internal to host loopback so the host-side LLM proxy stays loopback-only.
+	// `--map-host-loopback,169.254.1.2` maps `host.containers.internal` (169.254.1.2) directly to host loopback
+	// so the host-side LLM proxy stays loopback-only (unlike `--map-gw`, which only maps the default gateway IP).
 	// When using Docker (DSH_CLOUD_PODMAN_BIN=docker), map host.containers.internal via host-gateway and run as the
 	// host UID:GID so bind-mounted 0700 tenant volumes remain writable.
 	if runtime.GOOS == "linux" {
@@ -152,7 +153,7 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 				"--add-host=host.containers.internal:host-gateway",
 			)
 		} else {
-			args = append(args, "--userns=keep-id:uid=1000,gid=1000", "--network=pasta:--map-gw")
+			args = append(args, "--userns=keep-id:uid=1000,gid=1000", "--network=pasta:--map-host-loopback,169.254.1.2")
 		}
 	}
 

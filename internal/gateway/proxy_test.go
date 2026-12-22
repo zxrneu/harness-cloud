@@ -312,3 +312,101 @@ func TestGatewayRoutingTenantIsolationCookieRewriteAndWebSocket(t *testing.T) {
 		t.Fatalf("expected 200 after automatic recovery of crashed tenant, got %d: %s", recRecover.Code, recRecover.Body.String())
 	}
 }
+
+func TestWSFrameActivityTrackerIgnoresPingPongAndTracksData(t *testing.T) {
+	// Server -> client: 101 upgrade header followed by Ping (0x89), Close (0x88), and Text (0x81).
+	srv := newWSFrameActivityTracker(true)
+	upgrade := []byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+	if srv.feed(upgrade) {
+		t.Fatal("101 upgrade response header must not count as WS data activity")
+	}
+	// Empty Ping frame (0x89 0x00) and Ping with 4-byte payload (0x89 0x04 "ping")
+	if srv.feed([]byte{0x89, 0x00}) {
+		t.Fatal("empty server Ping control frame must not count as activity")
+	}
+	if srv.feed([]byte{0x89, 0x04, 'p', 'i', 'n', 'g'}) {
+		t.Fatal("server Ping with payload must not count as activity")
+	}
+	// Close control frame (0x88 0x02 0x03 0xe8)
+	if srv.feed([]byte{0x88, 0x02, 0x03, 0xe8}) {
+		t.Fatal("Close control frame must not count as activity")
+	}
+	// Text data frame (0x81 0x02 "hi") split byte-by-byte across chunks
+	if !srv.feed([]byte{0x81}) {
+		t.Fatal("Text data frame header must count as activity")
+	}
+	if srv.feed([]byte{0x02}) {
+		t.Fatal("length byte alone before payload has no extra activity")
+	}
+	if !srv.feed([]byte{'h', 'i'}) {
+		t.Fatal("Text data frame payload must count as activity")
+	}
+	// Subsequent Ping after data frame must again NOT count as activity.
+	if srv.feed([]byte{0x89, 0x00}) {
+		t.Fatal("Ping following a data frame must not count as activity")
+	}
+
+	// Client -> server: masked Pong (0x8A 0x80 + 4-byte mask) and masked Pong with payload
+	cli := newWSFrameActivityTracker(false)
+	if cli.feed([]byte{0x8a, 0x80, 0x11, 0x22, 0x33, 0x44}) {
+		t.Fatal("empty masked client Pong must not count as activity")
+	}
+	if cli.feed([]byte{0x8a, 0x84, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd}) {
+		t.Fatal("masked client Pong with payload must not count as activity")
+	}
+	// Masked 16-bit extended-length Binary data frame (126 bytes payload)
+	frame := make([]byte, 2+2+4+126)
+	frame[0] = 0x82 // FIN + Binary
+	frame[1] = 0x80 | 126
+	frame[2] = 0x00
+	frame[3] = 126
+	if !cli.feed(frame) {
+		t.Fatal("masked extended-length Binary data frame must count as activity")
+	}
+	// Pong immediately after extended-length data frame must NOT count as activity.
+	if cli.feed([]byte{0x8a, 0x80, 0xde, 0xad, 0xbe, 0xef}) {
+		t.Fatal("Pong after extended-length data frame must not count as activity")
+	}
+}
+
+func TestWebSocketUpgradeDoesNotWakeStoppedInstance(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	cfg.BootTimeout = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	drv := &proxyTestDriver{dataDir: dir}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	defer mgr.Shutdown(context.Background())
+
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret, AllowDevLogin: true})
+	aliceTok, _, _ := authenticator.IssueSessionToken("alice", "alice")
+	proxy := NewProxy(authenticator, mgr, true, 5*time.Second)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/u/", proxy.ServeTenant)
+
+	reqWS := httptest.NewRequest(http.MethodGet, "/u/alice/api/remote.mux", nil)
+	reqWS.Host = "cloud.example.com"
+	reqWS.Header.Set("Connection", "Upgrade")
+	reqWS.Header.Set("Upgrade", "websocket")
+	reqWS.Header.Set("Authorization", "Bearer "+aliceTok)
+	recWS := httptest.NewRecorder()
+	mux.ServeHTTP(recWS, reqWS)
+
+	if recWS.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for WebSocket upgrade to stopped instance, got %d", recWS.Code)
+	}
+	if _, running := mgr.GetRunning("alice"); running {
+		t.Fatal("WebSocket upgrade to stopped instance must not wake the tenant")
+	}
+}

@@ -129,6 +129,14 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 
 	inst, running := p.manager.GetRunning(tenantID)
 	if !running {
+		// Background browser tabs run automatic WebSocket reconnect loops after an instance is
+		// idle-reaped; never wake a stopped instance on a bare WebSocket upgrade so scale-to-zero
+		// stays effective. Any HTML page navigation or HTTP API call will wake the instance.
+		if isWebSocketUpgrade(r) {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "instance stopped; reload or send an HTTP request to wake", http.StatusServiceUnavailable)
+			return
+		}
 		// Top-level HTML navigation gets an instant waking screen while boot starts asynchronously.
 		if (strippedPath == "/" || strippedPath == "/index.html") && wantsHTML(r) {
 			go func() {
@@ -231,26 +239,36 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID,
 		return
 	}
 
+	clientTracker := newWSFrameActivityTracker(false)
+	upstreamTracker := newWSFrameActivityTracker(true)
+
 	// Flush any buffered bytes from the client before bidirectional streaming.
 	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
-		if _, err := io.CopyN(upstreamConn, clientBuf.Reader, int64(clientBuf.Reader.Buffered())); err != nil {
+		buffered := make([]byte, clientBuf.Reader.Buffered())
+		if _, err := io.ReadFull(clientBuf.Reader, buffered); err != nil {
+			return
+		}
+		if clientTracker.feed(buffered) {
+			p.manager.TouchTraffic(tenantID)
+		}
+		if _, err := upstreamConn.Write(buffered); err != nil {
 			return
 		}
 	}
 
 	done := make(chan struct{}, 2)
 	go func() {
-		copyWithTouch(upstreamConn, clientConn, func() { p.manager.TouchTraffic(tenantID) })
+		copyWSWithTouch(upstreamConn, clientConn, clientTracker, func() { p.manager.TouchTraffic(tenantID) })
 		done <- struct{}{}
 	}()
 	go func() {
-		copyWithTouch(clientConn, upstreamConn, func() { p.manager.TouchTraffic(tenantID) })
+		copyWSWithTouch(clientConn, upstreamConn, upstreamTracker, func() { p.manager.TouchTraffic(tenantID) })
 		done <- struct{}{}
 	}()
 	<-done
 }
 
-func copyWithTouch(dst io.Writer, src io.Reader, touch func()) {
+func copyWSWithTouch(dst io.Writer, src io.Reader, tracker *wsFrameActivityTracker, touch func()) {
 	buf := make([]byte, 32*1024)
 	lastTouch := time.Time{}
 	for {
@@ -259,7 +277,7 @@ func copyWithTouch(dst io.Writer, src io.Reader, touch func()) {
 			if _, wErr := dst.Write(buf[:n]); wErr != nil {
 				return
 			}
-			if time.Since(lastTouch) >= 5*time.Second {
+			if tracker.feed(buf[:n]) && time.Since(lastTouch) >= 5*time.Second {
 				touch()
 				lastTouch = time.Now()
 			}
@@ -267,6 +285,177 @@ func copyWithTouch(dst io.Writer, src io.Reader, touch func()) {
 		if err != nil {
 			return
 		}
+	}
+}
+
+type wsParseState uint8
+
+const (
+	wsStateHTTPHeader wsParseState = iota
+	wsStateByte0
+	wsStateByte1
+	wsStateExtLen
+	wsStateMask
+	wsStatePayload
+	wsStateDisabled
+)
+
+// wsFrameActivityTracker passively parses RFC 6455 frame headers on a raw TCP WebSocket
+// tunnel to distinguish real data frames (text/binary/continuation, opcode < 0x8) from
+// transport keepalive control frames (close 0x8, ping 0x9, pong 0xA). It never mutates the
+// stream and ignores Ping/Pong heartbeats so idle browser tabs do not defeat scale-to-zero.
+type wsFrameActivityTracker struct {
+	state         wsParseState
+	httpLineBuf   [16]byte
+	httpLineLen   int
+	crlfMatched   int
+	currentIsData bool
+	maskRem       int
+	extLenRem     int
+	payloadRem    uint64
+}
+
+func newWSFrameActivityTracker(skipHTTPResponseHeader bool) *wsFrameActivityTracker {
+	st := wsStateByte0
+	if skipHTTPResponseHeader {
+		st = wsStateHTTPHeader
+	}
+	return &wsFrameActivityTracker{state: st}
+}
+
+func (t *wsFrameActivityTracker) feed(data []byte) bool {
+	activity := false
+	i := 0
+	for i < len(data) {
+		switch t.state {
+		case wsStateDisabled:
+			return activity
+
+		case wsStateHTTPHeader:
+			b := data[i]
+			i++
+			if t.httpLineLen < len(t.httpLineBuf) {
+				t.httpLineBuf[t.httpLineLen] = b
+				t.httpLineLen++
+			}
+			switch t.crlfMatched {
+			case 0:
+				if b == '\r' {
+					t.crlfMatched = 1
+				}
+			case 1:
+				if b == '\n' {
+					t.crlfMatched = 2
+				} else if b == '\r' {
+					t.crlfMatched = 1
+				} else {
+					t.crlfMatched = 0
+				}
+			case 2:
+				if b == '\r' {
+					t.crlfMatched = 3
+				} else {
+					t.crlfMatched = 0
+				}
+			case 3:
+				if b == '\n' {
+					statusPrefix := string(t.httpLineBuf[:t.httpLineLen])
+					if strings.HasPrefix(statusPrefix, "HTTP/") && strings.Contains(statusPrefix, " 101") {
+						t.state = wsStateByte0
+					} else {
+						t.state = wsStateDisabled
+					}
+				} else if b == '\r' {
+					t.crlfMatched = 1
+				} else {
+					t.crlfMatched = 0
+				}
+			}
+
+		case wsStateByte0:
+			opcode := data[i] & 0x0f
+			i++
+			// RFC 6455: opcodes 0x0..0x7 are data frames; 0x8..0xF are control frames (close/ping/pong).
+			t.currentIsData = (opcode & 0x08) == 0
+			if t.currentIsData {
+				activity = true
+			}
+			t.state = wsStateByte1
+
+		case wsStateByte1:
+			b := data[i]
+			i++
+			if (b & 0x80) != 0 {
+				t.maskRem = 4
+			} else {
+				t.maskRem = 0
+			}
+			len7 := b & 0x7f
+			switch {
+			case len7 < 126:
+				t.payloadRem = uint64(len7)
+				t.advanceAfterLength()
+			case len7 == 126:
+				t.extLenRem = 2
+				t.payloadRem = 0
+				t.state = wsStateExtLen
+			default:
+				t.extLenRem = 8
+				t.payloadRem = 0
+				t.state = wsStateExtLen
+			}
+
+		case wsStateExtLen:
+			t.payloadRem = (t.payloadRem << 8) | uint64(data[i])
+			i++
+			t.extLenRem--
+			if t.extLenRem == 0 {
+				t.payloadRem &= (1 << 63) - 1
+				t.advanceAfterLength()
+			}
+
+		case wsStateMask:
+			skip := len(data) - i
+			if skip > t.maskRem {
+				skip = t.maskRem
+			}
+			i += skip
+			t.maskRem -= skip
+			if t.maskRem == 0 {
+				if t.payloadRem > 0 {
+					t.state = wsStatePayload
+				} else {
+					t.state = wsStateByte0
+				}
+			}
+
+		case wsStatePayload:
+			avail := uint64(len(data) - i)
+			skip := avail
+			if skip > t.payloadRem {
+				skip = t.payloadRem
+			}
+			i += int(skip)
+			t.payloadRem -= skip
+			if t.currentIsData && skip > 0 {
+				activity = true
+			}
+			if t.payloadRem == 0 {
+				t.state = wsStateByte0
+			}
+		}
+	}
+	return activity
+}
+
+func (t *wsFrameActivityTracker) advanceAfterLength() {
+	switch {
+	case t.maskRem > 0:
+		t.state = wsStateMask
+	case t.payloadRem > 0:
+		t.state = wsStatePayload
+	default:
+		t.state = wsStateByte0
 	}
 }
 
