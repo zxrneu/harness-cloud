@@ -27,9 +27,10 @@ type DynamicOverrides struct {
 	BootTimeout           *string `json:"bootTimeout,omitempty"`
 	WakeHoldTimeout       *string `json:"wakeHoldTimeout,omitempty"`
 	StopGracePeriod       *string `json:"stopGracePeriod,omitempty"`
-	DefaultCPUMilli       *int    `json:"defaultCpuMilli,omitempty"`
-	DefaultMemoryBytes    *int64  `json:"defaultMemoryBytes,omitempty"`
-	DefaultDiskQuotaBytes *int64  `json:"defaultDiskQuotaBytes,omitempty"`
+	DefaultCPUMilli        *int    `json:"defaultCpuMilli,omitempty"`
+	DefaultMemoryBytes     *int64  `json:"defaultMemoryBytes,omitempty"`
+	NodeMaxOldSpacePercent *int    `json:"nodeMaxOldSpacePercent,omitempty"`
+	DefaultDiskQuotaBytes  *int64  `json:"defaultDiskQuotaBytes,omitempty"`
 	DefaultLLMTokenQuota  *int64  `json:"defaultLlmTokenQuota,omitempty"`
 	MaxImportArchiveBytes *int64  `json:"maxImportArchiveBytes,omitempty"`
 	OutboundHTTPProxy     *string `json:"outboundHttpProxy,omitempty"`
@@ -324,6 +325,13 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		}
 		merged.DefaultMemoryBytes = *norm.DefaultMemoryBytes
 	}
+	if norm.NodeMaxOldSpacePercent != nil {
+		pct := *norm.NodeMaxOldSpacePercent
+		if pct != 0 && (pct < 10 || pct > 90) {
+			return DynamicOverrides{}, Config{}, errors.New("nodeMaxOldSpacePercent must be 0 (auto) or between 10 and 90")
+		}
+		merged.NodeMaxOldSpacePercent = pct
+	}
 	if norm.DefaultDiskQuotaBytes != nil {
 		if *norm.DefaultDiskQuotaBytes < 0 {
 			return DynamicOverrides{}, Config{}, errors.New("defaultDiskQuotaBytes must be >= 0")
@@ -422,9 +430,10 @@ func (o DynamicOverrides) OverriddenMap() map[string]bool {
 		"bootTimeout":           o.BootTimeout != nil,
 		"wakeHoldTimeout":       o.WakeHoldTimeout != nil,
 		"stopGracePeriod":       o.StopGracePeriod != nil,
-		"defaultCpuMilli":       o.DefaultCPUMilli != nil,
-		"defaultMemoryBytes":    o.DefaultMemoryBytes != nil,
-		"defaultDiskQuotaBytes": o.DefaultDiskQuotaBytes != nil,
+		"defaultCpuMilli":        o.DefaultCPUMilli != nil,
+		"defaultMemoryBytes":     o.DefaultMemoryBytes != nil,
+		"nodeMaxOldSpacePercent": o.NodeMaxOldSpacePercent != nil,
+		"defaultDiskQuotaBytes":  o.DefaultDiskQuotaBytes != nil,
 		"defaultLlmTokenQuota":  o.DefaultLLMTokenQuota != nil,
 		"maxImportArchiveBytes": o.MaxImportArchiveBytes != nil,
 		"outboundHttpProxy":     o.OutboundHTTPProxy != nil,
@@ -459,9 +468,10 @@ func (o DynamicOverrides) Clone() DynamicOverrides {
 		BootTimeout:           cloneStrPtr(o.BootTimeout),
 		WakeHoldTimeout:       cloneStrPtr(o.WakeHoldTimeout),
 		StopGracePeriod:       cloneStrPtr(o.StopGracePeriod),
-		DefaultCPUMilli:       cloneIntPtr(o.DefaultCPUMilli),
-		DefaultMemoryBytes:    cloneInt64Ptr(o.DefaultMemoryBytes),
-		DefaultDiskQuotaBytes: cloneInt64Ptr(o.DefaultDiskQuotaBytes),
+		DefaultCPUMilli:        cloneIntPtr(o.DefaultCPUMilli),
+		DefaultMemoryBytes:     cloneInt64Ptr(o.DefaultMemoryBytes),
+		NodeMaxOldSpacePercent: cloneIntPtr(o.NodeMaxOldSpacePercent),
+		DefaultDiskQuotaBytes:  cloneInt64Ptr(o.DefaultDiskQuotaBytes),
 		DefaultLLMTokenQuota:  cloneInt64Ptr(o.DefaultLLMTokenQuota),
 		MaxImportArchiveBytes: cloneInt64Ptr(o.MaxImportArchiveBytes),
 		OutboundHTTPProxy:     cloneStrPtr(o.OutboundHTTPProxy),
@@ -497,6 +507,8 @@ func (o *DynamicOverrides) ClearField(name string) bool {
 		o.DefaultCPUMilli = nil
 	case "defaultMemoryBytes":
 		o.DefaultMemoryBytes = nil
+	case "nodeMaxOldSpacePercent":
+		o.NodeMaxOldSpacePercent = nil
 	case "defaultDiskQuotaBytes":
 		o.DefaultDiskQuotaBytes = nil
 	case "defaultLlmTokenQuota":

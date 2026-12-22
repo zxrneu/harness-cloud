@@ -46,9 +46,10 @@ type Config struct {
 	BootTimeout           time.Duration
 	WakeHoldTimeout       time.Duration
 	StopGracePeriod       time.Duration
-	DefaultCPUMilli       int
-	DefaultMemoryBytes    int64
-	DefaultDiskQuotaBytes int64
+	DefaultCPUMilli        int
+	DefaultMemoryBytes     int64
+	NodeMaxOldSpacePercent int
+	DefaultDiskQuotaBytes  int64
 	DefaultLLMTokenQuota  int64
 	MaxImportArchiveBytes int64
 	FirecrackerKernelPath string
@@ -92,9 +93,10 @@ func Default() Config {
 		BootTimeout:           envDuration("DSH_CLOUD_BOOT_TIMEOUT", 45*time.Second),
 		WakeHoldTimeout:       envDuration("DSH_CLOUD_WAKE_HOLD_TIMEOUT", 25*time.Second),
 		StopGracePeriod:       envDuration("DSH_CLOUD_STOP_GRACE", 10*time.Second),
-		DefaultCPUMilli:       envInt("DSH_CLOUD_CPU_MILLI", 2000),
-		DefaultMemoryBytes:    envInt64("DSH_CLOUD_MEMORY_BYTES", 2*1024*1024*1024),
-		DefaultDiskQuotaBytes: envInt64("DSH_CLOUD_DISK_QUOTA_BYTES", 20*1024*1024*1024),
+		DefaultCPUMilli:        envInt("DSH_CLOUD_CPU_MILLI", 2000),
+		DefaultMemoryBytes:     envInt64("DSH_CLOUD_MEMORY_BYTES", 2*1024*1024*1024),
+		NodeMaxOldSpacePercent: envInt("DSH_CLOUD_NODE_MAX_OLD_SPACE_PERCENT", 50),
+		DefaultDiskQuotaBytes:  envInt64("DSH_CLOUD_DISK_QUOTA_BYTES", 20*1024*1024*1024),
 		DefaultLLMTokenQuota:  envInt64("DSH_CLOUD_LLM_TOKEN_QUOTA", 0), // 0 = unlimited unless configured
 		MaxImportArchiveBytes: envInt64("DSH_CLOUD_MAX_IMPORT_BYTES", 512*1024*1024),
 		FirecrackerKernelPath: os.Getenv("DSH_CLOUD_FC_KERNEL"),
@@ -148,6 +150,9 @@ func (c *Config) Validate() error {
 	}
 	if c.DefaultCPUMilli <= 0 || c.DefaultMemoryBytes <= 0 {
 		return errors.New("config: DefaultCPUMilli and DefaultMemoryBytes must be positive")
+	}
+	if c.NodeMaxOldSpacePercent != 0 && (c.NodeMaxOldSpacePercent < 10 || c.NodeMaxOldSpacePercent > 90) {
+		return errors.New("config: NodeMaxOldSpacePercent must be 0 (auto) or between 10 and 90")
 	}
 	return nil
 }

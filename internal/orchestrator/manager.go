@@ -393,10 +393,11 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 		LLMProxyBaseURL:  llmProxyURL,
 		LLMPatchFile:     llmPatchFile,
 		Network:          runtime.DefaultNetworkPolicy(llmPort, cfg.OutboundHTTPProxy),
-		ContainerImage:   cfg.ContainerImage,
-		CPUMilli:         cfg.DefaultCPUMilli,
-		MemoryBytes:      cfg.DefaultMemoryBytes,
-		DiskQuotaBytes:   cfg.DefaultDiskQuotaBytes,
+		ContainerImage:    cfg.ContainerImage,
+		CPUMilli:          cfg.DefaultCPUMilli,
+		MemoryBytes:       cfg.DefaultMemoryBytes,
+		NodeMaxOldSpaceMB: runtime.ComputeNodeMaxOldSpaceMB(cfg.DefaultMemoryBytes, cfg.NodeMaxOldSpacePercent),
+		DiskQuotaBytes:    cfg.DefaultDiskQuotaBytes,
 	})
 	if err != nil {
 		return nil, err

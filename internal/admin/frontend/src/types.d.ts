@@ -21,6 +21,7 @@ export type DynamicFieldKey =
   | 'stopGracePeriod'
   | 'defaultCpuMilli'
   | 'defaultMemoryBytes'
+  | 'nodeMaxOldSpacePercent'
   | 'defaultDiskQuotaBytes'
   | 'defaultLlmTokenQuota'
   | 'maxImportArchiveBytes'
@@ -66,6 +67,7 @@ export interface DynamicConfigView {
   stopGracePeriod: string;
   defaultCpuMilli: number;
   defaultMemoryBytes: number;
+  nodeMaxOldSpacePercent: number;
   defaultDiskQuotaBytes: number;
   defaultLlmTokenQuota: number;
   maxImportArchiveBytes: number;
@@ -97,6 +99,7 @@ export type FieldKind =
   | 'duration'
   | 'cpu'
   | 'bytes'
+  | 'percent'
   | 'tokens'
   | 'bool'
   | 'secret'

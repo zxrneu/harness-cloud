@@ -120,6 +120,19 @@ func TestRuntimeStoreApplyPersistReloadAndValidation(t *testing.T) {
 	if _, err := rs.Apply(DynamicOverrides{DefaultMemoryBytes: &badMem}); err == nil {
 		t.Fatal("expected validation error for tiny memory")
 	}
+	for _, badPct := range []int{-1, 5, 95} {
+		p := badPct
+		if _, err := rs.Apply(DynamicOverrides{NodeMaxOldSpacePercent: &p}); err == nil {
+			t.Fatalf("expected validation error for nodeMaxOldSpacePercent=%d", badPct)
+		}
+	}
+	for _, goodPct := range []int{0, 50, 65} {
+		p := goodPct
+		got, err := rs.Apply(DynamicOverrides{NodeMaxOldSpacePercent: &p})
+		if err != nil || got.NodeMaxOldSpacePercent != goodPct {
+			t.Fatalf("expected nodeMaxOldSpacePercent=%d to succeed, got %v err=%v", goodPct, got.NodeMaxOldSpacePercent, err)
+		}
+	}
 	badImgFlag := "--privileged"
 	if _, err := rs.Apply(DynamicOverrides{ContainerImage: &badImgFlag}); err == nil {
 		t.Fatal("expected validation error for leading '-' containerImage flag injection")

@@ -45,9 +45,35 @@ type StartSpec struct {
 	LLMPatchFile     string // Optional host path of generated cloud-llm.patch.yml for admin-managed LLMs
 	Network          NetworkPolicy
 	ContainerImage   string // Optional runtime override for container-based drivers (defaults to driver config)
-	CPUMilli         int
-	MemoryBytes      int64
-	DiskQuotaBytes   int64
+	CPUMilli          int
+	MemoryBytes       int64
+	NodeMaxOldSpaceMB int // Optional Node.js --max-old-space-size in MiB for the guest `dsh web` process (0 = auto)
+	DiskQuotaBytes    int64
+}
+
+// ComputeNodeMaxOldSpaceMB converts a tenant memory limit and configured percentage (0 or 10..90)
+// into a safe Node.js --max-old-space-size value in MiB. Returns 0 when disabled.
+func ComputeNodeMaxOldSpaceMB(memoryBytes int64, percent int) int {
+	if percent <= 0 || memoryBytes <= 0 {
+		return 0
+	}
+	memMB := memoryBytes / (1024 * 1024)
+	if memMB <= 0 {
+		return 0
+	}
+	mb := (memMB * int64(percent)) / 100
+	const minFloorMB = 256
+	if mb < minFloorMB {
+		if memMB >= minFloorMB {
+			mb = minFloorMB
+		} else {
+			mb = memMB
+		}
+	}
+	if mb > memMB {
+		mb = memMB
+	}
+	return int(mb)
 }
 
 // InstanceHandle represents one running runtime instance reachable by the gateway and orchestrator.

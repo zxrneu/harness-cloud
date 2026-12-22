@@ -102,11 +102,15 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	patchPath := filepath.Join(cloudRoot, "images", "cloud-guest.patch.yml")
 	defaultWorkspace := filepath.Join(spec.VolumePath, "workspaces", "default")
 
-	cmdArgs := []string{
+	cmdArgs := make([]string, 0, 14)
+	if spec.NodeMaxOldSpaceMB > 0 {
+		cmdArgs = append(cmdArgs, fmt.Sprintf("--max-old-space-size=%d", spec.NodeMaxOldSpaceMB))
+	}
+	cmdArgs = append(cmdArgs,
 		binPath,
 		"--profile", "web",
 		"--patch", patchPath,
-	}
+	)
 	if spec.LLMPatchFile != "" {
 		cmdArgs = append(cmdArgs, "--patch", spec.LLMPatchFile)
 	}

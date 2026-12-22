@@ -31,7 +31,11 @@ if [[ -z "${BIND_HOST}" || "${BIND_HOST}" == "0.0.0.0" || "${BIND_HOST}" == "::"
 fi
 BIND_PORT="${DSH_CLOUD_BIND_PORT:-3080}"
 
-ARGS=(
+ARGS=()
+if [[ "${DSH_CLOUD_NODE_MAX_OLD_SPACE_MB:-}" =~ ^[1-9][0-9]*$ ]]; then
+  ARGS+=("--max-old-space-size=${DSH_CLOUD_NODE_MAX_OLD_SPACE_MB}")
+fi
+ARGS+=(
   "${DSH_ROOT}/apps/cli/lib/bin.js"
   --profile web
   --patch "${CLOUD_PATCH}"
@@ -58,7 +62,7 @@ fi
 export DSH_CLOUD_GUEST_ENTRY="${DSH_CLOUD_GUEST_ENTRY:-${DSH_CLOUD_ROOT}/guest-plugin/lib/index.js}"
 
 # Scrub launch-only helper variables so child shells and model tools stay clean.
-unset DSH_CLOUD_BIND_HOST DSH_CLOUD_BIND_PORT DSH_CLOUD_PUBLIC_URL DSH_CLOUD_TRUSTED_HOST DSH_CLOUD_LLM_PATCH
+unset DSH_CLOUD_BIND_HOST DSH_CLOUD_BIND_PORT DSH_CLOUD_PUBLIC_URL DSH_CLOUD_TRUSTED_HOST DSH_CLOUD_LLM_PATCH DSH_CLOUD_NODE_MAX_OLD_SPACE_MB
 
 cd "${DEFAULT_WORKSPACE}"
 exec node "${ARGS[@]}" "$@"

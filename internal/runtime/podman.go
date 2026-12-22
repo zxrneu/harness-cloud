@@ -131,6 +131,10 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 		)
 	}
 
+	if spec.NodeMaxOldSpaceMB > 0 {
+		args = append(args, "-e", fmt.Sprintf("DSH_CLOUD_NODE_MAX_OLD_SPACE_MB=%d", spec.NodeMaxOldSpaceMB))
+	}
+
 	if spec.Network.OutboundHTTPProxy != "" {
 		noProxy := buildNoProxyValue(spec.LLMProxyBaseURL)
 		args = append(args,

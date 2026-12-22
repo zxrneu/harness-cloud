@@ -127,6 +127,15 @@ const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     defaultUnit: 'GiB',
   },
   {
+    key: 'nodeMaxOldSpacePercent',
+    group: 'quotas',
+    type: 'percent',
+    label: 'Node 堆内存占比',
+    env: 'DSH_CLOUD_NODE_MAX_OLD_SPACE_PERCENT',
+    effect: 'nextboot',
+    desc: '按默认内存上限计算的 dsh web --max-old-space-size 占比（10–90%，默认 50%，0 为交由 Node 自动）',
+  },
+  {
     key: 'defaultDiskQuotaBytes',
     group: 'quotas',
     essential: true,
@@ -519,6 +528,23 @@ function formatBytesHuman(bytes: unknown): string {
   return `${(b / MIB).toFixed(1)} MiB`;
 }
 
+function formatNodeHeapReadout(memoryBytes: number, percent: number): string {
+  if (!Number.isInteger(percent) || (percent !== 0 && (percent < 10 || percent > 90))) {
+    return '无效百分比（需为 0 或 10–90）';
+  }
+  if (percent === 0) {
+    return '自动（不注入 --max-old-space-size）';
+  }
+  if (!Number.isFinite(memoryBytes) || memoryBytes <= 0) {
+    return `${percent}%`;
+  }
+  const memMB = Math.floor(memoryBytes / MIB);
+  let mb = Math.floor((memMB * percent) / 100);
+  if (mb < 256) mb = memMB >= 256 ? 256 : memMB;
+  if (mb > memMB) mb = memMB;
+  return `≈ --max-old-space-size=${mb} MiB`;
+}
+
 function formatDefaultValue(field: ConfigFieldDef, defaults: DynamicConfigView): string {
   if (field.type === 'secret') {
     return defaults.hasMasterDeepSeekApiKey
@@ -529,6 +555,7 @@ function formatDefaultValue(field: ConfigFieldDef, defaults: DynamicConfigView):
   if (field.type === 'duration') return String(v);
   if (field.type === 'cpu') return `${(Number(v) / 1000).toFixed(2).replace(/\.?0+$/, '')} vCPU (${v} mCPU)`;
   if (field.type === 'bytes') return formatBytesHuman(v);
+  if (field.type === 'percent') return Number(v) === 0 ? '0%（自动）' : `${Number(v)}%`;
   if (field.type === 'tokens') return Number(v) === 0 ? '0（不限制）' : `${Number(v).toLocaleString('en-US')} tokens`;
   if (field.type === 'bool') return v ? '开启' : '关闭';
   return v ? String(v) : '（空）';
@@ -658,6 +685,16 @@ function renderConfigCardHTML(field: ConfigFieldDef): string {
           `<option value="GiB"${bParts.unit === 'GiB' ? ' selected' : ''}>GiB</option>` +
         `</select>` +
       `</div>`;
+  } else if (field.type === 'percent') {
+    const pct = Number(val);
+    const memBytes = Number(state.draftValues.defaultMemoryBytes ?? d.dynamic.defaultMemoryBytes);
+    controlHTML =
+      `<div class="joined-input joined-wide">` +
+        `<input type="number" min="0" max="90" step="5" data-cfg-percent="${field.key}" value="${esc(val)}" aria-label="${esc(field.label)} (%)" />` +
+        `<span class="joined-suffix">%</span>` +
+        `<button type="button" class="joined-btn" data-cfg-unlimited="${field.key}">自动</button>` +
+      `</div>`;
+    subInfoHTML = `<span data-readout="${field.key}">${esc(formatNodeHeapReadout(memBytes, pct))}</span>`;
   } else if (field.type === 'tokens') {
     controlHTML =
       `<div class="joined-input joined-wide">` +
@@ -798,6 +835,11 @@ function validateFieldValue(field: ConfigFieldDef, val: unknown): string {
     if (!Number.isFinite(b) || b < (field.minBytes ?? 0)) {
       return `最小允许值为 ${formatBytesHuman(field.minBytes ?? 0)}`;
     }
+  } else if (field.type === 'percent') {
+    const p = Number(val);
+    if (!Number.isInteger(p) || (p !== 0 && (p < 10 || p > 90))) {
+      return '请输入 0（自动）或 10–90 之间的整数百分比';
+    }
   } else if (field.type === 'tokens') {
     const t = Number(val);
     if (!Number.isInteger(t) || t < 0) {
@@ -908,7 +950,28 @@ function bindConfigFormEvents(): void {
       state.fieldErrors[bytesKey] = '';
       const roB = form.querySelector<HTMLDivElement>(`[data-readout="${bytesKey}"]`);
       if (roB) roB.textContent = `= ${Number.isFinite(bytes) && bytes >= 0 ? bytes.toLocaleString('en-US') : '无效'} bytes`;
+      if (bytesKey === 'defaultMemoryBytes') {
+        const roPct = form.querySelector<HTMLElement>('[data-readout="nodeMaxOldSpacePercent"]');
+        if (roPct) {
+          roPct.textContent = formatNodeHeapReadout(bytes, Number(state.draftValues.nodeMaxOldSpacePercent ?? 0));
+        }
+      }
       refreshSingleCardState(bytesKey);
+      return;
+    }
+
+    const pctKey = el.getAttribute('data-cfg-percent') as NonSecretFieldKey | null;
+    if (pctKey) {
+      const pct = el.value === '' ? -1 : Number(el.value);
+      delete state.pendingResets[pctKey];
+      state.draftValues[pctKey] = pct;
+      state.fieldErrors[pctKey] = '';
+      const roP = form.querySelector<HTMLElement>(`[data-readout="${pctKey}"]`);
+      if (roP && state.configData) {
+        const memBytes = Number(state.draftValues.defaultMemoryBytes ?? state.configData.dynamic.defaultMemoryBytes);
+        roP.textContent = formatNodeHeapReadout(memBytes, pct);
+      }
+      refreshSingleCardState(pctKey);
       return;
     }
 

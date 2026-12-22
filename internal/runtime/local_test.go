@@ -121,3 +121,25 @@ func TestSymlinkHardeningAndNoProxyHelper(t *testing.T) {
 		t.Fatalf("unexpected NO_PROXY value: %q", noProxy)
 	}
 }
+
+func TestComputeNodeMaxOldSpaceMB(t *testing.T) {
+	const mib = 1024 * 1024
+	const gib = 1024 * mib
+	cases := []struct {
+		memBytes int64
+		percent  int
+		want     int
+	}{
+		{2 * gib, 0, 0},
+		{2 * gib, 50, 1024},
+		{4 * gib, 60, 2457},
+		{512 * mib, 20, 256}, // enforces 256 MiB floor when container has >= 256 MiB
+		{128 * mib, 50, 128}, // never exceeds container memory
+		{0, 50, 0},
+	}
+	for _, tc := range cases {
+		if got := ComputeNodeMaxOldSpaceMB(tc.memBytes, tc.percent); got != tc.want {
+			t.Fatalf("ComputeNodeMaxOldSpaceMB(%d, %d) = %d, want %d", tc.memBytes, tc.percent, got, tc.want)
+		}
+	}
+}

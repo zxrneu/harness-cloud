@@ -110,9 +110,9 @@ go run ./cmd/dsh-cloud \
 管理员可通过 `/admin` 的「动态配置中心」或 `/cloud-api/v1/admin/config*` REST 接口在运行期热更新控制面配置，无需重启 `dsh-cloud`：
 
 - **覆盖模型与优先级**：启动期 CLI 参数与环境变量作为不可变基线，界面修改的覆盖项以 `0600` 权限原子写入 `<data-dir>/runtime-config.json`（仅记录被覆盖字段，重启自动保持），优先级为：`runtime-config.json` > CLI 参数 > 环境变量 > 内置默认值。
-- **支持动态调整的 20 项配置与生效时机**：
+- **支持动态调整的 21 项配置与生效时机**：
   - **立即生效**：`idleTimeout`、`idleCheckInterval`（自动重置后台巡检定时器）、`scheduleWakeLead`（自动重置定时唤醒定时器）、`scheduleMinAwake`、`wakeHoldTimeout`、`maxImportArchiveBytes`、`allowDevLogin`、`oidcIssuer`、`oidcJwksUrl`（变更时自动清空 JWKS 缓存）、`upstreamLlmBaseUrl`、`masterDeepSeekApiKey`（宿主机隔离存储，API 永不回传明文，并防跨 Origin 外泄）。
-  - **下次启动 / 停机生效**：`bootTimeout`、`stopGracePeriod`、`defaultCpuMilli`、`defaultMemoryBytes`、`outboundHttpProxy`、`containerImage`（Podman）、`llmProxyContainerHost`。修改容器启动参数且存在运行中实例时，控制台会提示一键滚动刷新运行中实例。
+  - **下次启动 / 停机生效**：`bootTimeout`、`stopGracePeriod`、`defaultCpuMilli`、`defaultMemoryBytes`、`nodeMaxOldSpacePercent`、`outboundHttpProxy`、`containerImage`（Podman）、`llmProxyContainerHost`。修改容器启动参数且存在运行中实例时，控制台会提示一键滚动刷新运行中实例。
   - **新租户生效**：`defaultDiskQuotaBytes`、`defaultLlmTokenQuota`（仅作为新租户初始配额，不强改老租户记录）。
 - **宿主机手工编辑与一键恢复**：可直接在宿主机编辑 `<data-dir>/runtime-config.json`，随后点击控制台「从磁盘重载」或调用 `POST /cloud-api/v1/admin/config/reload` 校验并热加载（坏 JSON 会被拒绝且不影响当前运行态）；也可通过界面或 `POST /cloud-api/v1/admin/config/reset` 单项或全部恢复为启动默认值。
 - **只读节点概览**：监听地址、公网地址、驱动类型、数据目录、Firecracker 路径与管理员凭据状态（仅展示是否已配置）在「节点与静态环境」模块中以只读方式展示。
@@ -128,7 +128,7 @@ go run ./cmd/dsh-cloud \
 
 ## 配置说明
 
-所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数（CLI 参数优先于环境变量）；上述 20 项动态配置还可在运行期通过 `/admin` 或 `<data-dir>/runtime-config.json` 覆盖并热生效。
+所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数（CLI 参数优先于环境变量）；上述 21 项动态配置还可在运行期通过 `/admin` 或 `<data-dir>/runtime-config.json` 覆盖并热生效。
 
 ### 服务、运行时与存储
 
@@ -174,6 +174,7 @@ go run ./cmd/dsh-cloud \
 | — | `DSH_CLOUD_STOP_GRACE` | `10s` | 优雅停机宽限期（`SIGTERM` -> `SIGKILL`） |
 | — | `DSH_CLOUD_CPU_MILLI` | `2000` | 默认每租户 CPU 配额（毫核，2 vCPU） |
 | — | `DSH_CLOUD_MEMORY_BYTES` | `2147483648` | 默认每租户内存上限（2 GiB） |
+| — | `DSH_CLOUD_NODE_MAX_OLD_SPACE_PERCENT` | `50` | 按默认内存上限计算传给 `dsh web` 的 Node `--max-old-space-size` 占比（`10`–`90`，下限 `256 MiB`，`0` 表示交由 Node 自动） |
 | — | `DSH_CLOUD_DISK_QUOTA_BYTES` | `21474836480` | 默认每租户磁盘配额（20 GiB） |
 | — | `DSH_CLOUD_LLM_TOKEN_QUOTA` | `0` | 默认每租户累计 LLM Token 配额（`0` 表示不限制） |
 | — | `DSH_CLOUD_MAX_IMPORT_BYTES` | `536870912` | `$DSH_HOME` 导入 `.tar.gz` 最大体积（512 MiB） |

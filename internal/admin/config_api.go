@@ -34,7 +34,7 @@ type StaticConfigView struct {
 	HasAuthSigningSecret  bool   `json:"hasAuthSigningSecret"`
 }
 
-// DynamicConfigView exposes all 20 hot-reloadable fields with MasterDeepSeekAPIKey redacted.
+// DynamicConfigView exposes all 21 hot-reloadable fields with MasterDeepSeekAPIKey redacted.
 type DynamicConfigView struct {
 	IdleTimeout                 string `json:"idleTimeout"`
 	IdleCheckInterval           string `json:"idleCheckInterval"`
@@ -45,6 +45,7 @@ type DynamicConfigView struct {
 	StopGracePeriod             string `json:"stopGracePeriod"`
 	DefaultCPUMilli             int    `json:"defaultCpuMilli"`
 	DefaultMemoryBytes          int64  `json:"defaultMemoryBytes"`
+	NodeMaxOldSpacePercent      int    `json:"nodeMaxOldSpacePercent"`
 	DefaultDiskQuotaBytes       int64  `json:"defaultDiskQuotaBytes"`
 	DefaultLLMTokenQuota        int64  `json:"defaultLlmTokenQuota"`
 	MaxImportArchiveBytes       int64  `json:"maxImportArchiveBytes"`
@@ -321,6 +322,7 @@ func toDynamicConfigView(c config.Config) DynamicConfigView {
 		StopGracePeriod:             config.FormatDuration(c.StopGracePeriod),
 		DefaultCPUMilli:             c.DefaultCPUMilli,
 		DefaultMemoryBytes:          c.DefaultMemoryBytes,
+		NodeMaxOldSpacePercent:      c.NodeMaxOldSpacePercent,
 		DefaultDiskQuotaBytes:       c.DefaultDiskQuotaBytes,
 		DefaultLLMTokenQuota:        c.DefaultLLMTokenQuota,
 		MaxImportArchiveBytes:       c.MaxImportArchiveBytes,
@@ -361,6 +363,9 @@ func diffContainerFields(oldCfg, newCfg config.Config) []string {
 	}
 	if oldCfg.DefaultMemoryBytes != newCfg.DefaultMemoryBytes {
 		affected = append(affected, "defaultMemoryBytes")
+	}
+	if oldCfg.NodeMaxOldSpacePercent != newCfg.NodeMaxOldSpacePercent {
+		affected = append(affected, "nodeMaxOldSpacePercent")
 	}
 	if oldCfg.OutboundHTTPProxy != newCfg.OutboundHTTPProxy {
 		affected = append(affected, "outboundHttpProxy")
@@ -430,6 +435,12 @@ func applyRawOverride(dst *config.DynamicOverrides, key string, raw []byte) erro
 			return fmt.Errorf("defaultMemoryBytes must be an integer")
 		}
 		dst.DefaultMemoryBytes = &v
+	case "nodeMaxOldSpacePercent":
+		var v int
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("nodeMaxOldSpacePercent must be an integer")
+		}
+		dst.NodeMaxOldSpacePercent = &v
 	case "defaultDiskQuotaBytes":
 		var v int64
 		if err := json.Unmarshal(raw, &v); err != nil {

@@ -110,9 +110,9 @@ Administrators can monitor and operate all tenant instances directly from `/admi
 Administrators can hot-reload control-plane settings at runtime via `/admin` (Dynamic Config Center) or `/cloud-api/v1/admin/config*` without restarting `dsh-cloud`:
 
 - **Override model & precedence**: Startup CLI flags and environment variables form the immutable baseline. UI edits are persisted atomically to `<data-dir>/runtime-config.json` (`0600`, storing only overridden fields and surviving restarts) with precedence: `runtime-config.json` > CLI flags > environment variables > built-in defaults.
-- **20 hot-reloadable settings & effective timing**:
+- **21 hot-reloadable settings & effective timing**:
   - **Immediate**: `idleTimeout`, `idleCheckInterval` (resets reaper ticker), `scheduleWakeLead` (resets schedule-wake ticker), `scheduleMinAwake`, `wakeHoldTimeout`, `maxImportArchiveBytes`, `allowDevLogin`, `oidcIssuer`, `oidcJwksUrl` (invalidates cached JWKS), `upstreamLlmBaseUrl`, and `masterDeepSeekApiKey` (stored host-only, always redacted in API responses, protected against cross-origin exfiltration).
-  - **Next boot / stop**: `bootTimeout`, `stopGracePeriod`, `defaultCpuMilli`, `defaultMemoryBytes`, `outboundHttpProxy`, `containerImage` (Podman), and `llmProxyContainerHost`. When container-level settings change while instances are running, the console prompts to rolling-refresh running instances.
+  - **Next boot / stop**: `bootTimeout`, `stopGracePeriod`, `defaultCpuMilli`, `defaultMemoryBytes`, `nodeMaxOldSpacePercent`, `outboundHttpProxy`, `containerImage` (Podman), and `llmProxyContainerHost`. When container-level settings change while instances are running, the console prompts to rolling-refresh running instances.
   - **New tenants**: `defaultDiskQuotaBytes` and `defaultLlmTokenQuota` (applied to newly created tenants without mutating existing tenant quotas).
 - **Host editing & reset**: Operators may edit `<data-dir>/runtime-config.json` directly on the host and trigger **Reload from disk** (`POST /cloud-api/v1/admin/config/reload`) to validate and apply live (invalid JSON is rejected without disturbing live state), or reset individual/all fields back to startup defaults (`POST /cloud-api/v1/admin/config/reset`).
 - **Node & static overview**: Startup-only parameters (listen addresses, public URL, driver, data directory, Firecracker paths, and boolean secret-presence indicators) are shown read-only under **Node Overview**.
@@ -128,7 +128,7 @@ Administrators manage shared LLM providers via `/admin#llm` or the `/cloud-api/v
 
 ## Configuration
 
-All settings can be configured via environment variables; common options also accept CLI flags (flags override environment variables). The 20 dynamic settings listed above can additionally be overridden and hot-reloaded at runtime via `/admin` or `<data-dir>/runtime-config.json`.
+All settings can be configured via environment variables; common options also accept CLI flags (flags override environment variables). The 21 dynamic settings listed above can additionally be overridden and hot-reloaded at runtime via `/admin` or `<data-dir>/runtime-config.json`.
 
 ### Server, Driver & Storage
 
@@ -174,6 +174,7 @@ All settings can be configured via environment variables; common options also ac
 | — | `DSH_CLOUD_STOP_GRACE` | `10s` | Graceful shutdown window (`SIGTERM` -> `SIGKILL`) |
 | — | `DSH_CLOUD_CPU_MILLI` | `2000` | Default per-tenant CPU quota in millicores (2 vCPU) |
 | — | `DSH_CLOUD_MEMORY_BYTES` | `2147483648` | Default per-tenant memory limit (2 GiB) |
+| — | `DSH_CLOUD_NODE_MAX_OLD_SPACE_PERCENT` | `50` | Percentage of `DSH_CLOUD_MEMORY_BYTES` passed as `--max-old-space-size` to `dsh web` (`10`–`90`, min `256 MiB`, `0` = Node.js auto) |
 | — | `DSH_CLOUD_DISK_QUOTA_BYTES` | `21474836480` | Default per-tenant disk quota (20 GiB) |
 | — | `DSH_CLOUD_LLM_TOKEN_QUOTA` | `0` | Default per-tenant cumulative LLM token quota (`0` = unlimited) |
 | — | `DSH_CLOUD_MAX_IMPORT_BYTES` | `536870912` | Maximum `.tar.gz` size for `$DSH_HOME` import (512 MiB) |
