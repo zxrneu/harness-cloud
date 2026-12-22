@@ -37,7 +37,8 @@
 │   ├── runtime/            # RuntimeDriver 抽象：podman、firecracker、local
 │   └── store/              # SQLite WAL 持久化（tenants、instances、llm_providers）
 ├── guest-plugin/           # @deepseek-ai/dsh-cloud-guest Cordis 插件（鉴权 + /_dsh_cloud/status）
-├── images/                 # Guest Containerfile、控制面 Containerfile.cloud、entrypoint 与 Firecracker 导出脚本
+├── ts/                     # TypeScript（Node.js 24+）控制面（与 Go 版 1:1 功能对齐且共用数据目录）
+├── images/                 # Guest Containerfile、控制面 Containerfile.cloud / Containerfile.cloud.ts、entrypoint 与 Firecracker 导出脚本
 ├── deploy/                 # Compose 部署模板（podman-socket / docker-socket）与环境变量样例
 ├── third_party/
 │   └── deepseek-harness/   # Git Submodule：未分叉的标准 deepseek-harness 运行时
@@ -62,6 +63,16 @@ cd ../..
 
 ```sh
 go run ./cmd/dsh-cloud \
+  --driver local \
+  --listen 127.0.0.1:8090 \
+  --data-dir /tmp/dsh-cloud-data
+```
+
+也可以使用 **TypeScript（Node.js 24+）版控制面**启动（与 Go 版共用同一 `--data-dir`、CLI 参数、环境变量、SQLite 数据库与 `/admin` 控制台，支持无缝切换）：
+
+```sh
+cd ts && pnpm install && pnpm run build && cd ..
+node ts/dist/cli.js \
   --driver local \
   --listen 127.0.0.1:8090 \
   --data-dir /tmp/dsh-cloud-data
@@ -94,8 +105,10 @@ go run ./cmd/dsh-cloud \
 `dsh-cloud` 控制面本身也可打包为极简镜像（~50MB，内置 `podman-remote` 与 `docker-cli`），挂载宿主机 `podman.sock` 或 `docker.sock` 编排租户容器，无需 `--privileged` 也无需嵌套存储：
 
 ```sh
-# 1. 构建控制面镜像
+# 1. 构建控制面镜像（Go 版或 TypeScript 版）
 podman build -f images/Containerfile.cloud -t localhost/dsh-cloud:latest .
+# 或构建 TypeScript（Node.js 24+）控制面镜像：
+podman build -f images/Containerfile.cloud.ts -t localhost/dsh-cloud-ts:latest .
 
 # 2. Linux Rootless Podman（推荐：保留 pasta 零共享网桥隔离）
 systemctl --user enable --now podman.socket
@@ -298,6 +311,12 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 
 ```sh
 go test -v -race ./...
+```
+
+运行 TypeScript 控制面类型检查、构建与 Vitest 测试套件（需要 Node.js 24+）：
+
+```sh
+cd ts && pnpm install && pnpm run typecheck && pnpm run build && pnpm test
 ```
 
 Guest 插件单元测试位于 [`guest-plugin/tests/cloud-guest.spec.ts`](guest-plugin/tests/cloud-guest.spec.ts)，在 `deepseek-harness` 工作区测试框架下运行。

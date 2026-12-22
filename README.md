@@ -37,7 +37,8 @@ Each tenant owns one persistent `/home/dsh` volume holding `/home/dsh/.dsh` (`$D
 │   ├── runtime/            # RuntimeDriver interface: podman, firecracker, local
 │   └── store/              # SQLite WAL persistence (tenants, instances, llm_providers)
 ├── guest-plugin/           # @deepseek-ai/dsh-cloud-guest Cordis plugin (auth + /_dsh_cloud/status)
-├── images/                 # Containerfile, entrypoint.sh, cloud-guest.patch.yml, build-firecracker-rootfs.sh
+├── ts/                     # TypeScript (Node.js 24+) control plane with 1:1 parity & shared data-dir compatibility
+├── images/                 # Containerfile, Containerfile.cloud, Containerfile.cloud.ts, entrypoint.sh, cloud-guest.patch.yml, build-firecracker-rootfs.sh
 ├── third_party/
 │   └── deepseek-harness/   # Git submodule: unmodified standard deepseek-harness runtime
 └── docs/                   # Architecture design notes
@@ -61,6 +62,16 @@ Run `dsh-cloud` directly against the `third_party/deepseek-harness` submodule wi
 
 ```sh
 go run ./cmd/dsh-cloud \
+  --driver local \
+  --listen 127.0.0.1:8090 \
+  --data-dir /tmp/dsh-cloud-data
+```
+
+Or run the equivalent **TypeScript (Node.js 24+) control plane** (100% compatible with the same `--data-dir`, CLI flags, env vars, SQLite DB, and `/admin` UI):
+
+```sh
+cd ts && pnpm install && pnpm run build && cd ..
+node ts/dist/cli.js \
   --driver local \
   --listen 127.0.0.1:8090 \
   --data-dir /tmp/dsh-cloud-data
@@ -93,8 +104,10 @@ go run ./cmd/dsh-cloud \
 The `dsh-cloud` control plane itself can run as a minimal (~50 MB) OCI image bundling `podman-remote` and `docker-cli`, mounting the host `podman.sock` or `docker.sock` without `--privileged` or nested container storage:
 
 ```sh
-# 1. Build the control-plane OCI image
+# 1. Build the control-plane OCI image (Go or TypeScript)
 podman build -f images/Containerfile.cloud -t localhost/dsh-cloud:latest .
+# Or build the TypeScript (Node.js 24+) control-plane OCI image:
+podman build -f images/Containerfile.cloud.ts -t localhost/dsh-cloud-ts:latest .
 
 # 2. Linux Rootless Podman (recommended: preserves pasta zero-shared-bridge isolation)
 systemctl --user enable --now podman.socket
@@ -297,6 +310,12 @@ Run the Go control-plane test suite with the race detector:
 
 ```sh
 go test -v -race ./...
+```
+
+Run the TypeScript control-plane typecheck, build, and Vitest test suite (requires Node.js 24+):
+
+```sh
+cd ts && pnpm install && pnpm run typecheck && pnpm run build && pnpm test
 ```
 
 The guest plugin unit tests live in [`guest-plugin/tests/cloud-guest.spec.ts`](guest-plugin/tests/cloud-guest.spec.ts) and run within the `deepseek-harness` workspace test harness.

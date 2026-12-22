@@ -3,3 +3,5 @@
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+ts/node_modules/
+ts/dist/
