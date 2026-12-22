@@ -101,7 +101,7 @@ go run ./cmd/dsh-cloud \
 
 ### Option C: Containerized Control Plane (Host Socket / Sibling Containers, Unprivileged)
 
-The `dsh-cloud` control plane itself can run as a minimal (~50 MB) OCI image bundling `podman-remote` and `docker-cli`, mounting the host `podman.sock` or `docker.sock` without `--privileged` or nested container storage:
+The `dsh-cloud` control plane itself can run as an unprivileged OCI image (Go or TypeScript / Node.js 24+, bundling `podman-remote` and `docker-cli`), mounting the host `podman.sock` or `docker.sock` without `--privileged` or nested container storage:
 
 ```sh
 # 1. Build the control-plane OCI image (Go or TypeScript)

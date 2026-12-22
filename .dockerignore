@@ -4,6 +4,8 @@ bin/
 docs/
 deploy/
 third_party/
+ts/node_modules/
+ts/dist/
 guest-plugin/node_modules/
 internal/admin/frontend/node_modules/
 *.sqlite

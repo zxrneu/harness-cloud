@@ -2,9 +2,10 @@
 # Runs the Node.js 24+ TypeScript control plane talking to the host Podman (podman.sock) or Docker (docker.sock)
 # engine without requiring --privileged or nested container storage, and reuses images/cloud-entrypoint.sh.
 
+# Requires Node.js 24+ for built-in node:sqlite (DatabaseSync); do not downgrade below node:24.
 ARG NODE_IMAGE=node:24-alpine
 
-FROM ${NODE_IMAGE} AS builder
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS builder
 
 ARG NPM_REGISTRY=
 

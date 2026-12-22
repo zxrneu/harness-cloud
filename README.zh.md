@@ -102,7 +102,7 @@ go run ./cmd/dsh-cloud \
 
 ### 方式 C：容器化运行控制面（宿主机 Socket 兄弟容器，免特权）
 
-`dsh-cloud` 控制面本身也可打包为极简镜像（~50MB，内置 `podman-remote` 与 `docker-cli`），挂载宿主机 `podman.sock` 或 `docker.sock` 编排租户容器，无需 `--privileged` 也无需嵌套存储：
+`dsh-cloud` 控制面本身也可打包为免特权 OCI 镜像（内置 `podman-remote` 与 `docker-cli`，提供 Go 版与 TypeScript Node 24+ 版），挂载宿主机 `podman.sock` 或 `docker.sock` 编排租户容器，无需 `--privileged` 也无需嵌套存储：
 
 ```sh
 # 1. 构建控制面镜像（Go 版或 TypeScript 版）
@@ -332,5 +332,5 @@ Guest 插件单元测试位于 [`guest-plugin/tests/cloud-guest.spec.ts`](guest-
 ## 延伸阅读
 
 - [`guest-plugin/README.zh.md`](guest-plugin/README.zh.md) — `@deepseek-ai/dsh-cloud-guest` 网关鉴权与 `/_dsh_cloud/status` 探针文档。
-- [`docs/container-deployment.zh.md`](docs/container-deployment.zh.md) — `dsh-cloud` 控制面容器化部署指南（Linux Podman / Docker / macOS 与安全边界）。
+- [`docs/container-deployment.zh.md`](docs/container-deployment.zh.md) — `dsh-cloud` 完整部署指南（Go 版 / TypeScript 版控制面 · Linux Podman / Docker / macOS / 裸机、互换迁移与排错）。
 - [`docs/2026-12-21-dsh-cloud-multi-user-orchestration.zh.md`](docs/2026-12-21-dsh-cloud-multi-user-orchestration.zh.md) — 架构设计笔记、备选方案对比与风险分析。
