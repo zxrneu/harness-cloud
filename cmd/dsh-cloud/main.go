@@ -29,6 +29,8 @@ func main() {
 	flag.StringVar(&cfg.LLMProxyListenAddr, "llm-proxy-listen", cfg.LLMProxyListenAddr, "Internal host LLM proxy listen address")
 	flag.StringVar(&cfg.PublicBaseURL, "public-url", cfg.PublicBaseURL, "Public origin URL advertised to browsers and DSH instances")
 	flag.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Persistent directory for SQLite control-plane DB and tenant /home/dsh volumes")
+	flag.StringVar(&cfg.HostDataDir, "host-data-dir", cfg.HostDataDir, "Optional host path mapped to --data-dir when dsh-cloud runs inside a container via host socket")
+	flag.StringVar(&cfg.ContainerNetwork, "container-network", cfg.ContainerNetwork, "Optional shared container network for sibling tenant containers (direct container DNS instead of loopback -p)")
 	flag.StringVar(&cfg.Driver, "driver", cfg.Driver, "Runtime driver: podman, firecracker, or local")
 	flag.StringVar(&cfg.ContainerImage, "image", cfg.ContainerImage, "OCI container image running standard dsh --profile web")
 	flag.StringVar(&cfg.CloudRoot, "cloud-root", cfg.CloudRoot, "Standalone dsh-cloud root containing images/ and guest-plugin/")
@@ -77,10 +79,12 @@ func main() {
 	switch effective.Driver {
 	case "podman":
 		driver = runtime.NewPodmanDriver(runtime.PodmanConfig{
-			Binary:       effective.PodmanBinary,
-			Image:        effective.ContainerImage,
-			DataDir:      effective.DataDir,
-			DevRepoMount: effective.DevRepoMount,
+			Binary:           effective.PodmanBinary,
+			Image:            effective.ContainerImage,
+			DataDir:          effective.DataDir,
+			HostDataDir:      effective.HostDataDir,
+			ContainerNetwork: effective.ContainerNetwork,
+			DevRepoMount:     effective.DevRepoMount,
 		})
 	case "firecracker":
 		driver = runtime.NewFirecrackerDriver(runtime.FirecrackerConfig{

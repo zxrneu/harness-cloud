@@ -88,6 +88,27 @@ go run ./cmd/dsh-cloud \
 
 > **macOS note**: `podman machine` only shares host paths under `/Users` by default (not `/tmp`), so keep `--data-dir` under `$HOME` (e.g. the default `~/.dsh-cloud-data`).
 
+### Option C: Containerized Control Plane (Host Socket / Sibling Containers, Unprivileged)
+
+The `dsh-cloud` control plane itself can run as a minimal (~50 MB) OCI image bundling `podman-remote` and `docker-cli`, mounting the host `podman.sock` or `docker.sock` without `--privileged` or nested container storage:
+
+```sh
+# 1. Build the control-plane OCI image
+podman build -f images/Containerfile.cloud -t localhost/dsh-cloud:latest .
+
+# 2. Linux Rootless Podman (recommended: preserves pasta zero-shared-bridge isolation)
+systemctl --user enable --now podman.socket
+mkdir -p "$HOME/.dsh-cloud-data"
+podman run -d --name dsh-cloud --network=host --userns=keep-id --security-opt label=disable \
+  -v "/run/user/$(id -u)/podman/podman.sock:/run/podman/podman.sock" \
+  -v "$HOME/.dsh-cloud-data:/data" \
+  -e DSH_CLOUD_HOST_DATA_DIR="$HOME/.dsh-cloud-data" \
+  -e DSH_CLOUD_IMAGE=localhost/dsh-cloud-guest:latest \
+  localhost/dsh-cloud:latest
+```
+
+See [`deploy/compose.yaml`](deploy/compose.yaml) and [`docs/container-deployment.zh.md`](docs/container-deployment.zh.md) for Docker Compose, macOS Docker Desktop / Podman Machine, and security boundary details.
+
 ### First Sign-In & Admin Console
 
 - **Tenant workspace**: Open `http://127.0.0.1:8090/auth/login?user=alice` (or visit `http://127.0.0.1:8090/` and enter a tenant ID) to sign in and wake Alice's isolated DSH workspace at `/u/alice/`.
@@ -139,6 +160,8 @@ All settings can be configured via environment variables; common options also ac
 | — | `DSH_CLOUD_LLM_PROXY_CONTAINER_HOST` | `host.containers.internal` | Hostname used by containers to reach the host LLM proxy |
 | `--public-url` | `DSH_CLOUD_PUBLIC_URL` | `http://127.0.0.1:8090` | Public origin URL advertised to browsers and DSH `--trusted-host` |
 | `--data-dir` | `DSH_CLOUD_DATA_DIR` | `~/.dsh-cloud-data` | Persistent directory for `dsh-cloud.sqlite` and tenant `/home/dsh` volumes |
+| `--host-data-dir` | `DSH_CLOUD_HOST_DATA_DIR` | `""` | Absolute host path mapped to `--data-dir` when running `dsh-cloud` inside a container via host socket |
+| `--container-network` | `DSH_CLOUD_CONTAINER_NETWORK` | `""` | Optional shared container network for sibling containers (skips loopback `-p`, dials `<containerName>:3080`) |
 | — | `DSH_CLOUD_NODE_ID` | `node-local-1` | Logical node identifier recorded in SQLite |
 | `--driver` | `DSH_CLOUD_DRIVER` | `podman` | Runtime driver: `podman`, `firecracker`, or `local` |
 | — | `DSH_CLOUD_PODMAN_BIN` | `podman` | Path or name of the Podman CLI binary |

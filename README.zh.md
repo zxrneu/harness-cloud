@@ -37,7 +37,8 @@
 │   ├── runtime/            # RuntimeDriver 抽象：podman、firecracker、local
 │   └── store/              # SQLite WAL 持久化（tenants、instances、llm_providers）
 ├── guest-plugin/           # @deepseek-ai/dsh-cloud-guest Cordis 插件（鉴权 + /_dsh_cloud/status）
-├── images/                 # Containerfile、entrypoint.sh、cloud-guest.patch.yml、build-firecracker-rootfs.sh
+├── images/                 # Guest Containerfile、控制面 Containerfile.cloud、entrypoint 与 Firecracker 导出脚本
+├── deploy/                 # Compose 部署模板（podman-socket / docker-socket）与环境变量样例
 ├── third_party/
 │   └── deepseek-harness/   # Git Submodule：未分叉的标准 deepseek-harness 运行时
 └── docs/                   # 架构设计文档
@@ -87,6 +88,27 @@ go run ./cmd/dsh-cloud \
 ```
 
 > **macOS 提示**：`podman machine` 默认仅共享 `/Users` 下的宿主机路径（不挂载 `/tmp`），因此请将 `--data-dir` 设在 `$HOME` 下（如默认的 `~/.dsh-cloud-data`）。
+
+### 方式 C：容器化运行控制面（宿主机 Socket 兄弟容器，免特权）
+
+`dsh-cloud` 控制面本身也可打包为极简镜像（~50MB，内置 `podman-remote` 与 `docker-cli`），挂载宿主机 `podman.sock` 或 `docker.sock` 编排租户容器，无需 `--privileged` 也无需嵌套存储：
+
+```sh
+# 1. 构建控制面镜像
+podman build -f images/Containerfile.cloud -t localhost/dsh-cloud:latest .
+
+# 2. Linux Rootless Podman（推荐：保留 pasta 零共享网桥隔离）
+systemctl --user enable --now podman.socket
+mkdir -p "$HOME/.dsh-cloud-data"
+podman run -d --name dsh-cloud --network=host --userns=keep-id --security-opt label=disable \
+  -v "/run/user/$(id -u)/podman/podman.sock:/run/podman/podman.sock" \
+  -v "$HOME/.dsh-cloud-data:/data" \
+  -e DSH_CLOUD_HOST_DATA_DIR="$HOME/.dsh-cloud-data" \
+  -e DSH_CLOUD_IMAGE=localhost/dsh-cloud-guest:latest \
+  localhost/dsh-cloud:latest
+```
+
+Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请参见 [`docs/container-deployment.zh.md`](docs/container-deployment.zh.md) 与 [`deploy/compose.yaml`](deploy/compose.yaml)。
 
 ### 首次登录与管理控制台
 
@@ -139,6 +161,8 @@ go run ./cmd/dsh-cloud \
 | — | `DSH_CLOUD_LLM_PROXY_CONTAINER_HOST` | `host.containers.internal` | 容器内访问宿主机 LLM 代理使用的主机名 |
 | `--public-url` | `DSH_CLOUD_PUBLIC_URL` | `http://127.0.0.1:8090` | 对外公开访问地址（同步传给 DSH `--trusted-host`） |
 | `--data-dir` | `DSH_CLOUD_DATA_DIR` | `~/.dsh-cloud-data` | 持久化目录，存放 `dsh-cloud.sqlite` 与租户 `/home/dsh` 卷 |
+| `--host-data-dir` | `DSH_CLOUD_HOST_DATA_DIR` | `""` | 容器化运行控制面时对应的宿主机数据目录绝对路径（用于翻译 `-v` 挂载源路径） |
+| `--container-network` | `DSH_CLOUD_CONTAINER_NETWORK` | `""` | 可选的兄弟容器共享网络名（启用后跳过回环 `-p`，直接按容器名 `:3080` 连通） |
 | — | `DSH_CLOUD_NODE_ID` | `node-local-1` | 记录在 SQLite 中的逻辑节点标识 |
 | `--driver` | `DSH_CLOUD_DRIVER` | `podman` | 运行时驱动：`podman`、`firecracker` 或 `local` |
 | — | `DSH_CLOUD_PODMAN_BIN` | `podman` | Podman CLI 可执行文件路径或名称 |
@@ -289,4 +313,5 @@ Guest 插件单元测试位于 [`guest-plugin/tests/cloud-guest.spec.ts`](guest-
 ## 延伸阅读
 
 - [`guest-plugin/README.zh.md`](guest-plugin/README.zh.md) — `@deepseek-ai/dsh-cloud-guest` 网关鉴权与 `/_dsh_cloud/status` 探针文档。
+- [`docs/container-deployment.zh.md`](docs/container-deployment.zh.md) — `dsh-cloud` 控制面容器化部署指南（Linux Podman / Docker / macOS 与安全边界）。
 - [`docs/2026-12-21-dsh-cloud-multi-user-orchestration.zh.md`](docs/2026-12-21-dsh-cloud-multi-user-orchestration.zh.md) — 架构设计笔记、备选方案对比与风险分析。

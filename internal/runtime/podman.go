@@ -14,20 +14,39 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
+const guestContainerUID = 1000
+const guestContainerGID = 1000
+
 // PodmanConfig configures the PodmanDriver.
 type PodmanConfig struct {
-	Binary       string
-	Image        string
-	DataDir      string
-	DevRepoMount string // optional read-only host repository path mounted at /opt/dsh for dev
+	Binary           string
+	Image            string
+	DataDir          string
+	HostDataDir      string // optional host path corresponding to DataDir when dsh-cloud runs inside a container
+	ContainerNetwork string // optional shared container network (dials <containerName>:3080 instead of loopback -p)
+	DevRepoMount     string // optional read-only host repository path mounted at /opt/dsh for dev
 }
 
-// PodmanDriver runs unmodified standard `dsh --profile web` inside isolated Podman containers.
+// PodmanDriver runs unmodified standard `dsh --profile web` inside isolated Podman or Docker containers.
 type PodmanDriver struct {
 	cfg PodmanConfig
+
+	// Injectable hooks for deterministic unit tests; zero values fall back to real OS/exec calls.
+	goos     string
+	getuid   func() int
+	getgid   func() int
+	getenv   func(string) string
+	execCmd  func(ctx context.Context, combineStderr bool, name string, args ...string) (string, error)
+	pickPort func() (int, error)
+	chown    func(path string, uid, gid int) error
+
+	probeMu             sync.Mutex
+	remoteRootlessKnown bool
+	remoteRootless      bool
 }
 
 // NewPodmanDriver constructs a Podman-backed RuntimeDriver.
@@ -35,6 +54,11 @@ func NewPodmanDriver(cfg PodmanConfig) *PodmanDriver {
 	if cfg.Binary == "" {
 		cfg.Binary = "podman"
 	}
+	cfg.HostDataDir = strings.TrimSpace(cfg.HostDataDir)
+	if cfg.HostDataDir != "" {
+		cfg.HostDataDir = filepath.Clean(cfg.HostDataDir)
+	}
+	cfg.ContainerNetwork = strings.TrimSpace(cfg.ContainerNetwork)
 	return &PodmanDriver{cfg: cfg}
 }
 
@@ -44,15 +68,24 @@ func (d *PodmanDriver) Name() string { return "podman" }
 // EnsureVolume creates the tenant's persistent /home/dsh directory hierarchy with 0700 permissions.
 func (d *PodmanDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
 	homeDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID, "home")
-	for _, sub := range []string{homeDir, filepath.Join(homeDir, ".dsh"), filepath.Join(homeDir, "workspaces", "default")} {
+	dirs := []string{
+		homeDir,
+		filepath.Join(homeDir, ".dsh"),
+		filepath.Join(homeDir, "workspaces"),
+		filepath.Join(homeDir, "workspaces", "default"),
+	}
+	for _, sub := range dirs {
 		if err := os.MkdirAll(sub, 0o700); err != nil {
 			return "", fmt.Errorf("podman: ensure tenant dir %s: %w", sub, err)
+		}
+		if d.uid() == 0 {
+			_ = d.chownPath(sub, guestContainerUID, guestContainerGID)
 		}
 	}
 	return homeDir, nil
 }
 
-// Start launches an isolated Podman container for spec.TenantID and returns a loopback-only handle.
+// Start launches an isolated Podman or Docker container for spec.TenantID and returns a reachable handle.
 func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHandle, error) {
 	containerName := containerNameForTenant(spec.TenantID)
 	// Clean up any stale exited container with the same deterministic name.
@@ -68,6 +101,10 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 	secretHostFile := filepath.Join(secretDir, "gateway-secret")
 	if err := writeFileNoFollow(secretHostFile, []byte(spec.GatewaySecret+"\n"), 0o600); err != nil {
 		return nil, fmt.Errorf("podman: write secret file: %w", err)
+	}
+	if d.uid() == 0 {
+		_ = d.chownPath(secretDir, guestContainerUID, guestContainerGID)
+		_ = d.chownPath(secretHostFile, guestContainerUID, guestContainerGID)
 	}
 
 	llmDir := filepath.Join(tenantSecretsRoot, "llm")
@@ -87,14 +124,49 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 			_ = os.RemoveAll(secretDir)
 			return nil, fmt.Errorf("podman: write llm patch file: %w", err)
 		}
+		if d.uid() == 0 {
+			_ = d.chownPath(llmDir, guestContainerUID, guestContainerGID)
+			_ = d.chownPath(patchDest, guestContainerUID, guestContainerGID)
+		}
 		llmPatchContainerPath = "/run/dsh-cloud-llm/cloud-llm.patch.yml"
 	} else {
 		_ = os.RemoveAll(llmDir)
 	}
 
-	hostPort, err := pickFreeLoopbackPort()
+	volumeMountSrc, err := d.translateMountPath(spec.VolumePath)
 	if err != nil {
-		return nil, fmt.Errorf("podman: allocate loopback port: %w", err)
+		_ = os.RemoveAll(secretDir)
+		return nil, fmt.Errorf("podman: translate volume path: %w", err)
+	}
+	secretMountSrc, err := d.translateMountPath(secretDir)
+	if err != nil {
+		_ = os.RemoveAll(secretDir)
+		return nil, fmt.Errorf("podman: translate secret dir: %w", err)
+	}
+	llmMountSrc := ""
+	if llmPatchContainerPath != "" {
+		llmMountSrc, err = d.translateMountPath(llmDir)
+		if err != nil {
+			_ = os.RemoveAll(secretDir)
+			return nil, fmt.Errorf("podman: translate llm dir: %w", err)
+		}
+	}
+
+	var addr string
+	var endpointLabel string
+	var hostPort int
+	useSharedNet := d.cfg.ContainerNetwork != ""
+	if useSharedNet {
+		addr = fmt.Sprintf("%s:3080", containerName)
+		endpointLabel = "http://" + addr
+	} else {
+		hostPort, err = d.allocatePort()
+		if err != nil {
+			_ = os.RemoveAll(secretDir)
+			return nil, fmt.Errorf("podman: allocate loopback port: %w", err)
+		}
+		addr = fmt.Sprintf("127.0.0.1:%d", hostPort)
+		endpointLabel = "http://" + addr
 	}
 
 	cpuArg := fmt.Sprintf("%.2f", float64(spec.CPUMilli)/1000.0)
@@ -105,28 +177,41 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 		"--name", containerName,
 		"--label", "dsh.cloud.managed=true",
 		"--label", "dsh.cloud.tenant=" + spec.TenantID,
-		"--label", fmt.Sprintf("dsh.cloud.port=%d", hostPort),
+		"--label", "dsh.cloud.endpoint=" + endpointLabel,
+	}
+	if !useSharedNet {
+		args = append(args, "--label", fmt.Sprintf("dsh.cloud.port=%d", hostPort))
+	}
+
+	args = append(args,
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
 		"--pids-limit=512",
 		"--cpus", cpuArg,
 		"--memory", memArg,
-		"-p", fmt.Sprintf("127.0.0.1:%d:3080", hostPort),
-		"-v", fmt.Sprintf("%s:/home/dsh:rw", spec.VolumePath),
-		"-v", fmt.Sprintf("%s:/run/dsh-cloud:rw", secretDir),
+	)
+	if useSharedNet {
+		args = append(args, "--network", d.cfg.ContainerNetwork)
+	} else {
+		args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:3080", hostPort))
+	}
+
+	args = append(args,
+		"-v", fmt.Sprintf("%s:/home/dsh:rw", volumeMountSrc),
+		"-v", fmt.Sprintf("%s:/run/dsh-cloud:rw", secretMountSrc),
 		"-e", "HOME=/home/dsh",
 		"-e", "DSH_HOME=/home/dsh/.dsh",
 		"-e", "DSH_CLOUD_SECRET_FILE=/run/dsh-cloud/gateway-secret",
 		"-e", "DSH_CLOUD_BIND_PORT=3080",
-		"-e", "DSH_CLOUD_PUBLIC_URL=" + spec.PublicBaseURL,
-		"-e", "DSH_CLOUD_TRUSTED_HOST=" + spec.TrustedAuthority,
-		"-e", "DEEPSEEK_API_KEY=" + spec.LLMVirtualToken,
-		"-e", "DEEPSEEK_BASE_URL=" + spec.LLMProxyBaseURL,
-	}
+		"-e", "DSH_CLOUD_PUBLIC_URL="+spec.PublicBaseURL,
+		"-e", "DSH_CLOUD_TRUSTED_HOST="+spec.TrustedAuthority,
+		"-e", "DEEPSEEK_API_KEY="+spec.LLMVirtualToken,
+		"-e", "DEEPSEEK_BASE_URL="+spec.LLMProxyBaseURL,
+	)
 
 	if llmPatchContainerPath != "" {
 		args = append(args,
-			"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", llmDir),
+			"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", llmMountSrc),
 			"-e", "DSH_CLOUD_LLM_PATCH="+llmPatchContainerPath,
 		)
 	}
@@ -145,19 +230,33 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 		)
 	}
 
-	// Rootless Linux Podman uses isolated pasta user-mode networking (zero shared tenant bridge) + keep-id uid 1000.
-	// `--map-host-loopback,169.254.1.2` maps `host.containers.internal` (169.254.1.2) directly to host loopback
-	// so the host-side LLM proxy stays loopback-only (unlike `--map-gw`, which only maps the default gateway IP).
-	// When using Docker (DSH_CLOUD_PODMAN_BIN=docker), map host.containers.internal via host-gateway and run as the
-	// host UID:GID so bind-mounted 0700 tenant volumes remain writable.
-	if runtime.GOOS == "linux" {
+	// Linux user-mapping and networking configuration:
+	// - Docker: run as non-root host UID:GID (or 1000:1000 when control plane itself runs as uid 0 in a container)
+	//   and map host.containers.internal via host-gateway.
+	// - Rootless Podman (local or remote rootless podman.sock): --userns=keep-id:uid=1000,gid=1000, plus isolated
+	//   pasta networking (--map-host-loopback,169.254.1.2) unless a shared ContainerNetwork is configured.
+	// - Rootful Podman (remote /run/podman/podman.sock or local root): --userns=keep-id and pasta are rootless-only,
+	//   so run as unprivileged 1000:1000. Podman natively populates host.containers.internal on its bridge without
+	//   Docker's --add-host=...:host-gateway (which fails in Podman when host_containers_internal_ip is unset).
+	if d.targetOS() == "linux" {
 		if d.isDocker() {
+			runUID, runGID := d.uid(), d.gid()
+			if runUID == 0 {
+				runUID, runGID = guestContainerUID, guestContainerGID
+			}
 			args = append(args,
-				"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+				"--user", fmt.Sprintf("%d:%d", runUID, runGID),
 				"--add-host=host.containers.internal:host-gateway",
 			)
+		} else if d.isRootlessPodman(ctx) {
+			args = append(args, "--userns=keep-id:uid=1000,gid=1000")
+			if !useSharedNet {
+				args = append(args, "--network=pasta:--map-host-loopback,169.254.1.2")
+			}
 		} else {
-			args = append(args, "--userns=keep-id:uid=1000,gid=1000", "--network=pasta:--map-host-loopback,169.254.1.2")
+			args = append(args,
+				"--user", fmt.Sprintf("%d:%d", guestContainerUID, guestContainerGID),
+			)
 		}
 	}
 
@@ -177,8 +276,7 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 		return nil, fmt.Errorf("podman: run container %s: %w", containerName, err)
 	}
 	runtimeID := strings.TrimSpace(out)
-	addr := fmt.Sprintf("127.0.0.1:%d", hostPort)
-	return newLoopbackHandle(runtimeID, addr), nil
+	return newTCPHandle(runtimeID, addr), nil
 }
 
 // Stop gracefully sends SIGTERM to the tenant's container and removes any residual secret file.
@@ -214,6 +312,82 @@ func (d *PodmanDriver) isDocker() bool {
 	return base == "docker" || base == "docker.exe"
 }
 
+func (d *PodmanDriver) isPodmanRemoteBinary() bool {
+	base := strings.ToLower(filepath.Base(d.cfg.Binary))
+	return base == "podman-remote" || base == "podman-remote.exe"
+}
+
+func (d *PodmanDriver) isRemotePodman() bool {
+	if d.isDocker() {
+		return false
+	}
+	return d.isPodmanRemoteBinary() || strings.TrimSpace(d.env("CONTAINER_HOST")) != ""
+}
+
+func (d *PodmanDriver) isRootlessPodman(ctx context.Context) bool {
+	if !d.isRemotePodman() {
+		return d.uid() != 0
+	}
+	d.probeMu.Lock()
+	if d.remoteRootlessKnown {
+		val := d.remoteRootless
+		d.probeMu.Unlock()
+		return val
+	}
+	d.probeMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := d.runPodmanOutput(probeCtx, "info", "--format", "{{.Host.Security.Rootless}}")
+	if err != nil {
+		return d.uid() != 0
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(out))
+	if trimmed == "true" || trimmed == "false" {
+		val := trimmed == "true"
+		d.probeMu.Lock()
+		d.remoteRootless = val
+		d.remoteRootlessKnown = true
+		d.probeMu.Unlock()
+		return val
+	}
+	return d.uid() != 0
+}
+
+func (d *PodmanDriver) buildCmdArgs(args ...string) []string {
+	if !d.isDocker() && !d.isPodmanRemoteBinary() && strings.TrimSpace(d.env("CONTAINER_HOST")) != "" {
+		if len(args) == 0 || args[0] != "--remote" {
+			out := make([]string, 0, len(args)+1)
+			out = append(out, "--remote")
+			out = append(out, args...)
+			return out
+		}
+	}
+	return args
+}
+
+func (d *PodmanDriver) translateMountPath(localPath string) (string, error) {
+	if d.cfg.HostDataDir == "" {
+		return localPath, nil
+	}
+	if d.cfg.DataDir == "" {
+		return "", fmt.Errorf("DataDir is required when HostDataDir is set")
+	}
+	cleanData := filepath.Clean(d.cfg.DataDir)
+	cleanLocal := filepath.Clean(localPath)
+	rel, err := filepath.Rel(cleanData, cleanLocal)
+	if err != nil {
+		return "", err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes DataDir %q", localPath, d.cfg.DataDir)
+	}
+	if rel == "." {
+		return d.cfg.HostDataDir, nil
+	}
+	return filepath.Join(d.cfg.HostDataDir, rel), nil
+}
+
 // ListManaged discovers running dsh-cloud Podman or Docker containers for startup reconciliation.
 func (d *PodmanDriver) ListManaged(ctx context.Context) ([]ManagedInstance, error) {
 	out, err := d.runPodmanOutput(ctx, "ps", "--filter", "label=dsh.cloud.managed=true", "--format", "json")
@@ -240,14 +414,10 @@ func (d *PodmanDriver) ListManaged(ctx context.Context) ([]ManagedInstance, erro
 			if tenant == "" {
 				continue
 			}
-			endpoint := ""
-			if port := labels["dsh.cloud.port"]; port != "" {
-				endpoint = "http://127.0.0.1:" + port
-			}
 			result = append(result, ManagedInstance{
 				TenantID:  tenant,
 				RuntimeID: row.ID,
-				Endpoint:  endpoint,
+				Endpoint:  endpointFromLabels(labels),
 			})
 		}
 		return result, nil
@@ -259,21 +429,26 @@ func (d *PodmanDriver) ListManaged(ctx context.Context) ([]ManagedInstance, erro
 	result := make([]ManagedInstance, 0, len(rows))
 	for _, row := range rows {
 		tenant := row.Labels["dsh.cloud.tenant"]
-		port := row.Labels["dsh.cloud.port"]
 		if tenant == "" {
 			continue
-		}
-		endpoint := ""
-		if port != "" {
-			endpoint = "http://127.0.0.1:" + port
 		}
 		result = append(result, ManagedInstance{
 			TenantID:  tenant,
 			RuntimeID: row.ID,
-			Endpoint:  endpoint,
+			Endpoint:  endpointFromLabels(row.Labels),
 		})
 	}
 	return result, nil
+}
+
+func endpointFromLabels(labels map[string]string) string {
+	if ep := strings.TrimSpace(labels["dsh.cloud.endpoint"]); ep != "" {
+		return ep
+	}
+	if port := strings.TrimSpace(labels["dsh.cloud.port"]); port != "" {
+		return "http://127.0.0.1:" + port
+	}
+	return ""
 }
 
 func parseDockerLabels(raw string) map[string]string {
@@ -299,20 +474,20 @@ func (d *PodmanDriver) ReadLogs(ctx context.Context, tenantID string, runtimeID 
 	if target == "" {
 		target = containerNameForTenant(tenantID)
 	}
-	cmd := exec.CommandContext(ctx, d.cfg.Binary, "logs", "--timestamps", "--tail", strconv.Itoa(tail), target)
-	out, err := cmd.CombinedOutput()
+	cmdArgs := d.buildCmdArgs("logs", "--timestamps", "--tail", strconv.Itoa(tail), target)
+	out, err := d.invokeCommand(ctx, true, d.cfg.Binary, cmdArgs...)
 	if err != nil {
-		lower := strings.ToLower(string(out) + " " + err.Error())
+		lower := strings.ToLower(out + " " + err.Error())
 		if strings.Contains(lower, "no such container") || strings.Contains(lower, "no container with name or id") {
 			return "", nil
 		}
-		return "", fmt.Errorf("podman: logs %s: %w: %s", target, err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("podman: logs %s: %w: %s", target, err, strings.TrimSpace(out))
 	}
 	const maxLogBytes = 512 * 1024
 	if len(out) > maxLogBytes {
 		out = out[len(out)-maxLogBytes:]
 	}
-	return string(out), nil
+	return out, nil
 }
 
 func (d *PodmanDriver) runPodman(ctx context.Context, args ...string) error {
@@ -321,7 +496,19 @@ func (d *PodmanDriver) runPodman(ctx context.Context, args ...string) error {
 }
 
 func (d *PodmanDriver) runPodmanOutput(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, d.cfg.Binary, args...)
+	cmdArgs := d.buildCmdArgs(args...)
+	return d.invokeCommand(ctx, false, d.cfg.Binary, cmdArgs...)
+}
+
+func (d *PodmanDriver) invokeCommand(ctx context.Context, combineStderr bool, name string, args ...string) (string, error) {
+	if d.execCmd != nil {
+		return d.execCmd(ctx, combineStderr, name, args...)
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	if combineStderr {
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -329,6 +516,48 @@ func (d *PodmanDriver) runPodmanOutput(ctx context.Context, args ...string) (str
 		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.String(), nil
+}
+
+func (d *PodmanDriver) targetOS() string {
+	if d.goos != "" {
+		return d.goos
+	}
+	return runtime.GOOS
+}
+
+func (d *PodmanDriver) uid() int {
+	if d.getuid != nil {
+		return d.getuid()
+	}
+	return os.Getuid()
+}
+
+func (d *PodmanDriver) gid() int {
+	if d.getgid != nil {
+		return d.getgid()
+	}
+	return os.Getgid()
+}
+
+func (d *PodmanDriver) env(key string) string {
+	if d.getenv != nil {
+		return d.getenv(key)
+	}
+	return os.Getenv(key)
+}
+
+func (d *PodmanDriver) allocatePort() (int, error) {
+	if d.pickPort != nil {
+		return d.pickPort()
+	}
+	return pickFreeLoopbackPort()
+}
+
+func (d *PodmanDriver) chownPath(path string, uid, gid int) error {
+	if d.chown != nil {
+		return d.chown(path, uid, gid)
+	}
+	return os.Chown(path, uid, gid)
 }
 
 func containerNameForTenant(tenantID string) string {
@@ -391,6 +620,10 @@ func pickFreeLoopbackPort() (int, error) {
 }
 
 func newLoopbackHandle(runtimeID, addr string) *InstanceHandle {
+	return newTCPHandle(runtimeID, addr)
+}
+
+func newTCPHandle(runtimeID, addr string) *InstanceHandle {
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
 		DialContext:           dialer.DialContext,

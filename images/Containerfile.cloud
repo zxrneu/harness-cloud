@@ -1,0 +1,54 @@
+# Minimal multi-arch OCI image for the dsh-cloud control plane (Host Socket / Sibling Container mode).
+# Runs unmodified dsh-cloud talking to the host Podman (podman.sock) or Docker (docker.sock) engine
+# without requiring --privileged or nested container storage.
+
+ARG GO_IMAGE=golang:1.24-alpine
+ARG ALPINE_IMAGE=alpine:3.21
+
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG GOPROXY=
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN if [ -n "${GOPROXY}" ]; then export GOPROXY="${GOPROXY}"; fi \
+    && go mod download
+
+COPY cmd ./cmd
+COPY internal ./internal
+
+RUN if [ -n "${GOPROXY}" ]; then export GOPROXY="${GOPROXY}"; fi \
+    && CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -ldflags="-s -w" -o /out/dsh-cloud ./cmd/dsh-cloud
+
+FROM ${ALPINE_IMAGE} AS runtime
+
+ARG ALPINE_MIRROR=mirrors.aliyun.com
+
+RUN if [ -n "${ALPINE_MIRROR}" ] && [ -f /etc/apk/repositories ]; then \
+      sed -i "s|dl-cdn.alpinelinux.org|${ALPINE_MIRROR}|g" /etc/apk/repositories; \
+    fi \
+    && apk add --no-cache \
+      ca-certificates \
+      docker-cli \
+      podman-remote \
+      tzdata \
+    && mkdir -p /data \
+    && chmod 0755 /data
+
+COPY --from=builder /out/dsh-cloud /usr/local/bin/dsh-cloud
+COPY images/cloud-entrypoint.sh /usr/local/bin/dsh-cloud-entrypoint
+
+RUN chmod 0755 /usr/local/bin/dsh-cloud /usr/local/bin/dsh-cloud-entrypoint
+
+ENV DSH_CLOUD_LISTEN=0.0.0.0:8090 \
+    DSH_CLOUD_LLM_PROXY_LISTEN=127.0.0.1:18091 \
+    DSH_CLOUD_DATA_DIR=/data
+
+EXPOSE 8090
+VOLUME ["/data"]
+
+ENTRYPOINT ["/usr/local/bin/dsh-cloud-entrypoint"]

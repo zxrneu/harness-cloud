@@ -27,6 +27,8 @@ type Config struct {
 	Driver                string // "podman" or "firecracker"
 	PodmanBinary          string
 	ContainerImage        string
+	HostDataDir           string // optional host path mapped to DataDir when dsh-cloud runs inside a container
+	ContainerNetwork      string // optional shared container network for sibling containers (skips loopback -p)
 	CloudRoot             string // standalone dsh-cloud root containing images/ and guest-plugin/
 	DevRepoMount          string // optional read-only host deepseek-harness repo root for fast local dev
 	AuthSigningSecret     string
@@ -74,6 +76,8 @@ func Default() Config {
 		Driver:                envOr("DSH_CLOUD_DRIVER", "podman"),
 		PodmanBinary:          envOr("DSH_CLOUD_PODMAN_BIN", "podman"),
 		ContainerImage:        envOr("DSH_CLOUD_IMAGE", "localhost/dsh-cloud-guest:latest"),
+		HostDataDir:           strings.TrimSpace(os.Getenv("DSH_CLOUD_HOST_DATA_DIR")),
+		ContainerNetwork:      strings.TrimSpace(os.Getenv("DSH_CLOUD_CONTAINER_NETWORK")),
 		CloudRoot:             os.Getenv("DSH_CLOUD_ROOT"),
 		DevRepoMount:          os.Getenv("DSH_CLOUD_DEV_REPO_MOUNT"),
 		AuthSigningSecret:     os.Getenv("DSH_CLOUD_AUTH_SECRET"),
@@ -119,6 +123,21 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: invalid DataDir: %w", err)
 	}
 	c.DataDir = absData
+
+	c.HostDataDir = strings.TrimSpace(c.HostDataDir)
+	if c.HostDataDir != "" {
+		if !filepath.IsAbs(c.HostDataDir) {
+			return fmt.Errorf("config: HostDataDir %q must be an absolute path", c.HostDataDir)
+		}
+		c.HostDataDir = filepath.Clean(c.HostDataDir)
+	}
+
+	c.ContainerNetwork = strings.TrimSpace(c.ContainerNetwork)
+	if c.ContainerNetwork != "" {
+		if strings.HasPrefix(c.ContainerNetwork, "-") || strings.ContainsAny(c.ContainerNetwork, " \t\r\n") {
+			return fmt.Errorf("config: invalid ContainerNetwork %q (must not start with '-' or contain whitespace)", c.ContainerNetwork)
+		}
+	}
 
 	parsedPublic, err := url.Parse(strings.TrimRight(c.PublicBaseURL, "/"))
 	if err != nil || (parsedPublic.Scheme != "http" && parsedPublic.Scheme != "https") || parsedPublic.Host == "" {

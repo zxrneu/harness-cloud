@@ -21,6 +21,8 @@ type StaticConfigView struct {
 	PublicBaseURL         string `json:"publicBaseUrl"`
 	IsPublicHTTPS         bool   `json:"isPublicHttps"`
 	DataDir               string `json:"dataDir"`
+	HostDataDir           string `json:"hostDataDir"`
+	ContainerNetwork      string `json:"containerNetwork"`
 	PodmanBinary          string `json:"podmanBinary"`
 	CloudRoot             string `json:"cloudRoot"`
 	DevRepoMount          string `json:"devRepoMount"`
@@ -297,6 +299,8 @@ func toStaticConfigView(c config.Config) StaticConfigView {
 		PublicBaseURL:         c.PublicBaseURL,
 		IsPublicHTTPS:         c.IsPublicHTTPS(),
 		DataDir:               c.DataDir,
+		HostDataDir:           c.HostDataDir,
+		ContainerNetwork:      c.ContainerNetwork,
 		PodmanBinary:          c.PodmanBinary,
 		CloudRoot:             c.CloudRoot,
 		DevRepoMount:          c.DevRepoMount,

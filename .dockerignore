@@ -1,0 +1,11 @@
+.git
+.openidea
+bin/
+docs/
+deploy/
+third_party/
+guest-plugin/node_modules/
+internal/admin/frontend/node_modules/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
