@@ -771,3 +771,48 @@ func TestSecurityHardeningSymlinkProbeSSRFAndDeleteNoResurrect(t *testing.T) {
 		t.Fatalf("expected deleted tenant alice to remain deleted, got err=%v", err)
 	}
 }
+
+func TestMaxRunningInstancesAndProbeUpstreamHost(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.MaxRunningInstances = 1
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	drv := &fakeDriver{dataDir: dir}
+	mgr := NewManager(cfg, st, drv, llm, nil)
+	defer mgr.Shutdown(context.Background())
+
+	if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+		t.Fatalf("EnsureRunning alice: %v", err)
+	}
+	if _, err := mgr.EnsureRunning(context.Background(), "bob"); !errors.Is(err, ErrMaxRunningInstancesReached) {
+		t.Fatalf("expected ErrMaxRunningInstancesReached for bob, got %v", err)
+	}
+
+	// probeGuest MUST forward handle.UpstreamHost when set (e.g. CubeProxy 3080-<id>.cube.app).
+	var seenHost string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHost = r.Host
+		_, _ = w.Write([]byte(`{"ready":true,"activeTasks":false}`))
+	}))
+	defer srv.Close()
+	gs, err := probeGuest(context.Background(), &runtime.InstanceHandle{
+		Endpoint:     srv.URL,
+		UpstreamHost: "3080-sb999.cube.app",
+		Transport:    srv.Client().Transport,
+	}, "secret-value")
+	if err != nil || !gs.Ready {
+		t.Fatalf("probeGuest with UpstreamHost failed: gs=%+v err=%v", gs, err)
+	}
+	if seenHost != "3080-sb999.cube.app" {
+		t.Fatalf("expected Host 3080-sb999.cube.app, got %q", seenHost)
+	}
+}

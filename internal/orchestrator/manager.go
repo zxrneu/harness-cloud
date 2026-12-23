@@ -78,6 +78,9 @@ var ErrActiveTasksBlockStop = errors.New("tenant instance has active tasks; pass
 // ErrTenantDeleted indicates an in-flight wake was aborted because the tenant was deleted.
 var ErrTenantDeleted = errors.New("tenant was deleted")
 
+// ErrMaxRunningInstancesReached indicates the node's configured concurrency limit prevents another boot.
+var ErrMaxRunningInstancesReached = errors.New("maximum running instances limit reached; retry later")
+
 type bootFlight struct {
 	done chan struct{}
 	inst *ActiveInstance
@@ -164,6 +167,11 @@ func (m *Manager) UpdateConfig(next config.Config) {
 	}
 }
 
+// Driver returns the active runtime driver (may be nil in unit tests).
+func (m *Manager) Driver() runtime.RuntimeDriver {
+	return m.driver
+}
+
 // RunningCount returns the number of currently running tenant instances.
 func (m *Manager) RunningCount() int {
 	m.mu.Lock()
@@ -229,6 +237,8 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 		return nil, err
 	}
 
+	maxRunning := m.config().MaxRunningInstances
+
 	m.mu.Lock()
 	for {
 		if m.shuttingDown {
@@ -282,6 +292,12 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
+	}
+
+	if maxRunning > 0 && len(m.active)+len(m.booting) >= maxRunning {
+		current := len(m.active) + len(m.booting)
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w (%d/%d)", ErrMaxRunningInstancesReached, current, maxRunning)
 	}
 
 	delete(m.lastError, tenantID)
@@ -392,8 +408,9 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 		LLMVirtualToken:  virtualToken,
 		LLMProxyBaseURL:  llmProxyURL,
 		LLMPatchFile:     llmPatchFile,
-		Network:          runtime.DefaultNetworkPolicy(llmPort, cfg.OutboundHTTPProxy),
+		Network:           runtime.DefaultNetworkPolicy(llmPort, cfg.OutboundHTTPProxy),
 		ContainerImage:    cfg.ContainerImage,
+		CubeTemplateID:    cfg.CubeSandboxTemplateID,
 		CPUMilli:          cfg.DefaultCPUMilli,
 		MemoryBytes:       cfg.DefaultMemoryBytes,
 		NodeMaxOldSpaceMB: runtime.ComputeNodeMaxOldSpaceMB(cfg.DefaultMemoryBytes, cfg.NodeMaxOldSpacePercent),
@@ -458,10 +475,12 @@ func probeGuest(ctx context.Context, handle *runtime.InstanceHandle, secret stri
 	if err != nil {
 		return GuestStatus{}, err
 	}
-	// Always present a loopback Host header so DSH web's Host/Origin guard accepts internal
-	// status probes even when handle.Endpoint uses a shared-network container hostname (e.g.
-	// http://dsh-cloud-<tenant>:3080) or vsock endpoint.
-	if port := req.URL.Port(); port != "" {
+	// When the driver specifies an explicit UpstreamHost (e.g. CubeProxy's 3080-<id>.cube.app),
+	// present that Host so the proxy routes to the right sandbox and port; otherwise present a
+	// loopback Host header so DSH web's Host/Origin guard accepts internal status probes.
+	if handle.UpstreamHost != "" {
+		req.Host = handle.UpstreamHost
+	} else if port := req.URL.Port(); port != "" {
 		req.Host = "127.0.0.1:" + port
 	} else {
 		req.Host = "127.0.0.1"
@@ -977,13 +996,17 @@ func (m *Manager) resolveLLMProxyHost() string {
 
 func (m *Manager) resolveLLMProxyHostWith(cfg config.Config) string {
 	host := strings.TrimSpace(cfg.LLMProxyContainerHost)
-	if m.driver != nil && m.driver.Name() == "local" && (host == "" || host == config.DefaultLLMProxyContainerHost) {
+	if m.driver != nil && (m.driver.Name() == "local" || m.driver.Name() == "cubesandbox") && (host == "" || host == config.DefaultLLMProxyContainerHost) {
 		if listenHost, _, err := net.SplitHostPort(cfg.LLMProxyListenAddr); err == nil {
 			if listenHost != "" && listenHost != "0.0.0.0" && listenHost != "::" {
-				return listenHost
+				if m.driver.Name() == "local" || (listenHost != "127.0.0.1" && listenHost != "localhost") {
+					return listenHost
+				}
 			}
 		}
-		return "127.0.0.1"
+		if m.driver.Name() == "local" {
+			return "127.0.0.1"
+		}
 	}
 	if host == "" {
 		return config.DefaultLLMProxyContainerHost

@@ -20,6 +20,7 @@ import (
 	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
 	"github.com/deepseek-ai/dsh-cloud/internal/portal"
 	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
+	"github.com/deepseek-ai/dsh-cloud/internal/runtime/cubesandbox"
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
@@ -31,8 +32,12 @@ func main() {
 	flag.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Persistent directory for SQLite control-plane DB and tenant /home/dsh volumes")
 	flag.StringVar(&cfg.HostDataDir, "host-data-dir", cfg.HostDataDir, "Optional host path mapped to --data-dir when dsh-cloud runs inside a container via host socket")
 	flag.StringVar(&cfg.ContainerNetwork, "container-network", cfg.ContainerNetwork, "Optional shared container network for sibling tenant containers (direct container DNS instead of loopback -p)")
-	flag.StringVar(&cfg.Driver, "driver", cfg.Driver, "Runtime driver: podman, firecracker, or local")
+	flag.StringVar(&cfg.Driver, "driver", cfg.Driver, "Runtime driver: podman, firecracker, cubesandbox, or local")
 	flag.StringVar(&cfg.ContainerImage, "image", cfg.ContainerImage, "OCI container image running standard dsh --profile web")
+	flag.StringVar(&cfg.CubeSandboxAPIURL, "cube-api-url", cfg.CubeSandboxAPIURL, "CubeSandbox CubeAPI base URL (e.g. http://192.168.110.20:13000)")
+	flag.StringVar(&cfg.CubeSandboxProxyURL, "cube-proxy-url", cfg.CubeSandboxProxyURL, "CubeSandbox CubeProxy base URL (e.g. http://192.168.110.20:18080)")
+	flag.StringVar(&cfg.CubeSandboxTemplateID, "cube-template-id", cfg.CubeSandboxTemplateID, "CubeSandbox template ID for tenant dsh MicroVMs")
+	flag.IntVar(&cfg.MaxRunningInstances, "max-running-instances", cfg.MaxRunningInstances, "Optional global cap on concurrent running/booting tenant instances (0 = unlimited)")
 	flag.StringVar(&cfg.CloudRoot, "cloud-root", cfg.CloudRoot, "Standalone dsh-cloud root containing images/ and guest-plugin/")
 	flag.StringVar(&cfg.DevRepoMount, "dev-repo-mount", cfg.DevRepoMount, "Optional read-only host deepseek-harness repository mount for local development")
 	flag.DurationVar(&cfg.IdleTimeout, "idle-timeout", cfg.IdleTimeout, "Idle duration before scale-to-zero")
@@ -80,6 +85,7 @@ func main() {
 	}
 
 	var driver runtime.RuntimeDriver
+	var cubeDriver *cubesandbox.Driver
 	switch effective.Driver {
 	case "podman":
 		driver = runtime.NewPodmanDriver(runtime.PodmanConfig{
@@ -98,6 +104,24 @@ func main() {
 			JailerBinary:        effective.FirecrackerJailerPath,
 			EnableSnapshotState: effective.FirecrackerEnableSnap,
 		})
+	case "cubesandbox":
+		var cubeErr error
+		cubeDriver, cubeErr = cubesandbox.NewDriver(cubesandbox.Config{
+			APIURL:     effective.CubeSandboxAPIURL,
+			ProxyURL:   effective.CubeSandboxProxyURL,
+			APIKey:     effective.CubeSandboxAPIKey,
+			TemplateID: effective.CubeSandboxTemplateID,
+			Domain:     effective.CubeSandboxDomain,
+			CACertPath: effective.CubeSandboxCACertPath,
+			Timeout:    effective.CubeSandboxTimeout,
+			DataDir:    effective.DataDir,
+			NodeID:     effective.NodeID,
+		})
+		if cubeErr != nil {
+			logger.Error("failed to initialize cubesandbox driver", "error", cubeErr)
+			os.Exit(1)
+		}
+		driver = cubeDriver
 	case "local":
 		cloudRoot := effective.CloudRoot
 		if cloudRoot == "" {
@@ -151,6 +175,9 @@ func main() {
 
 	runtimeCfg.Subscribe(func(oldCfg, newCfg config.Config) {
 		manager.UpdateConfig(newCfg)
+		if cubeDriver != nil && oldCfg.CubeSandboxTemplateID != newCfg.CubeSandboxTemplateID {
+			cubeDriver.SetDefaultTemplateID(newCfg.CubeSandboxTemplateID)
+		}
 		proxy.SetWakeHoldTimeout(newCfg.WakeHoldTimeout)
 		portalHandler.SetMaxImportBytes(newCfg.MaxImportArchiveBytes)
 		authenticator.UpdateDynamicAuth(newCfg.AllowSelfRegistration, newCfg.SessionTTL, newCfg.RememberSessionTTL, newCfg.OIDCIssuer, newCfg.OIDCJWKSURL)

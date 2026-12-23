@@ -75,3 +75,69 @@ func TestValidateHostDataDirAndContainerNetwork(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateCubeSandboxAndMaxRunningInstances(t *testing.T) {
+	t.Run("accepts valid cubesandbox config", func(t *testing.T) {
+		cfg := Default()
+		cfg.DataDir = t.TempDir()
+		cfg.Driver = "cubesandbox"
+		cfg.CubeSandboxAPIURL = "http://192.168.110.20:13000/"
+		cfg.CubeSandboxProxyURL = "http://192.168.110.20:18080/"
+		cfg.CubeSandboxTemplateID = "tpl-test-123"
+		cfg.MaxRunningInstances = 8
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.CubeSandboxAPIURL != "http://192.168.110.20:13000" || cfg.CubeSandboxProxyURL != "http://192.168.110.20:18080" {
+			t.Fatalf("expected trimmed trailing slashes, got api=%q proxy=%q", cfg.CubeSandboxAPIURL, cfg.CubeSandboxProxyURL)
+		}
+	})
+
+	t.Run("rejects cubesandbox missing required fields", func(t *testing.T) {
+		cfg := Default()
+		cfg.DataDir = t.TempDir()
+		cfg.Driver = "cubesandbox"
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "CubeSandboxAPIURL") {
+			t.Fatalf("expected CubeSandboxAPIURL error, got %v", err)
+		}
+		cfg.CubeSandboxAPIURL = "http://192.168.110.20:13000"
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "CubeSandboxProxyURL") {
+			t.Fatalf("expected CubeSandboxProxyURL error, got %v", err)
+		}
+		cfg.CubeSandboxProxyURL = "http://192.168.110.20:18080"
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "CubeSandboxTemplateID") {
+			t.Fatalf("expected CubeSandboxTemplateID error, got %v", err)
+		}
+	})
+
+	t.Run("rejects negative MaxRunningInstances and validates dynamic override", func(t *testing.T) {
+		cfg := Default()
+		cfg.DataDir = t.TempDir()
+		cfg.MaxRunningInstances = -1
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected error for negative MaxRunningInstances")
+		}
+
+		base := Default()
+		base.DataDir = t.TempDir()
+		base.Driver = "cubesandbox"
+		base.CubeSandboxAPIURL = "http://192.168.110.20:13000"
+		base.CubeSandboxProxyURL = "http://192.168.110.20:18080"
+		base.CubeSandboxTemplateID = "tpl-v1"
+		if err := base.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		lim := 10
+		tpl := "tpl-v2"
+		_, merged, err := MergeAndValidate(base, DynamicOverrides{
+			MaxRunningInstances:   &lim,
+			CubeSandboxTemplateID: &tpl,
+		})
+		if err != nil {
+			t.Fatalf("MergeAndValidate: %v", err)
+		}
+		if merged.MaxRunningInstances != 10 || merged.CubeSandboxTemplateID != "tpl-v2" {
+			t.Fatalf("unexpected merged config: max=%d tpl=%q", merged.MaxRunningInstances, merged.CubeSandboxTemplateID)
+		}
+	})
+}

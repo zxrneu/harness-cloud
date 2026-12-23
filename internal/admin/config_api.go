@@ -30,6 +30,12 @@ type StaticConfigView struct {
 	FirecrackerRootfsPath string `json:"firecrackerRootfsPath"`
 	FirecrackerJailerPath string `json:"firecrackerJailerPath"`
 	FirecrackerEnableSnap bool   `json:"firecrackerEnableSnap"`
+	CubeSandboxAPIURL     string `json:"cubeSandboxApiUrl"`
+	CubeSandboxProxyURL   string `json:"cubeSandboxProxyUrl"`
+	CubeSandboxDomain     string `json:"cubeSandboxDomain"`
+	CubeSandboxCACertPath string `json:"cubeSandboxCaCertPath"`
+	CubeSandboxTimeout    string `json:"cubeSandboxTimeout"`
+	HasCubeSandboxAPIKey  bool   `json:"hasCubeSandboxApiKey"`
 	AdminUsername         string `json:"adminUsername"`
 	HasAdminPassword      bool   `json:"hasAdminPassword"`
 	HasAdminToken         bool   `json:"hasAdminToken"`
@@ -50,9 +56,11 @@ type DynamicConfigView struct {
 	NodeMaxOldSpacePercent      int    `json:"nodeMaxOldSpacePercent"`
 	DefaultDiskQuotaBytes       int64  `json:"defaultDiskQuotaBytes"`
 	DefaultLLMTokenQuota        int64  `json:"defaultLlmTokenQuota"`
+	MaxRunningInstances         int    `json:"maxRunningInstances"`
 	MaxImportArchiveBytes       int64  `json:"maxImportArchiveBytes"`
 	OutboundHTTPProxy           string `json:"outboundHttpProxy"`
 	ContainerImage              string `json:"containerImage"`
+	CubeSandboxTemplateID       string `json:"cubeSandboxTemplateId"`
 	LLMProxyContainerHost       string `json:"llmProxyContainerHost"`
 	AllowSelfRegistration       bool   `json:"allowSelfRegistration"`
 	SessionTTL                  string `json:"sessionTtl"`
@@ -310,6 +318,12 @@ func toStaticConfigView(c config.Config) StaticConfigView {
 		FirecrackerRootfsPath: c.FirecrackerRootfsPath,
 		FirecrackerJailerPath: c.FirecrackerJailerPath,
 		FirecrackerEnableSnap: c.FirecrackerEnableSnap,
+		CubeSandboxAPIURL:     c.CubeSandboxAPIURL,
+		CubeSandboxProxyURL:   c.CubeSandboxProxyURL,
+		CubeSandboxDomain:     c.CubeSandboxDomain,
+		CubeSandboxCACertPath: c.CubeSandboxCACertPath,
+		CubeSandboxTimeout:    config.FormatDuration(c.CubeSandboxTimeout),
+		HasCubeSandboxAPIKey:  c.CubeSandboxAPIKey != "",
 		AdminUsername:         c.AdminUsername,
 		HasAdminPassword:      c.AdminPassword != "",
 		HasAdminToken:         c.AdminToken != "",
@@ -331,9 +345,11 @@ func toDynamicConfigView(c config.Config) DynamicConfigView {
 		NodeMaxOldSpacePercent:      c.NodeMaxOldSpacePercent,
 		DefaultDiskQuotaBytes:       c.DefaultDiskQuotaBytes,
 		DefaultLLMTokenQuota:        c.DefaultLLMTokenQuota,
+		MaxRunningInstances:         c.MaxRunningInstances,
 		MaxImportArchiveBytes:       c.MaxImportArchiveBytes,
 		OutboundHTTPProxy:           c.OutboundHTTPProxy,
 		ContainerImage:              c.ContainerImage,
+		CubeSandboxTemplateID:       c.CubeSandboxTemplateID,
 		LLMProxyContainerHost:       c.LLMProxyContainerHost,
 		AllowSelfRegistration:       c.AllowSelfRegistration,
 		SessionTTL:                  config.FormatDuration(c.SessionTTL),
@@ -461,6 +477,12 @@ func applyRawOverride(dst *config.DynamicOverrides, key string, raw []byte) erro
 			return fmt.Errorf("defaultLlmTokenQuota must be an integer")
 		}
 		dst.DefaultLLMTokenQuota = &v
+	case "maxRunningInstances":
+		var v int
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("maxRunningInstances must be an integer")
+		}
+		dst.MaxRunningInstances = &v
 	case "maxImportArchiveBytes":
 		var v int64
 		if err := json.Unmarshal(raw, &v); err != nil {
@@ -479,6 +501,12 @@ func applyRawOverride(dst *config.DynamicOverrides, key string, raw []byte) erro
 			return fmt.Errorf("containerImage must be a string")
 		}
 		dst.ContainerImage = &v
+	case "cubeSandboxTemplateId":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("cubeSandboxTemplateId must be a string")
+		}
+		dst.CubeSandboxTemplateID = &v
 	case "llmProxyContainerHost":
 		var v string
 		if err := json.Unmarshal(raw, &v); err != nil {

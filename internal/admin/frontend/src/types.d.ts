@@ -24,9 +24,11 @@ export type DynamicFieldKey =
   | 'nodeMaxOldSpacePercent'
   | 'defaultDiskQuotaBytes'
   | 'defaultLlmTokenQuota'
+  | 'maxRunningInstances'
   | 'maxImportArchiveBytes'
   | 'outboundHttpProxy'
   | 'containerImage'
+  | 'cubeSandboxTemplateId'
   | 'llmProxyContainerHost'
   | 'allowSelfRegistration'
   | 'sessionTtl'
@@ -53,6 +55,12 @@ export interface StaticConfigView {
   firecrackerRootfsPath: string;
   firecrackerJailerPath: string;
   firecrackerEnableSnap: boolean;
+  cubeSandboxApiUrl: string;
+  cubeSandboxProxyUrl: string;
+  cubeSandboxDomain: string;
+  cubeSandboxCaCertPath: string;
+  cubeSandboxTimeout: string;
+  hasCubeSandboxApiKey: boolean;
   adminUsername: string;
   hasAdminPassword: boolean;
   hasAdminToken: boolean;
@@ -72,9 +80,11 @@ export interface DynamicConfigView {
   nodeMaxOldSpacePercent: number;
   defaultDiskQuotaBytes: number;
   defaultLlmTokenQuota: number;
+  maxRunningInstances: number;
   maxImportArchiveBytes: number;
   outboundHttpProxy: string;
   containerImage: string;
+  cubeSandboxTemplateId: string;
   llmProxyContainerHost: string;
   allowSelfRegistration: boolean;
   sessionTtl: string;
@@ -105,6 +115,7 @@ export type FieldKind =
   | 'bytes'
   | 'percent'
   | 'tokens'
+  | 'count'
   | 'bool'
   | 'secret'
   | 'url_optional'

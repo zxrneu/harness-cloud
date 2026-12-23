@@ -31,11 +31,13 @@ type DynamicOverrides struct {
 	DefaultMemoryBytes     *int64  `json:"defaultMemoryBytes,omitempty"`
 	NodeMaxOldSpacePercent *int    `json:"nodeMaxOldSpacePercent,omitempty"`
 	DefaultDiskQuotaBytes  *int64  `json:"defaultDiskQuotaBytes,omitempty"`
-	DefaultLLMTokenQuota  *int64  `json:"defaultLlmTokenQuota,omitempty"`
-	MaxImportArchiveBytes *int64  `json:"maxImportArchiveBytes,omitempty"`
-	OutboundHTTPProxy     *string `json:"outboundHttpProxy,omitempty"`
-	ContainerImage        *string `json:"containerImage,omitempty"`
-	LLMProxyContainerHost *string `json:"llmProxyContainerHost,omitempty"`
+	DefaultLLMTokenQuota   *int64  `json:"defaultLlmTokenQuota,omitempty"`
+	MaxRunningInstances    *int    `json:"maxRunningInstances,omitempty"`
+	MaxImportArchiveBytes  *int64  `json:"maxImportArchiveBytes,omitempty"`
+	OutboundHTTPProxy      *string `json:"outboundHttpProxy,omitempty"`
+	ContainerImage         *string `json:"containerImage,omitempty"`
+	CubeSandboxTemplateID  *string `json:"cubeSandboxTemplateId,omitempty"`
+	LLMProxyContainerHost  *string `json:"llmProxyContainerHost,omitempty"`
 	AllowSelfRegistration *bool   `json:"allowSelfRegistration,omitempty"`
 	SessionTTL            *string `json:"sessionTtl,omitempty"`
 	RememberSessionTTL    *string `json:"rememberSessionTtl,omitempty"`
@@ -348,6 +350,12 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		}
 		merged.DefaultLLMTokenQuota = *norm.DefaultLLMTokenQuota
 	}
+	if norm.MaxRunningInstances != nil {
+		if *norm.MaxRunningInstances < 0 || *norm.MaxRunningInstances > 10000 {
+			return DynamicOverrides{}, Config{}, errors.New("maxRunningInstances must be between 0 (unlimited) and 10000")
+		}
+		merged.MaxRunningInstances = *norm.MaxRunningInstances
+	}
 	if norm.MaxImportArchiveBytes != nil {
 		const minImport = 1 * 1024 * 1024
 		if *norm.MaxImportArchiveBytes < minImport {
@@ -374,6 +382,17 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		}
 		*norm.ContainerImage = v
 		merged.ContainerImage = v
+	}
+	if norm.CubeSandboxTemplateID != nil {
+		v := strings.TrimSpace(*norm.CubeSandboxTemplateID)
+		if strings.HasPrefix(v, "-") || strings.ContainsAny(v, " \t\r\n") {
+			return DynamicOverrides{}, Config{}, errors.New("cubeSandboxTemplateId must not start with '-' or contain whitespace")
+		}
+		if merged.Driver == "cubesandbox" && v == "" {
+			return DynamicOverrides{}, Config{}, errors.New("cubeSandboxTemplateId must be non-empty when using cubesandbox driver")
+		}
+		*norm.CubeSandboxTemplateID = v
+		merged.CubeSandboxTemplateID = v
 	}
 	if norm.LLMProxyContainerHost != nil {
 		v := strings.TrimSpace(*norm.LLMProxyContainerHost)
@@ -457,11 +476,13 @@ func (o DynamicOverrides) OverriddenMap() map[string]bool {
 		"defaultMemoryBytes":     o.DefaultMemoryBytes != nil,
 		"nodeMaxOldSpacePercent": o.NodeMaxOldSpacePercent != nil,
 		"defaultDiskQuotaBytes":  o.DefaultDiskQuotaBytes != nil,
-		"defaultLlmTokenQuota":  o.DefaultLLMTokenQuota != nil,
-		"maxImportArchiveBytes": o.MaxImportArchiveBytes != nil,
-		"outboundHttpProxy":     o.OutboundHTTPProxy != nil,
-		"containerImage":        o.ContainerImage != nil,
-		"llmProxyContainerHost": o.LLMProxyContainerHost != nil,
+		"defaultLlmTokenQuota":   o.DefaultLLMTokenQuota != nil,
+		"maxRunningInstances":    o.MaxRunningInstances != nil,
+		"maxImportArchiveBytes":  o.MaxImportArchiveBytes != nil,
+		"outboundHttpProxy":      o.OutboundHTTPProxy != nil,
+		"containerImage":         o.ContainerImage != nil,
+		"cubeSandboxTemplateId":  o.CubeSandboxTemplateID != nil,
+		"llmProxyContainerHost":  o.LLMProxyContainerHost != nil,
 		"allowSelfRegistration": o.AllowSelfRegistration != nil,
 		"sessionTtl":            o.SessionTTL != nil,
 		"rememberSessionTtl":    o.RememberSessionTTL != nil,
@@ -497,11 +518,13 @@ func (o DynamicOverrides) Clone() DynamicOverrides {
 		DefaultMemoryBytes:     cloneInt64Ptr(o.DefaultMemoryBytes),
 		NodeMaxOldSpacePercent: cloneIntPtr(o.NodeMaxOldSpacePercent),
 		DefaultDiskQuotaBytes:  cloneInt64Ptr(o.DefaultDiskQuotaBytes),
-		DefaultLLMTokenQuota:  cloneInt64Ptr(o.DefaultLLMTokenQuota),
-		MaxImportArchiveBytes: cloneInt64Ptr(o.MaxImportArchiveBytes),
-		OutboundHTTPProxy:     cloneStrPtr(o.OutboundHTTPProxy),
-		ContainerImage:        cloneStrPtr(o.ContainerImage),
-		LLMProxyContainerHost: cloneStrPtr(o.LLMProxyContainerHost),
+		DefaultLLMTokenQuota:   cloneInt64Ptr(o.DefaultLLMTokenQuota),
+		MaxRunningInstances:    cloneIntPtr(o.MaxRunningInstances),
+		MaxImportArchiveBytes:  cloneInt64Ptr(o.MaxImportArchiveBytes),
+		OutboundHTTPProxy:      cloneStrPtr(o.OutboundHTTPProxy),
+		ContainerImage:         cloneStrPtr(o.ContainerImage),
+		CubeSandboxTemplateID:  cloneStrPtr(o.CubeSandboxTemplateID),
+		LLMProxyContainerHost:  cloneStrPtr(o.LLMProxyContainerHost),
 		AllowSelfRegistration: cloneBoolPtr(o.AllowSelfRegistration),
 		SessionTTL:            cloneStrPtr(o.SessionTTL),
 		RememberSessionTTL:    cloneStrPtr(o.RememberSessionTTL),
@@ -540,12 +563,16 @@ func (o *DynamicOverrides) ClearField(name string) bool {
 		o.DefaultDiskQuotaBytes = nil
 	case "defaultLlmTokenQuota":
 		o.DefaultLLMTokenQuota = nil
+	case "maxRunningInstances":
+		o.MaxRunningInstances = nil
 	case "maxImportArchiveBytes":
 		o.MaxImportArchiveBytes = nil
 	case "outboundHttpProxy":
 		o.OutboundHTTPProxy = nil
 	case "containerImage":
 		o.ContainerImage = nil
+	case "cubeSandboxTemplateId":
+		o.CubeSandboxTemplateID = nil
 	case "llmProxyContainerHost":
 		o.LLMProxyContainerHost = nil
 	case "allowSelfRegistration":

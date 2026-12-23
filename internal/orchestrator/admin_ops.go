@@ -354,7 +354,11 @@ func (m *Manager) DeleteTenant(ctx context.Context, tenantID string, force bool,
 		m.logger.Warn("delete-tenant: cleanup runtime-secrets failed", "tenant", tenantID, "error", err)
 	}
 	if deleteVolume {
-		if err := removeContainedSubdir(filepath.Join(cfg.DataDir, "tenants"), tenantID); err != nil {
+		if deleter, ok := m.driver.(runtime.VolumeDeleter); ok {
+			if err := deleter.DeleteVolume(ctx, tenantID); err != nil {
+				return fmt.Errorf("orchestrator: delete driver volume %s: %w", tenantID, err)
+			}
+		} else if err := removeContainedSubdir(filepath.Join(cfg.DataDir, "tenants"), tenantID); err != nil {
 			return fmt.Errorf("orchestrator: remove tenant volume %s: %w", tenantID, err)
 		}
 	}
@@ -377,6 +381,18 @@ func (m *Manager) ComputeDiskUsage(ctx context.Context, tenantID string) (DiskUs
 		VolumePath: rec.VolumePath,
 		QuotaBytes: rec.DiskQuotaBytes,
 		ComputedAt: time.Now().UTC(),
+	}
+
+	if reader, ok := m.driver.(runtime.DiskUsageReader); ok {
+		usage, uErr := reader.ComputeDiskUsage(ctx, tenantID)
+		if uErr != nil {
+			return DiskUsageView{}, fmt.Errorf("orchestrator: compute driver disk usage: %w", uErr)
+		}
+		out.Exists = usage.Exists
+		out.UsedBytes = usage.UsedBytes
+		out.FileCount = usage.FileCount
+		out.ComputedAt = time.Now().UTC()
+		return out, nil
 	}
 
 	info, statErr := os.Lstat(rec.VolumePath)
@@ -470,6 +486,10 @@ func (m *Manager) ReadInstanceLogs(ctx context.Context, tenantID string, tail in
 
 	if driverName == "podman" && view.State != store.StateRunning {
 		out.Message = "实例当前未运行（Podman 容器停止后会自动移除），启动实例后可查看实时日志。"
+		return out, nil
+	}
+	if driverName == "cubesandbox" && view.State != store.StateRunning {
+		out.Message = "实例当前已休眠（CubeSandbox 暂停状态），启动实例后可查看实时日志。"
 		return out, nil
 	}
 

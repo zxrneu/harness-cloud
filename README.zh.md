@@ -8,6 +8,7 @@
 
 - **Phase 1 — Podman（`--driver podman`）**：非特权每租户容器，具备 cgroup 资源配额与容器内 `dsh-sandbox-local`（`Landlock`）二次沙箱。
 - **Phase 2 — Firecracker MicroVM（`--driver firecracker`）**：面向 Linux KVM 宿主机的轻量虚拟机，使用只读 `ext4` rootfs、每租户稀疏 `ext4` `/home/dsh`、`virtio-vsock` 入口通道与 `nftables` TAP 出口隔离（`bwrap` + `Landlock`）。
+- **CubeSandbox MicroVM（`--driver cubesandbox`）**：通过纯 Go 直连 E2B 兼容 CubeAPI 与 CubeProxy/`envd` 托管远程 KVM MicroVM，支持同机与跨机部署、`cubecow` 停 `dsh` + `Pause/Resume` 持久化、TTL 自动续期、远程 `$DSH_HOME` 导出/导入与在线日志/磁盘用量统计（详见 [`docs/cubesandbox-driver.zh.md`](docs/cubesandbox-driver.zh.md)）。
 - **本地开发模式（`--driver local`）**：以每租户独立宿主机 Node.js 子进程运行标准 `dsh --profile web`，方便在 macOS 或 Linux 上免构建镜像快速迭代。
 
 每个租户独占一份持久化 `/home/dsh` 卷，统一存放 `/home/dsh/.dsh`（即 `$DSH_HOME`）、已安装插件与 `/home/dsh/workspaces/*`，与标准 DeepSeek Harness 桌面端保持数据格式与体验的 100% 兼容。
@@ -203,7 +204,20 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 | — | `DSH_CLOUD_NODE_MAX_OLD_SPACE_PERCENT` | `50` | 按默认内存上限计算传给 `dsh web` 的 Node `--max-old-space-size` 占比（`10`–`90`，下限 `256 MiB`，`0` 表示交由 Node 自动） |
 | — | `DSH_CLOUD_DISK_QUOTA_BYTES` | `21474836480` | 默认每租户磁盘配额（20 GiB） |
 | — | `DSH_CLOUD_LLM_TOKEN_QUOTA` | `0` | 默认每租户累计 LLM Token 配额（`0` 表示不限制） |
+| `--max-running-instances` | `DSH_CLOUD_MAX_RUNNING_INSTANCES` | `0` | 全局最大并发运行/启动中租户数上限（`0` 表示不限制，支持 `/admin` 动态热更新） |
 | — | `DSH_CLOUD_MAX_IMPORT_BYTES` | `536870912` | `$DSH_HOME` 导入 `.tar.gz` 最大体积（512 MiB） |
+
+### CubeSandbox（`--driver cubesandbox`）
+
+| CLI 参数 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `--cube-api-url` | `DSH_CLOUD_CUBE_API_URL` | `""` | CubeAPI 地址（如 `http://192.168.110.20:13000`） |
+| `--cube-proxy-url` | `DSH_CLOUD_CUBE_PROXY_URL` | `""` | CubeProxy 地址（如 `http://192.168.110.20:18080` 或 `https://192.168.110.20:443`） |
+| — | `DSH_CLOUD_CUBE_API_KEY` | `e2b_000000` | CubeAPI Key（节点未开鉴权用默认非空值即可） |
+| `--cube-template-id` | `DSH_CLOUD_CUBE_TEMPLATE_ID` | `""` | DSH CubeSandbox 模板 ID（支持 `/admin` 动态热更新） |
+| — | `DSH_CLOUD_CUBE_DOMAIN` | `cube.app` | CubeProxy 域名后缀 |
+| — | `DSH_CLOUD_CUBE_CA_CERT` | `""` | 可选自签 CA 证书路径（HTTPS CubeProxy 使用） |
+| — | `DSH_CLOUD_CUBE_TIMEOUT` | `30m` | 单次创建/续期的沙箱 TTL（运行期按 1/3 周期自动续期） |
 
 ### Firecracker（Phase 2）
 

@@ -1,6 +1,6 @@
-# `dsh-cloud` 三种运行时驱动（`--driver`）实现原理与术语手册
+# `dsh-cloud` 运行时驱动（`--driver`）实现原理与术语手册
 
-本文档系统阐述 `dsh-cloud` 三种运行时驱动——**`local`**、**`podman`** 与 **`firecracker`** 的**底层实现原理**、**安全隔离机制**、**配置与选型**，并在文末附带完整的**基础技术词条速查**，方便开发、运维与新成员快速理解整体设计。
+本文档系统阐述 `dsh-cloud` 现有运行时驱动——**`local`**、**`podman`**、**`firecracker`** 与 **`cubesandbox`**（详见 [cubesandbox-driver.zh.md](cubesandbox-driver.zh.md)）的**底层实现原理**、**安全隔离机制**、**配置与选型**，并在文末附带完整的**基础技术词条速查**，方便开发、运维与新成员快速理解整体设计。
 
 ---
 
@@ -314,7 +314,8 @@ Firecracker 不使用冗长的命令行参数，而是先以 `--api-sock <api.so
   └─► --driver podman（Rootless Podman + pasta 网络 + cgroups + Landlock）
 
 公有云生产 / 不可信多租户 / 强隔离与硬磁盘配额
-  └─► --driver firecracker（Linux KVM + 只读 rootfs + 稀疏 ext4 + vsock + nftables + bwrap/Landlock）
+  ├─► --driver cubesandbox（已部署 CubeSandbox 集群/节点：KVM MicroVM + CubeCoW Pause/Resume + bwrap/Landlock，详见 docs/cubesandbox-driver.zh.md）
+  └─► --driver firecracker（自管 Linux KVM 宿主机 + 只读 rootfs + 稀疏 ext4 + vsock + nftables + bwrap/Landlock）
 ```
 
 三种驱动在租户卷内遵循完全相同的 `/home/dsh/.dsh`（`$DSH_HOME`）与 `/home/dsh/workspaces/*` 布局，并通过 `/cloud-api/v1/me/dsh-home/{export,import}` 与桌面端双向兼容，后续从 `local` → `podman` → `firecracker` 平滑升级无需迁移业务数据格式。

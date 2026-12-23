@@ -195,6 +195,12 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 		http.Error(w, "invalid upstream endpoint", http.StatusBadGateway)
 		return
 	}
+	// When forwarding through an intermediate hostname-routed proxy (e.g. CubeProxy) that requires
+	// rewriting Host/Origin, enforce the browser same-origin fence at the outer gateway edge first.
+	if inst.Handle.UpstreamHost != "" && r.Header.Get("Origin") != "" && auth.IsCrossSiteRequest(r) {
+		http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+		return
+	}
 	prefix := "/u/" + tenantID + "/"
 	rp := &httputil.ReverseProxy{
 		Transport:     inst.Handle.Transport,
@@ -205,8 +211,19 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 			out.URL.Path = strippedPath
 			out.URL.RawPath = ""
 			out.URL.RawQuery = r.URL.RawQuery
-			// Preserve browser-facing Host so DSH Connection trustedHosts validation passes.
-			out.Host = r.Host
+			if inst.Handle.UpstreamHost != "" {
+				out.Host = inst.Handle.UpstreamHost
+				if out.Header.Get("Origin") != "" {
+					scheme := targetURL.Scheme
+					if scheme == "" {
+						scheme = "http"
+					}
+					out.Header.Set("Origin", scheme+"://"+inst.Handle.UpstreamHost)
+				}
+			} else {
+				// Preserve browser-facing Host so DSH Connection trustedHosts validation passes.
+				out.Host = r.Host
+			}
 			prepareUpstreamHeaders(out.Header, inst.GatewaySecret)
 		},
 		ModifyResponse: func(resp *http.Response) error {
@@ -252,7 +269,18 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID,
 	outReq.URL.Path = strippedPath
 	outReq.URL.RawPath = ""
 	outReq.RequestURI = ""
-	outReq.Host = r.Host
+	if inst.Handle.UpstreamHost != "" {
+		outReq.Host = inst.Handle.UpstreamHost
+		if outReq.Header.Get("Origin") != "" {
+			scheme := "http"
+			if parsed, parseErr := url.Parse(inst.Handle.Endpoint); parseErr == nil && parsed.Scheme != "" {
+				scheme = parsed.Scheme
+			}
+			outReq.Header.Set("Origin", scheme+"://"+inst.Handle.UpstreamHost)
+		}
+	} else {
+		outReq.Host = r.Host
+	}
 	// Never read from r.Body after Hijack(); WebSocket handshakes are bodyless GET requests.
 	outReq.Body = nil
 	outReq.ContentLength = 0

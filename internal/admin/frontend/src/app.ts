@@ -159,6 +159,16 @@ const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     desc: '新租户的累计 Token 上限（0 表示不限制）',
   },
   {
+    key: 'maxRunningInstances',
+    group: 'quotas',
+    essential: true,
+    type: 'count',
+    label: '最大活跃并发实例数',
+    env: 'DSH_CLOUD_MAX_RUNNING_INSTANCES',
+    effect: 'immediate',
+    desc: '全局同时运行/启动中租户实例上限（0 表示不限制；内存受限节点建议设上限防 OOM）',
+  },
+  {
     key: 'maxImportArchiveBytes',
     group: 'quotas',
     type: 'bytes',
@@ -191,6 +201,16 @@ const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     effect: 'nextboot',
     desc: 'Podman 驱动拉起实例使用的 OCI 镜像',
     placeholder: 'localhost/dsh-cloud-guest:latest',
+  },
+  {
+    key: 'cubeSandboxTemplateId',
+    group: 'network',
+    type: 'text_optional',
+    label: 'CubeSandbox 模板 ID',
+    env: 'DSH_CLOUD_CUBE_TEMPLATE_ID',
+    effect: 'newtenant',
+    desc: 'CubeSandbox 驱动创建新租户 MicroVM 使用的模板 ID',
+    placeholder: 'tpl-xxxxxxxxxxxxxxxxxxxxxxxx',
   },
   {
     key: 'llmProxyContainerHost',
@@ -587,6 +607,7 @@ function formatDefaultValue(field: ConfigFieldDef, defaults: DynamicConfigView):
   if (field.type === 'bytes') return formatBytesHuman(v);
   if (field.type === 'percent') return Number(v) === 0 ? '0%（自动）' : `${Number(v)}%`;
   if (field.type === 'tokens') return Number(v) === 0 ? '0（不限制）' : `${Number(v).toLocaleString('en-US')} tokens`;
+  if (field.type === 'count') return Number(v) === 0 ? '0（不限制）' : `${Number(v).toLocaleString('en-US')} 实例`;
   if (field.type === 'bool') return v ? '开启' : '关闭';
   return v ? String(v) : '（空）';
 }
@@ -726,6 +747,13 @@ function renderConfigCardHTML(field: ConfigFieldDef): string {
         `<input type="number" min="0" step="1000" data-cfg-tokens="${field.key}" value="${esc(val)}" aria-label="${esc(field.label)}" />` +
         `<button type="button" class="joined-btn" data-cfg-unlimited="${field.key}">不限制</button>` +
       `</div>`;
+  } else if (field.type === 'count') {
+    controlHTML =
+      `<div class="joined-input joined-wide">` +
+        `<input type="number" min="0" max="10000" step="1" data-cfg-count="${field.key}" value="${esc(val)}" aria-label="${esc(field.label)}" />` +
+        `<span class="joined-suffix">实例</span>` +
+        `<button type="button" class="joined-btn" data-cfg-unlimited="${field.key}">不限制</button>` +
+      `</div>`;
   } else if (field.type === 'bool') {
     const checked = Boolean(val);
     controlHTML =
@@ -760,6 +788,7 @@ function renderConfigCardHTML(field: ConfigFieldDef): string {
   let extraNote = '';
   if (
     (field.key === 'containerImage' && d.static.driver !== 'podman') ||
+    (field.key === 'cubeSandboxTemplateId' && d.static.driver !== 'cubesandbox') ||
     ((field.key === 'defaultCpuMilli' || field.key === 'defaultMemoryBytes' || field.key === 'outboundHttpProxy') &&
       d.static.driver === 'local')
   ) {
@@ -869,6 +898,11 @@ function validateFieldValue(field: ConfigFieldDef, val: unknown): string {
     const t = Number(val);
     if (!Number.isInteger(t) || t < 0) {
       return 'Token 配额必须为非负整数（0 表示不限制）';
+    }
+  } else if (field.type === 'count') {
+    const c = Number(val);
+    if (!Number.isInteger(c) || c < 0 || c > 10000) {
+      return '请输入 0（不限制）到 10000 之间的整数';
     }
   } else if (field.type === 'url_required') {
     try {
@@ -1012,6 +1046,16 @@ function bindConfigFormEvents(): void {
           tok === 0 ? '当前：不限制 Token 消耗' : tok > 0 ? `上限：${tok.toLocaleString('en-US')} tokens` : '无效数值';
       }
       refreshSingleCardState(tokKey);
+      return;
+    }
+
+    const cntKey = el.getAttribute('data-cfg-count') as NonSecretFieldKey | null;
+    if (cntKey) {
+      const cnt = el.value === '' ? -1 : Number(el.value);
+      delete state.pendingResets[cntKey];
+      state.draftValues[cntKey] = cnt;
+      state.fieldErrors[cntKey] = '';
+      refreshSingleCardState(cntKey);
       return;
     }
 
@@ -1268,6 +1312,17 @@ function renderOverview(): void {
         row('Rootfs 镜像路径', esc(s.firecrackerRootfsPath || '—')) +
         row('Jailer 路径', esc(s.firecrackerJailerPath || '—')) +
         row('快照状态支持', boolBadge(s.firecrackerEnableSnap, '已启用', '未启用')) +
+      `</div>` +
+    `</section>` +
+    `<section class="panel">` +
+      `<div class="panel-head"><div><h2>CubeSandbox MicroVM</h2><p class="muted-text">E2B 兼容远程 KVM 沙箱集群连接配置（启动期只读）</p></div></div>` +
+      `<div class="kv-list">` +
+        row('CubeAPI 地址', esc(s.cubeSandboxApiUrl || '—')) +
+        row('CubeProxy 地址', esc(s.cubeSandboxProxyUrl || '—')) +
+        row('路由域名后缀', esc(s.cubeSandboxDomain || 'cube.app')) +
+        row('CubeAPI Key', boolBadge(s.hasCubeSandboxApiKey, '已配置', '未设置')) +
+        row('自签 CA 证书路径', esc(s.cubeSandboxCaCertPath || '（系统信任池 / HTTP）')) +
+        row('沙箱 TTL / 当前模板', esc(`${s.cubeSandboxTimeout || '30m'} / ${d.dynamic.cubeSandboxTemplateId || '—'}`)) +
       `</div>` +
     `</section>`;
 }

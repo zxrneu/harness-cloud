@@ -23,8 +23,9 @@ import (
 )
 
 type proxyTestDriver struct {
-	dataDir string
-	servers map[string]*httptest.Server
+	dataDir      string
+	upstreamHost string
+	servers      map[string]*httptest.Server
 }
 
 func (d *proxyTestDriver) Name() string { return "test" }
@@ -81,6 +82,7 @@ func (d *proxyTestDriver) Start(_ context.Context, spec runtime.StartSpec) (*run
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"path":           r.URL.Path,
 			"host":           r.Host,
+			"origin":         r.Header.Get("Origin"),
 			"spoofedRemoved": r.Header.Get("x-dsh-cloud-spoof") == "",
 			"authHeader":     r.Header.Get("Authorization"),
 			"cookieHeader":   r.Header.Get("Cookie"),
@@ -92,8 +94,9 @@ func (d *proxyTestDriver) Start(_ context.Context, spec runtime.StartSpec) (*run
 	d.servers[spec.TenantID] = srv
 	addr := srv.Listener.Addr().String()
 	return &runtime.InstanceHandle{
-		RuntimeID: "rt-" + spec.TenantID,
-		Endpoint:  srv.URL,
+		RuntimeID:    "rt-" + spec.TenantID,
+		Endpoint:     srv.URL,
+		UpstreamHost: d.upstreamHost,
 		Transport: srv.Client().Transport,
 		DialRaw: func(ctx context.Context) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
@@ -561,5 +564,69 @@ func TestGatewayWebSocketUpgradeDoesNotSlideSessionExpiry(t *testing.T) {
 	}
 	if len(httpRec.Result().Cookies()) == 0 {
 		t.Fatal("expected HTTP response to emit refreshed Set-Cookie")
+	}
+}
+
+func TestGatewayUpstreamHostRewritesHostOriginAndBlocksCrossSite(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	drv := &proxyTestDriver{
+		dataDir:      dir,
+		upstreamHost: "3080-sb123.cube.app",
+	}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	defer mgr.Shutdown(context.Background())
+
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
+	tok, _, err := authenticator.IssueSessionToken("alice", "alice")
+	if err != nil {
+		t.Fatalf("IssueSessionToken: %v", err)
+	}
+
+	proxy := NewProxy(authenticator, mgr, true, 5*time.Second)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/u/", proxy.ServeTenant)
+
+	// Same-origin browser request rewrites Host and Origin to match UpstreamHost.
+	reqOK := httptest.NewRequest(http.MethodPost, "/u/alice/api/ping", nil)
+	reqOK.Host = "cloud.example.com"
+	reqOK.Header.Set("Authorization", "Bearer "+tok)
+	reqOK.Header.Set("Origin", "https://cloud.example.com")
+	recOK := httptest.NewRecorder()
+	mux.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin UpstreamHost request, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+	var payload struct {
+		Host   string `json:"host"`
+		Origin string `json:"origin"`
+	}
+	if err := json.Unmarshal(recOK.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if payload.Host != "3080-sb123.cube.app" || payload.Origin != "http://3080-sb123.cube.app" {
+		t.Fatalf("expected rewritten Host/Origin, got host=%q origin=%q", payload.Host, payload.Origin)
+	}
+
+	// Cross-origin request MUST be rejected at the outer gateway edge before rewriting Origin.
+	reqCross := httptest.NewRequest(http.MethodPost, "/u/alice/api/ping", nil)
+	reqCross.Host = "cloud.example.com"
+	reqCross.Header.Set("Authorization", "Bearer "+tok)
+	reqCross.Header.Set("Origin", "https://evil.example.com")
+	recCross := httptest.NewRecorder()
+	mux.ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin request with UpstreamHost, got %d", recCross.Code)
 	}
 }

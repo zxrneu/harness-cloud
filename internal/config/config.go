@@ -54,12 +54,20 @@ type Config struct {
 	DefaultMemoryBytes     int64
 	NodeMaxOldSpacePercent int
 	DefaultDiskQuotaBytes  int64
-	DefaultLLMTokenQuota  int64
-	MaxImportArchiveBytes int64
-	FirecrackerKernelPath string
-	FirecrackerRootfsPath string
-	FirecrackerJailerPath string
-	FirecrackerEnableSnap bool
+	DefaultLLMTokenQuota   int64
+	MaxRunningInstances    int
+	MaxImportArchiveBytes  int64
+	FirecrackerKernelPath  string
+	FirecrackerRootfsPath  string
+	FirecrackerJailerPath  string
+	FirecrackerEnableSnap  bool
+	CubeSandboxAPIURL      string
+	CubeSandboxProxyURL    string
+	CubeSandboxAPIKey      string
+	CubeSandboxTemplateID  string
+	CubeSandboxDomain      string
+	CubeSandboxCACertPath  string
+	CubeSandboxTimeout     time.Duration
 }
 
 // Default returns safe local-development defaults overridden by environment variables.
@@ -105,12 +113,20 @@ func Default() Config {
 		DefaultMemoryBytes:     envInt64("DSH_CLOUD_MEMORY_BYTES", 2*1024*1024*1024),
 		NodeMaxOldSpacePercent: envInt("DSH_CLOUD_NODE_MAX_OLD_SPACE_PERCENT", 50),
 		DefaultDiskQuotaBytes:  envInt64("DSH_CLOUD_DISK_QUOTA_BYTES", 20*1024*1024*1024),
-		DefaultLLMTokenQuota:  envInt64("DSH_CLOUD_LLM_TOKEN_QUOTA", 0), // 0 = unlimited unless configured
-		MaxImportArchiveBytes: envInt64("DSH_CLOUD_MAX_IMPORT_BYTES", 512*1024*1024),
-		FirecrackerKernelPath: os.Getenv("DSH_CLOUD_FC_KERNEL"),
-		FirecrackerRootfsPath: os.Getenv("DSH_CLOUD_FC_ROOTFS"),
-		FirecrackerJailerPath: os.Getenv("DSH_CLOUD_FC_JAILER"),
-		FirecrackerEnableSnap: envBool("DSH_CLOUD_FC_SNAPSHOT", false),
+		DefaultLLMTokenQuota:   envInt64("DSH_CLOUD_LLM_TOKEN_QUOTA", 0), // 0 = unlimited unless configured
+		MaxRunningInstances:    envInt("DSH_CLOUD_MAX_RUNNING_INSTANCES", 0),
+		MaxImportArchiveBytes:  envInt64("DSH_CLOUD_MAX_IMPORT_BYTES", 512*1024*1024),
+		FirecrackerKernelPath:  os.Getenv("DSH_CLOUD_FC_KERNEL"),
+		FirecrackerRootfsPath:  os.Getenv("DSH_CLOUD_FC_ROOTFS"),
+		FirecrackerJailerPath:  os.Getenv("DSH_CLOUD_FC_JAILER"),
+		FirecrackerEnableSnap:  envBool("DSH_CLOUD_FC_SNAPSHOT", false),
+		CubeSandboxAPIURL:      strings.TrimSpace(os.Getenv("DSH_CLOUD_CUBE_API_URL")),
+		CubeSandboxProxyURL:    strings.TrimSpace(os.Getenv("DSH_CLOUD_CUBE_PROXY_URL")),
+		CubeSandboxAPIKey:      envOr("DSH_CLOUD_CUBE_API_KEY", "e2b_000000"),
+		CubeSandboxTemplateID:  strings.TrimSpace(os.Getenv("DSH_CLOUD_CUBE_TEMPLATE_ID")),
+		CubeSandboxDomain:      envOr("DSH_CLOUD_CUBE_DOMAIN", "cube.app"),
+		CubeSandboxCACertPath:  strings.TrimSpace(os.Getenv("DSH_CLOUD_CUBE_CA_CERT")),
+		CubeSandboxTimeout:     envDuration("DSH_CLOUD_CUBE_TIMEOUT", 30*time.Minute),
 	}
 }
 
@@ -149,8 +165,36 @@ func (c *Config) Validate() error {
 	}
 	c.PublicBaseURL = parsedPublic.Scheme + "://" + parsedPublic.Host
 
-	if c.Driver != "podman" && c.Driver != "firecracker" && c.Driver != "local" {
-		return fmt.Errorf("config: unsupported driver %q (expected podman, firecracker, or local)", c.Driver)
+	if c.Driver != "podman" && c.Driver != "firecracker" && c.Driver != "local" && c.Driver != "cubesandbox" {
+		return fmt.Errorf("config: unsupported driver %q (expected podman, firecracker, local, or cubesandbox)", c.Driver)
+	}
+	if c.MaxRunningInstances < 0 {
+		return errors.New("config: MaxRunningInstances must be >= 0")
+	}
+	c.CubeSandboxAPIURL = strings.TrimRight(strings.TrimSpace(c.CubeSandboxAPIURL), "/")
+	c.CubeSandboxProxyURL = strings.TrimRight(strings.TrimSpace(c.CubeSandboxProxyURL), "/")
+	c.CubeSandboxTemplateID = strings.TrimSpace(c.CubeSandboxTemplateID)
+	c.CubeSandboxDomain = strings.TrimSpace(c.CubeSandboxDomain)
+	if c.CubeSandboxDomain == "" {
+		c.CubeSandboxDomain = "cube.app"
+	}
+	c.CubeSandboxCACertPath = strings.TrimSpace(c.CubeSandboxCACertPath)
+	if c.CubeSandboxTimeout <= 0 {
+		c.CubeSandboxTimeout = 30 * time.Minute
+	}
+	if c.Driver == "cubesandbox" {
+		if u, err := url.Parse(c.CubeSandboxAPIURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("config: invalid CubeSandboxAPIURL %q (required for --driver cubesandbox)", c.CubeSandboxAPIURL)
+		}
+		if u, err := url.Parse(c.CubeSandboxProxyURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("config: invalid CubeSandboxProxyURL %q (required for --driver cubesandbox)", c.CubeSandboxProxyURL)
+		}
+		if c.CubeSandboxTemplateID == "" {
+			return errors.New("config: CubeSandboxTemplateID is required for --driver cubesandbox")
+		}
+		if c.CubeSandboxTimeout < 2*time.Minute {
+			return errors.New("config: CubeSandboxTimeout must be at least 2m")
+		}
 	}
 	if c.IdleTimeout <= 0 {
 		return errors.New("config: IdleTimeout must be positive")

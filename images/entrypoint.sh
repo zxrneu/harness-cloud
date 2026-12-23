@@ -26,6 +26,14 @@ if [[ -d "${CLOUD_GUEST_SRC}" ]]; then
 fi
 
 BIND_HOST="${DSH_CLOUD_BIND_HOST:-$(hostname -i 2>/dev/null | awk '{print $1}')}"
+if [[ -z "${BIND_HOST}" || "${BIND_HOST}" == "0.0.0.0" || "${BIND_HOST}" == "::" || "${BIND_HOST}" == "127.0.0.1" ]]; then
+  if command -v ip >/dev/null 2>&1; then
+    GLOBAL_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk 'NR==1 {split($4, a, "/"); print a[1]}')"
+    if [[ -n "${GLOBAL_IP}" ]]; then
+      BIND_HOST="${GLOBAL_IP}"
+    fi
+  fi
+fi
 if [[ -z "${BIND_HOST}" || "${BIND_HOST}" == "0.0.0.0" || "${BIND_HOST}" == "::" ]]; then
   BIND_HOST="127.0.0.1"
 fi
@@ -56,7 +64,15 @@ if [[ -n "${DSH_CLOUD_PUBLIC_URL:-}" ]]; then
 fi
 
 if [[ -n "${DSH_CLOUD_TRUSTED_HOST:-}" ]]; then
-  ARGS+=(--trusted-host "${DSH_CLOUD_TRUSTED_HOST}")
+  IFS=',' read -r -a _TRUSTED_HOSTS <<< "${DSH_CLOUD_TRUSTED_HOST}"
+  for _TH in "${_TRUSTED_HOSTS[@]}"; do
+    _TH="${_TH#"${_TH%%[![:space:]]*}"}"
+    _TH="${_TH%"${_TH##*[![:space:]]}"}"
+    if [[ -n "${_TH}" ]]; then
+      ARGS+=(--trusted-host "${_TH}")
+    fi
+  done
+  unset _TRUSTED_HOSTS _TH
 fi
 
 export DSH_CLOUD_GUEST_ENTRY="${DSH_CLOUD_GUEST_ENTRY:-${DSH_CLOUD_ROOT}/guest-plugin/lib/index.js}"

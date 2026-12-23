@@ -16,6 +16,7 @@ import (
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
 	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
+	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
 )
 
 // Handler exposes authenticated per-tenant lifecycle controls and Desktop-compatible $DSH_HOME export/import.
@@ -200,6 +201,13 @@ func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("force") == "1"
 	headersWritten := false
 	err = h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
+		if archiver, ok := h.manager.Driver().(runtime.HomeArchiver); ok {
+			w.Header().Set("Content-Type", "application/gzip")
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "dsh-home-"+principal.TenantID+".tar.gz"))
+			w.Header().Set("Cache-Control", "no-store")
+			headersWritten = true
+			return archiver.ExportDshHome(r.Context(), principal.TenantID, w)
+		}
 		dshHome := filepath.Join(volumePath, ".dsh")
 		if fi, statErr := os.Lstat(dshHome); statErr == nil {
 			if fi.Mode()&os.ModeSymlink != 0 {
@@ -254,6 +262,9 @@ func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 
 	err = h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
+		if archiver, ok := h.manager.Driver().(runtime.HomeArchiver); ok {
+			return archiver.ImportDshHome(r.Context(), principal.TenantID, r.Body, limit)
+		}
 		return replaceDshHomeFromTarGz(volumePath, r.Body, limit)
 	})
 	if err != nil {
@@ -261,7 +272,7 @@ func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
-		if errors.Is(err, errInvalidArchive) {
+		if errors.Is(err, errInvalidArchive) || errors.Is(err, runtime.ErrInvalidArchive) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}

@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -10,6 +11,9 @@ import (
 
 // ErrLogsUnsupported indicates the runtime driver does not support online log inspection.
 var ErrLogsUnsupported = errors.New("runtime: logs are not supported by this driver")
+
+// ErrInvalidArchive indicates a user-supplied $DSH_HOME archive failed format or security validation.
+var ErrInvalidArchive = errors.New("runtime: invalid archive")
 
 // NetworkPolicy defines the isolation boundary enforced around every tenant runtime instance.
 type NetworkPolicy struct {
@@ -43,8 +47,9 @@ type StartSpec struct {
 	LLMVirtualToken  string // Per-boot dsh_vt_* token accepted only by the host LLM proxy
 	LLMProxyBaseURL  string // Internal LLM proxy URL reachable from inside the instance
 	LLMPatchFile     string // Optional host path of generated cloud-llm.patch.yml for admin-managed LLMs
-	Network          NetworkPolicy
-	ContainerImage   string // Optional runtime override for container-based drivers (defaults to driver config)
+	Network           NetworkPolicy
+	ContainerImage    string // Optional runtime override for container-based drivers (defaults to driver config)
+	CubeTemplateID    string // Optional runtime override for CubeSandbox driver (defaults to driver config)
 	CPUMilli          int
 	MemoryBytes       int64
 	NodeMaxOldSpaceMB int // Optional Node.js --max-old-space-size in MiB for the guest `dsh web` process (0 = auto)
@@ -78,10 +83,11 @@ func ComputeNodeMaxOldSpaceMB(memoryBytes int64, percent int) int {
 
 // InstanceHandle represents one running runtime instance reachable by the gateway and orchestrator.
 type InstanceHandle struct {
-	RuntimeID string
-	Endpoint  string // e.g. http://127.0.0.1:41234 or vsock://1001:3080
-	Transport http.RoundTripper
-	DialRaw   func(ctx context.Context) (net.Conn, error)
+	RuntimeID    string
+	Endpoint     string // e.g. http://127.0.0.1:41234, http://192.168.110.20:18080, or vsock://1001:3080
+	UpstreamHost string // Optional Host authority sent to reverse proxies (e.g. 3080-<sandboxId>.cube.app)
+	Transport    http.RoundTripper
+	DialRaw      func(ctx context.Context) (net.Conn, error)
 }
 
 // ManagedInstance describes a container or MicroVM discovered during crash reconciliation.
@@ -103,4 +109,30 @@ type RuntimeDriver interface {
 // LogReader is an optional interface implemented by RuntimeDrivers that expose recent instance logs.
 type LogReader interface {
 	ReadLogs(ctx context.Context, tenantID string, runtimeID string, tail int) (string, error)
+}
+
+// DiskUsage summarizes a tenant's persistent workspace disk consumption.
+type DiskUsage struct {
+	UsedBytes int64
+	FileCount int
+	Exists    bool
+}
+
+// VolumeDeleter is optionally implemented by RuntimeDrivers whose persistent tenant storage
+// resides outside the local <DataDir>/tenants directory (e.g. remote CubeSandbox MicroVMs).
+type VolumeDeleter interface {
+	DeleteVolume(ctx context.Context, tenantID string) error
+}
+
+// DiskUsageReader is optionally implemented by RuntimeDrivers whose persistent tenant storage
+// cannot be walked directly on the control-plane host filesystem.
+type DiskUsageReader interface {
+	ComputeDiskUsage(ctx context.Context, tenantID string) (DiskUsage, error)
+}
+
+// HomeArchiver is optionally implemented by RuntimeDrivers that export/import $DSH_HOME archives
+// remotely instead of reading/writing a local host directory.
+type HomeArchiver interface {
+	ExportDshHome(ctx context.Context, tenantID string, dst io.Writer) error
+	ImportDshHome(ctx context.Context, tenantID string, src io.Reader, maxUncompressedBytes int64) error
 }
