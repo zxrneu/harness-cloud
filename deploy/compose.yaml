@@ -1,9 +1,7 @@
-# Host-Socket (Sibling Container) deployment templates for dsh-cloud (Go or TypeScript control plane).
+# Host-Socket (Sibling Container) deployment templates for dsh-cloud.
 #
 # Usage:
 #   1. Copy deploy/.env.example -> deploy/.env and adjust DSH_CLOUD_HOST_DATA_DIR & secrets.
-#      - Go control plane (default): DSH_CLOUD_CONTROL_IMAGE=localhost/dsh-cloud:latest, DSH_CLOUD_DOCKERFILE=images/Containerfile.cloud
-#      - TypeScript control plane:   DSH_CLOUD_CONTROL_IMAGE=localhost/dsh-cloud-ts:latest, DSH_CLOUD_DOCKERFILE=images/Containerfile.cloud.ts
 #   2. Linux Rootless Podman (recommended, keeps pasta zero-shared-bridge isolation):
 #        podman compose -f deploy/compose.yaml --profile podman-socket up -d
 #   3. Linux Docker / macOS Docker Desktop (shared container network):
@@ -15,11 +13,7 @@ services:
     image: ${DSH_CLOUD_CONTROL_IMAGE:-localhost/dsh-cloud:latest}
     build:
       context: ..
-      dockerfile: ${DSH_CLOUD_DOCKERFILE:-images/Containerfile.cloud}
-      args:
-        GOPROXY: ${DSH_CLOUD_GOPROXY:-}
-        NPM_REGISTRY: ${DSH_CLOUD_NPM_REGISTRY:-}
-        ALPINE_MIRROR: ${DSH_CLOUD_ALPINE_MIRROR:-mirrors.aliyun.com}
+      dockerfile: images/Containerfile.cloud
     container_name: dsh-cloud
     restart: unless-stopped
     network_mode: host
@@ -49,11 +43,7 @@ services:
     image: ${DSH_CLOUD_CONTROL_IMAGE:-localhost/dsh-cloud:latest}
     build:
       context: ..
-      dockerfile: ${DSH_CLOUD_DOCKERFILE:-images/Containerfile.cloud}
-      args:
-        GOPROXY: ${DSH_CLOUD_GOPROXY:-}
-        NPM_REGISTRY: ${DSH_CLOUD_NPM_REGISTRY:-}
-        ALPINE_MIRROR: ${DSH_CLOUD_ALPINE_MIRROR:-mirrors.aliyun.com}
+      dockerfile: images/Containerfile.cloud
     container_name: dsh-cloud
     restart: unless-stopped
     ports:
