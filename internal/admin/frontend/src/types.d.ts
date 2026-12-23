@@ -1,5 +1,5 @@
 export type ThemePreference = 'dark' | 'light' | 'system';
-export type ViewId = 'instances' | 'config' | 'llm' | 'overview';
+export type ViewId = 'instances' | 'users' | 'config' | 'llm' | 'overview';
 export type InstanceState = 'stopped' | 'starting' | 'running' | 'stopping';
 export type InstanceFilter = 'all' | 'running' | 'stopped' | 'transitioning';
 export type DrawerTab = 'overview' | 'logs';
@@ -28,7 +28,9 @@ export type DynamicFieldKey =
   | 'outboundHttpProxy'
   | 'containerImage'
   | 'llmProxyContainerHost'
-  | 'allowDevLogin'
+  | 'allowSelfRegistration'
+  | 'sessionTtl'
+  | 'rememberSessionTtl'
   | 'oidcIssuer'
   | 'oidcJwksUrl'
   | 'upstreamLlmBaseUrl'
@@ -74,7 +76,9 @@ export interface DynamicConfigView {
   outboundHttpProxy: string;
   containerImage: string;
   llmProxyContainerHost: string;
-  allowDevLogin: boolean;
+  allowSelfRegistration: boolean;
+  sessionTtl: string;
+  rememberSessionTtl: string;
   oidcIssuer: string;
   oidcJwksUrl: string;
   upstreamLlmBaseUrl: string;
@@ -247,6 +251,43 @@ export interface ConfirmOptions {
 export interface ConfirmResult {
   confirmed: boolean;
   extraChecked: boolean;
+}
+
+export type UserStatus = 'active' | 'disabled';
+export type UserFilter = 'all' | 'active' | 'disabled';
+
+export interface AdminUserView {
+  username: string;
+  displayName: string;
+  email: string;
+  status: UserStatus;
+  mustChangePassword: boolean;
+  activeSessionCount: number;
+  hasTenant: boolean;
+  tenantState: InstanceState;
+  llmTokenQuota: number;
+  llmTokensUsed: number;
+  diskQuotaBytes: number;
+  lastLoginAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UnboundTenantView {
+  tenantId: string;
+  state: InstanceState;
+  llmTokensUsed: number;
+  createdAt: string;
+}
+
+export interface AdminUsersListResponse {
+  users: AdminUserView[];
+  unboundTenants: UnboundTenantView[];
+  total: number;
+  active: number;
+  disabled: number;
+  totalSessions: number;
+  selfRegistrationOn: boolean;
 }
 
 export interface AppState {

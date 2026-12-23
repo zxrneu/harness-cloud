@@ -40,22 +40,26 @@ func TestRuntimeStoreApplyPersistReloadAndValidation(t *testing.T) {
 	idleStr := "45m"
 	cpu := 4000
 	mem := int64(4 * 1024 * 1024 * 1024)
-	devLogin := false
+	selfReg := false
+	sessTTL := "12h"
+	remTTL := "336h"
 	proxy := "http://proxy.internal:3128"
 	img := "ghcr.io/example/dsh-guest:v2"
 
 	effective, err := rs.Apply(DynamicOverrides{
-		IdleTimeout:        &idleStr,
-		DefaultCPUMilli:    &cpu,
-		DefaultMemoryBytes: &mem,
-		AllowDevLogin:      &devLogin,
-		OutboundHTTPProxy:  &proxy,
-		ContainerImage:     &img,
+		IdleTimeout:           &idleStr,
+		DefaultCPUMilli:       &cpu,
+		DefaultMemoryBytes:    &mem,
+		AllowSelfRegistration: &selfReg,
+		SessionTTL:            &sessTTL,
+		RememberSessionTTL:    &remTTL,
+		OutboundHTTPProxy:     &proxy,
+		ContainerImage:        &img,
 	})
 	if err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if effective.IdleTimeout != 45*time.Minute || effective.DefaultCPUMilli != 4000 || effective.AllowDevLogin {
+	if effective.IdleTimeout != 45*time.Minute || effective.DefaultCPUMilli != 4000 || effective.AllowSelfRegistration || effective.SessionTTL != 12*time.Hour || effective.RememberSessionTTL != 336*time.Hour {
 		t.Fatalf("unexpected effective config: %+v", effective)
 	}
 	if notifyCount != 1 || notifiedOld.IdleTimeout != base.IdleTimeout || notifiedNew.IdleTimeout != 45*time.Minute {
@@ -85,8 +89,8 @@ func TestRuntimeStoreApplyPersistReloadAndValidation(t *testing.T) {
 		t.Fatalf("unexpected overridden map: %+v", snap2.Overrides.OverriddenMap())
 	}
 
-	// Host manual edit + ReloadFromDisk applies new values.
-	if err := os.WriteFile(filePath, []byte(`{"idleTimeout":"15m","bootTimeout":"90s"}`+"\n"), 0o600); err != nil {
+	// Host manual edit + ReloadFromDisk applies new values (and tolerates legacy allowDevLogin key).
+	if err := os.WriteFile(filePath, []byte(`{"idleTimeout":"15m","bootTimeout":"90s","allowDevLogin":false}`+"\n"), 0o600); err != nil {
 		t.Fatalf("manual write: %v", err)
 	}
 	reloaded, err := rs.ReloadFromDisk()
@@ -111,6 +115,15 @@ func TestRuntimeStoreApplyPersistReloadAndValidation(t *testing.T) {
 	badDur := "0s"
 	if _, err := rs.Apply(DynamicOverrides{IdleTimeout: &badDur}); err == nil {
 		t.Fatal("expected validation error for idleTimeout=0s")
+	}
+	badSess := "1m"
+	if _, err := rs.Apply(DynamicOverrides{SessionTTL: &badSess}); err == nil {
+		t.Fatal("expected validation error for sessionTtl=1m")
+	}
+	highSess := "48h"
+	lowRem := "24h"
+	if _, err := rs.Apply(DynamicOverrides{SessionTTL: &highSess, RememberSessionTTL: &lowRem}); err == nil {
+		t.Fatal("expected validation error for rememberSessionTtl < sessionTtl")
 	}
 	badURL := "ftp://example.com"
 	if _, err := rs.Apply(DynamicOverrides{OIDCJWKSURL: &badURL}); err == nil || !strings.Contains(err.Error(), "oidcJwksUrl") {

@@ -325,11 +325,14 @@ func TestAdminDynamicConfigAPIAndEmbeddedAssets(t *testing.T) {
 	lp, _ := llmproxy.New(cfg.UpstreamLLMBaseURL, cfg.MasterDeepSeekAPIKey, st)
 	mgr := orchestrator.NewManager(cfg, st, nil, lp, nil)
 	authenticator := auth.New(auth.Options{
-		SigningSecret: cfg.AuthSigningSecret,
-		AdminUsername: cfg.AdminUsername,
-		AdminPassword: cfg.AdminPassword,
-		AdminToken:    cfg.AdminToken,
-		AllowDevLogin: cfg.AllowDevLogin,
+		SigningSecret:         cfg.AuthSigningSecret,
+		Store:                 st,
+		AdminUsername:         cfg.AdminUsername,
+		AdminPassword:         cfg.AdminPassword,
+		AdminToken:            cfg.AdminToken,
+		AllowSelfRegistration: cfg.AllowSelfRegistration,
+		SessionTTL:            cfg.SessionTTL,
+		RememberSessionTTL:    cfg.RememberSessionTTL,
 	})
 
 	mux := http.NewServeMux()
@@ -371,7 +374,9 @@ func TestAdminDynamicConfigAPIAndEmbeddedAssets(t *testing.T) {
 		"overrides": {
 			"idleTimeout": "35m",
 			"defaultCpuMilli": 3000,
-			"allowDevLogin": false
+			"allowSelfRegistration": false,
+			"sessionTtl": "12h",
+			"rememberSessionTtl": "336h"
 		},
 		"masterDeepSeekApiKeyAction": "clear"
 	}`))
@@ -384,7 +389,7 @@ func TestAdminDynamicConfigAPIAndEmbeddedAssets(t *testing.T) {
 	if err := json.Unmarshal(recPut.Body.Bytes(), &updated); err != nil {
 		t.Fatalf("decode PUT config: %v", err)
 	}
-	if updated.Dynamic.IdleTimeout != "35m" || updated.Dynamic.DefaultCPUMilli != 3000 || updated.Dynamic.AllowDevLogin || updated.Dynamic.HasMasterDeepSeekAPIKey {
+	if updated.Dynamic.IdleTimeout != "35m" || updated.Dynamic.DefaultCPUMilli != 3000 || updated.Dynamic.AllowSelfRegistration || updated.Dynamic.SessionTTL != "12h" || updated.Dynamic.RememberSessionTTL != "336h" || updated.Dynamic.HasMasterDeepSeekAPIKey {
 		t.Fatalf("unexpected updated dynamic view: %+v", updated.Dynamic)
 	}
 	if !updated.OverriddenFields["idleTimeout"] || !updated.OverriddenFields["masterDeepSeekApiKey"] {
@@ -691,5 +696,95 @@ func TestAdminInstancesAPI(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "tenants", "alice")); !os.IsNotExist(err) {
 		t.Fatalf("expected alice host volume deleted, stat err=%v", err)
+	}
+}
+
+func TestAdminUsersCRUDResetDisableAndUnboundAdoption(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.AdminToken = "adm-users-token"
+	_ = cfg.Validate()
+
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	lp, _ := llmproxy.New(cfg.UpstreamLLMBaseURL, "", st)
+	mgr := orchestrator.NewManager(cfg, st, nil, lp, nil)
+	authenticator := auth.New(auth.Options{
+		SigningSecret:         cfg.AuthSigningSecret,
+		Store:                 st,
+		AdminToken:            cfg.AdminToken,
+		AllowSelfRegistration: true,
+	})
+
+	// Seed a historical tenant with no user record.
+	if _, err := st.CreateTenant(context.Background(), store.TenantRecord{
+		TenantID:   "oldtenant",
+		NodeID:     cfg.NodeID,
+		Driver:     cfg.Driver,
+		VolumePath: filepath.Join(dir, "tenants", "oldtenant", "home"),
+	}); err != nil {
+		t.Fatalf("CreateTenant oldtenant: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	NewHandler(authenticator, st, lp, mgr).Register(mux)
+
+	doReq := func(method, target, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, target, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer adm-users-token")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. List shows 1 unbound tenant.
+	list1 := doReq(http.MethodGet, "/cloud-api/v1/admin/users", "")
+	if list1.Code != http.StatusOK || !strings.Contains(list1.Body.String(), `"oldtenant"`) {
+		t.Fatalf("expected unbound oldtenant in list, got %d body=%s", list1.Code, list1.Body.String())
+	}
+
+	// 2. Create user adopting oldtenant + create brand-new user bob.
+	c1 := doReq(http.MethodPost, "/cloud-api/v1/admin/users", `{"username":"oldtenant","password":"password123","displayName":"Old Tenant"}`)
+	if c1.Code != http.StatusCreated {
+		t.Fatalf("adopt oldtenant failed: %d %s", c1.Code, c1.Body.String())
+	}
+	c2 := doReq(http.MethodPost, "/cloud-api/v1/admin/users", `{"username":"bob","password":"password123","mustChangePassword":true,"llmTokenQuota":99000,"diskQuotaBytes":4096}`)
+	if c2.Code != http.StatusCreated {
+		t.Fatalf("create bob failed: %d %s", c2.Code, c2.Body.String())
+	}
+	if !strings.Contains(c2.Body.String(), `"llmTokenQuota":99000`) || !strings.Contains(c2.Body.String(), `"diskQuotaBytes":4096`) {
+		t.Fatalf("expected created user response to include configured quotas, got %s", c2.Body.String())
+	}
+
+	// 3. Create session for bob, then reset password and verify session is revoked.
+	bobTok, _, err := authenticator.CreateUserSession(context.Background(), "bob", "UA", "127.0.0.1", false)
+	if err != nil {
+		t.Fatalf("CreateUserSession bob: %v", err)
+	}
+	resetRec := doReq(http.MethodPost, "/cloud-api/v1/admin/users/bob/reset-password", `{"newPassword":"reset-pass-456","mustChangePassword":true}`)
+	if resetRec.Code != http.StatusOK {
+		t.Fatalf("reset password expected 200, got %d %s", resetRec.Code, resetRec.Body.String())
+	}
+	chkReq := httptest.NewRequest(http.MethodGet, "/u/bob/", nil)
+	chkReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: bobTok})
+	if _, err := authenticator.AuthenticateRequest(chkReq); err == nil {
+		t.Fatal("expected bob session revoked after admin password reset")
+	}
+
+	// 4. Disable bob and delete bob + tenant.
+	disRec := doReq(http.MethodPatch, "/cloud-api/v1/admin/users/bob", `{"status":"disabled"}`)
+	if disRec.Code != http.StatusOK || !strings.Contains(disRec.Body.String(), `"disabled"`) {
+		t.Fatalf("disable bob expected 200, got %d %s", disRec.Code, disRec.Body.String())
+	}
+	delRec := doReq(http.MethodDelete, "/cloud-api/v1/admin/users/bob", `{"deleteTenant":true}`)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete bob expected 200, got %d %s", delRec.Code, delRec.Body.String())
 	}
 }

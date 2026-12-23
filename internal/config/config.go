@@ -37,7 +37,9 @@ type Config struct {
 	AdminToken            string
 	OIDCIssuer            string
 	OIDCJWKSURL           string
-	AllowDevLogin         bool
+	AllowSelfRegistration bool
+	SessionTTL            time.Duration
+	RememberSessionTTL    time.Duration
 	UpstreamLLMBaseURL    string
 	MasterDeepSeekAPIKey  string
 	OutboundHTTPProxy     string
@@ -86,7 +88,9 @@ func Default() Config {
 		AdminToken:            strings.TrimSpace(os.Getenv("DSH_CLOUD_ADMIN_TOKEN")),
 		OIDCIssuer:            os.Getenv("DSH_CLOUD_OIDC_ISSUER"),
 		OIDCJWKSURL:           os.Getenv("DSH_CLOUD_OIDC_JWKS_URL"),
-		AllowDevLogin:         envBool("DSH_CLOUD_ALLOW_DEV_LOGIN", true),
+		AllowSelfRegistration: envBool("DSH_CLOUD_ALLOW_SELF_REGISTRATION", true),
+		SessionTTL:            envDuration("DSH_CLOUD_SESSION_TTL", 24*time.Hour),
+		RememberSessionTTL:    envDuration("DSH_CLOUD_REMEMBER_SESSION_TTL", 168*time.Hour),
 		UpstreamLLMBaseURL:    envOr("DSH_CLOUD_UPSTREAM_LLM_URL", "https://api.deepseek.com"),
 		MasterDeepSeekAPIKey:  os.Getenv("DEEPSEEK_API_KEY"),
 		OutboundHTTPProxy:     os.Getenv("DSH_CLOUD_OUTBOUND_HTTP_PROXY"),
@@ -154,18 +158,18 @@ func (c *Config) Validate() error {
 	if c.BootTimeout <= 0 {
 		return errors.New("config: BootTimeout must be positive")
 	}
+	if c.SessionTTL < 5*time.Minute {
+		return errors.New("config: SessionTTL must be at least 5m")
+	}
+	if c.RememberSessionTTL < c.SessionTTL {
+		return errors.New("config: RememberSessionTTL must be >= SessionTTL")
+	}
 	if c.AuthSigningSecret == "" {
-		if !c.AllowDevLogin {
-			return errors.New("config: DSH_CLOUD_AUTH_SECRET is required when dev login is disabled")
-		}
 		buf := make([]byte, 32)
 		if _, err := rand.Read(buf); err != nil {
 			return fmt.Errorf("config: generate ephemeral auth secret: %w", err)
 		}
 		c.AuthSigningSecret = base64.RawURLEncoding.EncodeToString(buf)
-	}
-	if c.AdminPassword == "" && c.AllowDevLogin {
-		c.AdminPassword = "admin123"
 	}
 	if c.DefaultCPUMilli <= 0 || c.DefaultMemoryBytes <= 0 {
 		return errors.New("config: DefaultCPUMilli and DefaultMemoryBytes must be positive")

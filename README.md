@@ -111,8 +111,8 @@ See [`deploy/compose.yaml`](deploy/compose.yaml) and [`docs/container-deployment
 
 ### First Sign-In & Admin Console
 
-- **Tenant workspace**: Open `http://127.0.0.1:8090/auth/login?user=alice` (or visit `http://127.0.0.1:8090/` and enter a tenant ID) to sign in and wake Alice's isolated DSH workspace at `/u/alice/`.
-- **Admin console**: Open `http://127.0.0.1:8090/admin` and sign in with the configured admin credentials (default `admin` / `admin123` when `--allow-dev-login=true`) to access **Instance Management** (default landing view), **Dynamic Config Center**, **Unified LLM Catalog**, and **Read-Only Node Overview** (with Dark / Light / System theme switching).
+- **Tenant workspace**: Open `http://127.0.0.1:8090/auth/register` to register a user account (or sign in at `http://127.0.0.1:8090/auth/login` using an admin-provisioned account) and wake your isolated DSH workspace at `/u/<username>/`. Manage passwords and active devices at `/account`.
+- **Admin console**: Open `http://127.0.0.1:8090/admin` and sign in with the configured `--admin-username` / `--admin-password` (or `DSH_CLOUD_ADMIN_TOKEN`) to access **Instance Management**, **User Management**, **Dynamic Config Center**, **Unified LLM Catalog**, and **Read-Only Node Overview** (with Dark / Light / System theme switching).
 
 ## Admin Console: Instance Management, Dynamic Config & Unified LLM
 
@@ -131,8 +131,8 @@ Administrators can monitor and operate all tenant instances directly from `/admi
 Administrators can hot-reload control-plane settings at runtime via `/admin` (Dynamic Config Center) or `/cloud-api/v1/admin/config*` without restarting `dsh-cloud`:
 
 - **Override model & precedence**: Startup CLI flags and environment variables form the immutable baseline. UI edits are persisted atomically to `<data-dir>/runtime-config.json` (`0600`, storing only overridden fields and surviving restarts) with precedence: `runtime-config.json` > CLI flags > environment variables > built-in defaults.
-- **21 hot-reloadable settings & effective timing**:
-  - **Immediate**: `idleTimeout`, `idleCheckInterval` (resets reaper ticker), `scheduleWakeLead` (resets schedule-wake ticker), `scheduleMinAwake`, `wakeHoldTimeout`, `maxImportArchiveBytes`, `allowDevLogin`, `oidcIssuer`, `oidcJwksUrl` (invalidates cached JWKS), `upstreamLlmBaseUrl`, and `masterDeepSeekApiKey` (stored host-only, always redacted in API responses, protected against cross-origin exfiltration).
+- **23 hot-reloadable settings & effective timing**:
+  - **Immediate**: `idleTimeout`, `idleCheckInterval` (resets reaper ticker), `scheduleWakeLead` (resets schedule-wake ticker), `scheduleMinAwake`, `wakeHoldTimeout`, `maxImportArchiveBytes`, `allowSelfRegistration`, `sessionTtl`, `rememberSessionTtl`, `oidcIssuer`, `oidcJwksUrl` (invalidates cached JWKS), `upstreamLlmBaseUrl`, and `masterDeepSeekApiKey` (stored host-only, always redacted in API responses, protected against cross-origin exfiltration).
   - **Next boot / stop**: `bootTimeout`, `stopGracePeriod`, `defaultCpuMilli`, `defaultMemoryBytes`, `nodeMaxOldSpacePercent`, `outboundHttpProxy`, `containerImage` (Podman), and `llmProxyContainerHost`. When container-level settings change while instances are running, the console prompts to rolling-refresh running instances.
   - **New tenants**: `defaultDiskQuotaBytes` and `defaultLlmTokenQuota` (applied to newly created tenants without mutating existing tenant quotas).
 - **Host editing & reset**: Operators may edit `<data-dir>/runtime-config.json` directly on the host and trigger **Reload from disk** (`POST /cloud-api/v1/admin/config/reload`) to validate and apply live (invalid JSON is rejected without disturbing live state), or reset individual/all fields back to startup defaults (`POST /cloud-api/v1/admin/config/reset`).
@@ -149,7 +149,7 @@ Administrators manage shared LLM providers via `/admin#llm` or the `/cloud-api/v
 
 ## Configuration
 
-All settings can be configured via environment variables; common options also accept CLI flags (flags override environment variables). The 21 dynamic settings listed above can additionally be overridden and hot-reloaded at runtime via `/admin` or `<data-dir>/runtime-config.json`.
+All settings can be configured via environment variables; common options also accept CLI flags (flags override environment variables). The 23 dynamic settings listed above can additionally be overridden and hot-reloaded at runtime via `/admin` or `<data-dir>/runtime-config.json`.
 
 ### Server, Driver & Storage
 
@@ -173,12 +173,14 @@ All settings can be configured via environment variables; common options also ac
 
 | CLI Flag | Environment Variable | Default | Description |
 |---|---|---|---|
-| — | `DSH_CLOUD_AUTH_SECRET` | random (dev only) | HS256 signing secret for session cookies (required when `--allow-dev-login=false`) |
-| `--allow-dev-login` | `DSH_CLOUD_ALLOW_DEV_LOGIN` | `true` | Enable `/auth/login?user=<tenant>` local sign-in flow |
+| — | `DSH_CLOUD_AUTH_SECRET` | ephemeral random (warned) | HS256 signing secret for admin session cookies and Bearer JWTs (set a fixed 32+ byte secret in production) |
+| `--allow-self-registration` | `DSH_CLOUD_ALLOW_SELF_REGISTRATION` | `true` | Allow public user self-registration at `/auth/register` (hot-toggleable in `/admin`) |
+| — | `DSH_CLOUD_SESSION_TTL` | `24h` | Standard stateful user session lifetime (sliding renewal at half-TTL) |
+| — | `DSH_CLOUD_REMEMBER_SESSION_TTL` | `168h` | "Remember me" stateful user session lifetime (must be `>= sessionTtl`) |
 | — | `DSH_CLOUD_OIDC_ISSUER` | `""` | Expected `iss` claim for RS256 OIDC JWT validation |
 | — | `DSH_CLOUD_OIDC_JWKS_URL` | `""` | JWKS endpoint URL for verifying RS256 OIDC JWTs |
 | `--admin-username` | `DSH_CLOUD_ADMIN_USERNAME` | `admin` | Administrator username for `/admin/login` |
-| `--admin-password` | `DSH_CLOUD_ADMIN_PASSWORD` | `admin123` (dev only) | Administrator password for `/admin/login` |
+| `--admin-password` | `DSH_CLOUD_ADMIN_PASSWORD` | `""` | Administrator password for `/admin/login` (password login disabled if unset) |
 | `--admin-token` | `DSH_CLOUD_ADMIN_TOKEN` | `""` | Optional static Bearer token for headless `/cloud-api/v1/admin/*` automation |
 
 ### LLM Proxy, Lifecycle & Quotas
@@ -219,8 +221,10 @@ All settings can be configured via environment variables; common options also ac
 |---|---|---|
 | `GET` | `/healthz` | Liveness probe returning `200 ok` |
 | `GET` | `/` | Redirects authenticated users to `/u/<tenant>/`, others to `/auth/login` |
-| `GET` | `/auth/login` | Dev login form or instant sign-in via `?user=<tenant>` (when `--allow-dev-login=true`) |
-| `GET` | `/auth/logout` | Clears `dsh_cloud_session` cookie and redirects to `/auth/login` |
+| `GET` / `POST` | `/auth/login` | Username + password login page and endpoint (Argon2id + SQLite stateful session cookie) |
+| `GET` / `POST` | `/auth/register` | Public user self-registration page and endpoint (controlled by `allowSelfRegistration`) |
+| `GET` / `POST` | `/auth/logout` | Confirmation page (`GET`) and CSRF-protected session revocation (`POST`) |
+| `GET` | `/account` | Authenticated self-service account console (profile, password change, active device sessions, workspace status) |
 | `ANY` | `/u/<tenant>` | `302` redirect to `/u/<tenant>/` |
 | `ANY` | `/u/<tenant>/*` | Authenticated HTTP & WebSocket reverse proxy to the tenant's DSH instance |
 
@@ -284,8 +288,8 @@ Requires `dsh_cloud_admin_session` cookie (from `/admin/login`) or `Authorizatio
 
 ## Production Deployment Checklist
 
-- Set `--allow-dev-login=false` (`DSH_CLOUD_ALLOW_DEV_LOGIN=false`).
 - Configure a strong `DSH_CLOUD_AUTH_SECRET` (at least 32 random bytes) and explicit `DSH_CLOUD_ADMIN_PASSWORD` / `DSH_CLOUD_ADMIN_TOKEN`.
+- Disable public self-registration (`--allow-self-registration=false` or via `/admin#config`) if only admin-provisioned accounts should be allowed.
 - Configure `DSH_CLOUD_OIDC_ISSUER` and `DSH_CLOUD_OIDC_JWKS_URL` for RS256 OIDC JWT authentication.
 - Set `DSH_CLOUD_PUBLIC_URL` to your `https://...` origin so session cookies automatically set `Secure` and DSH validates `--trusted-host`.
 - Keep `--llm-proxy-listen` bound to a loopback or host-internal interface unreachable from external networks.

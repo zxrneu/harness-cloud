@@ -112,8 +112,8 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 
 ### 首次登录与管理控制台
 
-- **租户工作区**：在浏览器打开 `http://127.0.0.1:8090/auth/login?user=alice`（或访问 `http://127.0.0.1:8090/` 输入租户 ID），即可登录并按需拉起 Alice 的隔离 DSH 工作区（`/u/alice/`）。
-- **管理员控制台**：打开 `http://127.0.0.1:8090/admin` 并使用管理员账号登录（`--allow-dev-login=true` 时默认 `admin` / `admin123`），默认进入「实例管理」页，并内置「动态配置」「统一 LLM」「节点概览」四大模块，支持深色 / 浅色 / 跟随系统主题切换。
+- **租户工作区**：在浏览器打开 `http://127.0.0.1:8090/auth/register` 注册账号（或访问 `http://127.0.0.1:8090/auth/login` 使用管理员创建的账号密码登录），即可按需拉起隔离 DSH 工作区（`/u/<username>/`），并可在 `/account` 修改密码与管理活跃设备会话。
+- **管理员控制台**：打开 `http://127.0.0.1:8090/admin` 并使用配置的 `--admin-username` / `--admin-password` 登录，访问「实例管理」「用户管理」「动态配置」「统一 LLM」「节点概览」五大模块，支持深色 / 浅色 / 跟随系统主题切换。
 
 ## 管理控制台：实例管理、动态配置与统一 LLM
 
@@ -132,8 +132,8 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 管理员可通过 `/admin` 的「动态配置中心」或 `/cloud-api/v1/admin/config*` REST 接口在运行期热更新控制面配置，无需重启 `dsh-cloud`：
 
 - **覆盖模型与优先级**：启动期 CLI 参数与环境变量作为不可变基线，界面修改的覆盖项以 `0600` 权限原子写入 `<data-dir>/runtime-config.json`（仅记录被覆盖字段，重启自动保持），优先级为：`runtime-config.json` > CLI 参数 > 环境变量 > 内置默认值。
-- **支持动态调整的 21 项配置与生效时机**：
-  - **立即生效**：`idleTimeout`、`idleCheckInterval`（自动重置后台巡检定时器）、`scheduleWakeLead`（自动重置定时唤醒定时器）、`scheduleMinAwake`、`wakeHoldTimeout`、`maxImportArchiveBytes`、`allowDevLogin`、`oidcIssuer`、`oidcJwksUrl`（变更时自动清空 JWKS 缓存）、`upstreamLlmBaseUrl`、`masterDeepSeekApiKey`（宿主机隔离存储，API 永不回传明文，并防跨 Origin 外泄）。
+- **支持动态调整的 23 项配置与生效时机**：
+  - **立即生效**：`idleTimeout`、`idleCheckInterval`（自动重置后台巡检定时器）、`scheduleWakeLead`（自动重置定时唤醒定时器）、`scheduleMinAwake`、`wakeHoldTimeout`、`maxImportArchiveBytes`、`allowSelfRegistration`、`sessionTtl`、`rememberSessionTtl`、`oidcIssuer`、`oidcJwksUrl`（变更时自动清空 JWKS 缓存）、`upstreamLlmBaseUrl`、`masterDeepSeekApiKey`（宿主机隔离存储，API 永不回传明文，并防跨 Origin 外泄）。
   - **下次启动 / 停机生效**：`bootTimeout`、`stopGracePeriod`、`defaultCpuMilli`、`defaultMemoryBytes`、`nodeMaxOldSpacePercent`、`outboundHttpProxy`、`containerImage`（Podman）、`llmProxyContainerHost`。修改容器启动参数且存在运行中实例时，控制台会提示一键滚动刷新运行中实例。
   - **新租户生效**：`defaultDiskQuotaBytes`、`defaultLlmTokenQuota`（仅作为新租户初始配额，不强改老租户记录）。
 - **宿主机手工编辑与一键恢复**：可直接在宿主机编辑 `<data-dir>/runtime-config.json`，随后点击控制台「从磁盘重载」或调用 `POST /cloud-api/v1/admin/config/reload` 校验并热加载（坏 JSON 会被拒绝且不影响当前运行态）；也可通过界面或 `POST /cloud-api/v1/admin/config/reset` 单项或全部恢复为启动默认值。
@@ -150,7 +150,7 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 
 ## 配置说明
 
-所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数（CLI 参数优先于环境变量）；上述 21 项动态配置还可在运行期通过 `/admin` 或 `<data-dir>/runtime-config.json` 覆盖并热生效。
+所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数（CLI 参数优先于环境变量）；上述 23 项动态配置还可在运行期通过 `/admin` 或 `<data-dir>/runtime-config.json` 覆盖并热生效。
 
 ### 服务、运行时与存储
 
@@ -174,12 +174,14 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 
 | CLI 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| — | `DSH_CLOUD_AUTH_SECRET` | 随机生成（仅开发模式） | 会话 Cookie 的 HS256 签名密钥（`--allow-dev-login=false` 时必填） |
-| `--allow-dev-login` | `DSH_CLOUD_ALLOW_DEV_LOGIN` | `true` | 是否启用 `/auth/login?user=<tenant>` 本地开发登录 |
+| — | `DSH_CLOUD_AUTH_SECRET` | 进程级随机生成（启动告警） | 管理员会话 Cookie 与 Bearer JWT 的 HS256 签名密钥（生产环境建议显式配置 32+ 字节随机值） |
+| `--allow-self-registration` | `DSH_CLOUD_ALLOW_SELF_REGISTRATION` | `true` | 是否允许用户在 `/auth/register` 开放自助注册（支持 `/admin` 动态热开关） |
+| — | `DSH_CLOUD_SESSION_TTL` | `24h` | 普通登录有状态会话有效期（过半自动滑动续期） |
+| — | `DSH_CLOUD_REMEMBER_SESSION_TTL` | `168h` | 勾选「记住我」后的有状态会话有效期（需 `>= sessionTtl`） |
 | — | `DSH_CLOUD_OIDC_ISSUER` | `""` | RS256 OIDC JWT 校验期望的 `iss` 声明 |
 | — | `DSH_CLOUD_OIDC_JWKS_URL` | `""` | 用于验签 RS256 OIDC JWT 的 JWKS 地址 |
 | `--admin-username` | `DSH_CLOUD_ADMIN_USERNAME` | `admin` | `/admin/login` 管理员用户名 |
-| `--admin-password` | `DSH_CLOUD_ADMIN_PASSWORD` | `admin123`（仅开发模式） | `/admin/login` 管理员密码 |
+| `--admin-password` | `DSH_CLOUD_ADMIN_PASSWORD` | `""` | `/admin/login` 管理员密码（未配置时禁用密码登录管理台） |
 | `--admin-token` | `DSH_CLOUD_ADMIN_TOKEN` | `""` | 可选的静态 Bearer Token，用于无头自动化调用 `/cloud-api/v1/admin/*` |
 
 ### LLM 代理、生命周期与配额
@@ -220,8 +222,10 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 |---|---|---|
 | `GET` | `/healthz` | 存活探针，返回 `200 ok` |
 | `GET` | `/` | 已登录用户重定向至 `/u/<tenant>/`，未登录重定向至 `/auth/login` |
-| `GET` | `/auth/login` | 开发登录页，或通过 `?user=<tenant>` 直接签发会话（需 `--allow-dev-login=true`） |
-| `GET` | `/auth/logout` | 清除 `dsh_cloud_session` Cookie 并重定向至 `/auth/login` |
+| `GET` / `POST` | `/auth/login` | 用户名 + 密码登录页及接口（Argon2id 校验 + SQLite 有状态会话 Cookie） |
+| `GET` / `POST` | `/auth/register` | 开放自助注册页及接口（受 `allowSelfRegistration` 动态配置控制） |
+| `GET` / `POST` | `/auth/logout` | 退出确认页（`GET`）与带 CSRF 防护的会话吊销接口（`POST`） |
+| `GET` | `/account` | 个人账户自服务页面（个人资料、修改密码、活跃登录设备管理、工作区状态） |
 | `ANY` | `/u/<tenant>` | `302` 重定向至 `/u/<tenant>/` |
 | `ANY` | `/u/<tenant>/*` | 经鉴权的租户 HTTP 与 WebSocket 反向代理 |
 
@@ -285,8 +289,8 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 
 ## 生产部署检查清单
 
-- 关闭开发登录：`--allow-dev-login=false`（`DSH_CLOUD_ALLOW_DEV_LOGIN=false`）。
 - 显式配置高强度 `DSH_CLOUD_AUTH_SECRET`（至少 32 字节随机值）以及 `DSH_CLOUD_ADMIN_PASSWORD` / `DSH_CLOUD_ADMIN_TOKEN`。
+- 若仅允许内部管理员开户，请关闭开放自助注册（`--allow-self-registration=false` 或在 `/admin#config` 动态关闭）。
 - 配置 `DSH_CLOUD_OIDC_ISSUER` 与 `DSH_CLOUD_OIDC_JWKS_URL` 以启用 RS256 OIDC JWT 鉴权。
 - 将 `DSH_CLOUD_PUBLIC_URL` 设为 `https://...` 外部域名，自动开启 Cookie `Secure` 属性并配置 DSH `--trusted-host`。
 - 确保 `--llm-proxy-listen` 仅绑定回环或宿主机内部网络接口，避免暴露到公网。

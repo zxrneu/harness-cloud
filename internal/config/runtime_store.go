@@ -36,7 +36,9 @@ type DynamicOverrides struct {
 	OutboundHTTPProxy     *string `json:"outboundHttpProxy,omitempty"`
 	ContainerImage        *string `json:"containerImage,omitempty"`
 	LLMProxyContainerHost *string `json:"llmProxyContainerHost,omitempty"`
-	AllowDevLogin         *bool   `json:"allowDevLogin,omitempty"`
+	AllowSelfRegistration *bool   `json:"allowSelfRegistration,omitempty"`
+	SessionTTL            *string `json:"sessionTtl,omitempty"`
+	RememberSessionTTL    *string `json:"rememberSessionTtl,omitempty"`
 	OIDCIssuer            *string `json:"oidcIssuer,omitempty"`
 	OIDCJWKSURL           *string `json:"oidcJwksUrl,omitempty"`
 	UpstreamLLMBaseURL    *string `json:"upstreamLlmBaseUrl,omitempty"`
@@ -218,6 +220,8 @@ func (s *RuntimeStore) ReloadFromDiskWithDiff() (before RuntimeSnapshot, after R
 	var parsed DynamicOverrides
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) > 0 {
+		// Gracefully ignore deprecated allowDevLogin key from older runtime-config.json files.
+		trimmed = stripDeprecatedOverrideKeys(trimmed)
 		dec := json.NewDecoder(bytes.NewReader(trimmed))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&parsed); err != nil {
@@ -380,8 +384,27 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		merged.LLMProxyContainerHost = v
 	}
 
-	if norm.AllowDevLogin != nil {
-		merged.AllowDevLogin = *norm.AllowDevLogin
+	if norm.AllowSelfRegistration != nil {
+		merged.AllowSelfRegistration = *norm.AllowSelfRegistration
+	}
+	if norm.SessionTTL != nil {
+		d, s, err := parsePositiveDuration("sessionTtl", *norm.SessionTTL, 5*time.Minute)
+		if err != nil {
+			return DynamicOverrides{}, Config{}, err
+		}
+		*norm.SessionTTL = s
+		merged.SessionTTL = d
+	}
+	if norm.RememberSessionTTL != nil {
+		d, s, err := parsePositiveDuration("rememberSessionTtl", *norm.RememberSessionTTL, 5*time.Minute)
+		if err != nil {
+			return DynamicOverrides{}, Config{}, err
+		}
+		*norm.RememberSessionTTL = s
+		merged.RememberSessionTTL = d
+	}
+	if merged.RememberSessionTTL < merged.SessionTTL {
+		return DynamicOverrides{}, Config{}, errors.New("rememberSessionTtl must be >= sessionTtl")
 	}
 	if norm.OIDCIssuer != nil {
 		v := strings.TrimSpace(*norm.OIDCIssuer)
@@ -439,7 +462,9 @@ func (o DynamicOverrides) OverriddenMap() map[string]bool {
 		"outboundHttpProxy":     o.OutboundHTTPProxy != nil,
 		"containerImage":        o.ContainerImage != nil,
 		"llmProxyContainerHost": o.LLMProxyContainerHost != nil,
-		"allowDevLogin":         o.AllowDevLogin != nil,
+		"allowSelfRegistration": o.AllowSelfRegistration != nil,
+		"sessionTtl":            o.SessionTTL != nil,
+		"rememberSessionTtl":    o.RememberSessionTTL != nil,
 		"oidcIssuer":            o.OIDCIssuer != nil,
 		"oidcJwksUrl":           o.OIDCJWKSURL != nil,
 		"upstreamLlmBaseUrl":    o.UpstreamLLMBaseURL != nil,
@@ -477,7 +502,9 @@ func (o DynamicOverrides) Clone() DynamicOverrides {
 		OutboundHTTPProxy:     cloneStrPtr(o.OutboundHTTPProxy),
 		ContainerImage:        cloneStrPtr(o.ContainerImage),
 		LLMProxyContainerHost: cloneStrPtr(o.LLMProxyContainerHost),
-		AllowDevLogin:         cloneBoolPtr(o.AllowDevLogin),
+		AllowSelfRegistration: cloneBoolPtr(o.AllowSelfRegistration),
+		SessionTTL:            cloneStrPtr(o.SessionTTL),
+		RememberSessionTTL:    cloneStrPtr(o.RememberSessionTTL),
 		OIDCIssuer:            cloneStrPtr(o.OIDCIssuer),
 		OIDCJWKSURL:           cloneStrPtr(o.OIDCJWKSURL),
 		UpstreamLLMBaseURL:    cloneStrPtr(o.UpstreamLLMBaseURL),
@@ -521,8 +548,12 @@ func (o *DynamicOverrides) ClearField(name string) bool {
 		o.ContainerImage = nil
 	case "llmProxyContainerHost":
 		o.LLMProxyContainerHost = nil
-	case "allowDevLogin":
-		o.AllowDevLogin = nil
+	case "allowSelfRegistration":
+		o.AllowSelfRegistration = nil
+	case "sessionTtl":
+		o.SessionTTL = nil
+	case "rememberSessionTtl":
+		o.RememberSessionTTL = nil
 	case "oidcIssuer":
 		o.OIDCIssuer = nil
 	case "oidcJwksUrl":
@@ -645,4 +676,27 @@ func cloneBoolPtr(p *bool) *bool {
 	}
 	v := *p
 	return &v
+}
+
+// stripDeprecatedOverrideKeys removes legacy allowDevLogin from a single JSON object while
+// leaving malformed JSON or trailing tokens intact for the strict decoder to reject.
+func stripDeprecatedOverrideKeys(raw []byte) []byte {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var obj map[string]json.RawMessage
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return raw
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return raw
+	}
+	if _, hasLegacy := obj["allowDevLogin"]; !hasLegacy {
+		return raw
+	}
+	delete(obj, "allowDevLogin")
+	cleaned, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return cleaned
 }

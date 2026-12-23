@@ -57,9 +57,13 @@ func (p *Proxy) ServeRoot(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	principal, err := p.auth.AuthenticateRequest(r)
+	principal, err := p.auth.AuthenticateRequestAndRenew(w, r)
 	if err != nil {
 		http.Redirect(w, r, "/auth/login", http.StatusFound)
+		return
+	}
+	if principal.MustChangePassword {
+		http.Redirect(w, r, "/account?forcePasswordChange=1", http.StatusFound)
 		return
 	}
 	http.Redirect(w, r, "/u/"+principal.TenantID+"/", http.StatusFound)
@@ -86,10 +90,24 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	principal, err := p.auth.AuthenticateRequest(r)
+	// WebSocket upgrades hijack the raw TCP connection and discard w.Header(), so never slide
+	// session expiry on WS handshakes (otherwise SQLite expires_at advances while the browser cookie does not).
+	var (
+		principal auth.Principal
+		err       error
+	)
+	if isWebSocketUpgrade(r) {
+		principal, err = p.auth.AuthenticateRequest(r)
+	} else {
+		principal, err = p.auth.AuthenticateRequestAndRenew(w, r)
+	}
 	if err != nil {
 		if wantsHTML(r) {
-			http.Redirect(w, r, "/auth/login", http.StatusFound)
+			loginTarget := "/auth/login"
+			if next := auth.SanitizeNextURL(r.URL.RequestURI()); next != "" {
+				loginTarget += "?next=" + url.QueryEscape(next)
+			}
+			http.Redirect(w, r, loginTarget, http.StatusFound)
 			return
 		}
 		http.Error(w, "authentication required", http.StatusUnauthorized)
@@ -97,6 +115,14 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	if principal.TenantID != tenantID {
 		http.Error(w, "forbidden: tenant mismatch", http.StatusForbidden)
+		return
+	}
+	if principal.MustChangePassword {
+		if wantsHTML(r) {
+			http.Redirect(w, r, "/account?forcePasswordChange=1", http.StatusFound)
+			return
+		}
+		http.Error(w, "password change required", http.StatusForbidden)
 		return
 	}
 

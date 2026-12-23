@@ -52,7 +52,7 @@ func (h *Handler) handleAdminAsset(w http.ResponseWriter, r *http.Request) {
 	case "css/tokens.css", "css/layout.css", "css/config.css", "css/llm.css", "css/instances.css":
 		assetPath = "assets/" + name
 		contentType = "text/css; charset=utf-8"
-	case "app.js", "instances.js":
+	case "app.js", "instances.js", "users.js":
 		assetPath = "assets/" + name
 		contentType = "text/javascript; charset=utf-8"
 	default:

@@ -1,9 +1,10 @@
 import { initInstancesModule } from './instances.js';
+import { initUsersModule } from './users.js';
 const THEME_KEY = 'dsh-admin-color-scheme';
 const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
-// Dynamic configuration field catalog (all 20 hot-reloadable fields)
+// Dynamic configuration field catalog (all 23 hot-reloadable fields)
 const CONFIG_FIELDS = [
     // Group 1: Lifecycle
     {
@@ -176,14 +177,35 @@ const CONFIG_FIELDS = [
     },
     // Group 4: Auth & Fallback LLM
     {
-        key: 'allowDevLogin',
+        key: 'allowSelfRegistration',
         group: 'auth',
         essential: true,
         type: 'bool',
-        label: '本地开发登录',
-        env: 'DSH_CLOUD_ALLOW_DEV_LOGIN',
+        label: '开放自助注册',
+        env: 'DSH_CLOUD_ALLOW_SELF_REGISTRATION',
         effect: 'immediate',
-        desc: '允许通过 /auth/login?user=<tenant> 快速登录',
+        desc: '允许新用户通过 /auth/register 自助注册账号并立即登录',
+    },
+    {
+        key: 'sessionTtl',
+        group: 'auth',
+        essential: true,
+        type: 'duration',
+        label: '普通会话时长',
+        env: 'DSH_CLOUD_SESSION_TTL',
+        effect: 'immediate',
+        desc: '标准登录会话的有效期（过半自动滑动续期）',
+        minSeconds: 300,
+    },
+    {
+        key: 'rememberSessionTtl',
+        group: 'auth',
+        type: 'duration',
+        label: '记住我会话时长',
+        env: 'DSH_CLOUD_REMEMBER_SESSION_TTL',
+        effect: 'immediate',
+        desc: '勾选「记住我」后的长期会话有效期（需不小于普通会话时长）',
+        minSeconds: 300,
     },
     {
         key: 'oidcIssuer',
@@ -235,6 +257,10 @@ const VIEW_META = {
     instances: {
         title: '实例管理',
         subtitle: '管理所有租户实例生命周期、配额、磁盘占用与运行日志',
+    },
+    users: {
+        title: '用户管理',
+        subtitle: '管理普通用户账号、密码重置、停用封禁与活跃登录会话',
     },
     config: {
         title: '动态配置',
@@ -381,7 +407,7 @@ function initTheme() {
     });
 }
 function isViewId(v) {
-    return v === 'instances' || v === 'config' || v === 'llm' || v === 'overview';
+    return v === 'instances' || v === 'users' || v === 'config' || v === 'llm' || v === 'overview';
 }
 function switchView(view, updateHash = true) {
     state.activeView = view;
@@ -395,15 +421,19 @@ function switchView(view, updateHash = true) {
         else
             btn.removeAttribute('aria-current');
     });
-    ['instances', 'config', 'llm', 'overview'].forEach((v) => {
+    ['instances', 'users', 'config', 'llm', 'overview'].forEach((v) => {
         byId(`view-${v}`).hidden = v !== view;
     });
     const onInstances = view === 'instances';
+    const onUsers = view === 'users';
     byId('btn-new-tenant').hidden = !onInstances;
     byId('btn-toggle-poll').hidden = !onInstances;
     byId('btn-reload-instances').hidden = !onInstances;
+    byId('btn-new-user').hidden = !onUsers;
+    byId('btn-reload-users').hidden = !onUsers;
     byId('btn-reload-disk').hidden = view !== 'config';
     instancesCtrl.onViewChange(onInstances);
+    usersCtrl.onViewChange(onUsers);
     if (updateHash) {
         try {
             history.replaceState(null, '', `#${view}`);
@@ -570,10 +600,6 @@ function updateDirtyBar() {
         ? dirtyKeys.slice(0, 4).join(', ') + (dirtyKeys.length > 4 ? ' …' : '')
         : '';
     bar.hidden = dirtyKeys.length === 0;
-    const devWarn = byId('dev-login-warning');
-    const devOn = Boolean(state.draftValues.allowDevLogin);
-    const jwks = String(state.draftValues.oidcJwksUrl ?? '').trim();
-    devWarn.hidden = devOn || jwks !== '';
 }
 function renderConfigSummary() {
     const d = state.configData;
@@ -1108,18 +1134,6 @@ async function saveDynamicConfig() {
         showToast('部分配置值校验未通过，请检查标红项', false);
         return;
     }
-    const turningOffDev = state.configData.dynamic.allowDevLogin && !state.draftValues.allowDevLogin;
-    const jwksEmpty = !String(state.draftValues.oidcJwksUrl ?? '').trim();
-    if (turningOffDev && jwksEmpty) {
-        const res = await askConfirm({
-            title: '确认关闭本地开发登录？',
-            message: '当前尚未配置 OIDC JWKS URL，关闭本地开发登录后普通租户将无法通过 /auth/login 登录。管理员控制台 (/admin) 不受影响。',
-            confirmText: '确认关闭并保存',
-            danger: true,
-        });
-        if (!res.confirmed)
-            return;
-    }
     const overrides = {};
     dirtyKeys.forEach((key) => {
         if (key === 'masterDeepSeekApiKey')
@@ -1215,7 +1229,8 @@ function renderOverview() {
             row('管理员密码', boolBadge(s.hasAdminPassword, '已配置', '未设置')) +
             row('静态 Admin Bearer Token', boolBadge(s.hasAdminToken, '已启用', '未设置')) +
             row('会话 HS256 签名密钥', boolBadge(s.hasAuthSigningSecret, '已就绪', '未设置')) +
-            row('本地开发登录（实时）', boolBadge(d.dynamic.allowDevLogin, '开启', '已关闭')) +
+            row('开放自助注册（实时）', boolBadge(d.dynamic.allowSelfRegistration, '开启', '已关闭')) +
+            row('会话时长 / 记住我', esc(`${d.dynamic.sessionTtl} / ${d.dynamic.rememberSessionTtl}`)) +
             `</div>` +
             `</section>` +
             `<section class="panel">` +
@@ -1915,6 +1930,15 @@ const instancesCtrl = initInstancesModule({
         }
     },
 });
+const usersCtrl = initUsersModule({
+    byId,
+    esc,
+    showToast,
+    askConfirm,
+    onUsersMutated: () => {
+        void instancesCtrl.loadInstances({ silent: true });
+    },
+});
 initTheme();
 initGlobalEvents();
 bindConfigFormEvents();
@@ -1925,6 +1949,9 @@ const initialView = isViewId(initialHash) ? initialHash : 'instances';
 switchView(initialView, false);
 if (initialView !== 'instances') {
     void instancesCtrl.loadInstances({ silent: true });
+}
+if (initialView !== 'users') {
+    void usersCtrl.loadUsers({ silent: true });
 }
 void loadAdminConfig();
 void loadProviders();

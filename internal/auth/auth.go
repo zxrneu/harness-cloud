@@ -1,23 +1,28 @@
 package auth
 
 import (
+	"context"
 	"crypto"
 	"crypto/hmac"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
 // SessionCookieName is the gateway-level multi-tenant authentication cookie.
@@ -26,13 +31,23 @@ const SessionCookieName = "dsh_cloud_session"
 // AdminCookieName is the dedicated administrator session cookie for /admin and /cloud-api/v1/admin/*.
 const AdminCookieName = "dsh_cloud_admin_session"
 
+const (
+	sessionTouchInterval = 5 * time.Minute
+	sessionCleanupPeriod = 15 * time.Minute
+)
+
 var tenantIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+
+// ErrUserDisabled indicates the authenticated user account has been disabled by an administrator.
+var ErrUserDisabled = errors.New("user account is disabled")
 
 // Principal represents an authenticated dsh-cloud user bound to one tenant ID.
 type Principal struct {
-	TenantID string
-	Subject  string
-	Expires  time.Time
+	TenantID           string
+	Subject            string
+	SessionID          string
+	MustChangePassword bool
+	Expires            time.Time
 }
 
 // ValidateTenantID enforces strict safe identifiers usable in URL paths, container names, and directories.
@@ -43,47 +58,61 @@ func ValidateTenantID(id string) error {
 	return nil
 }
 
-// Authenticator verifies HS256 gateway session cookies, dedicated admin sessions, and OIDC JWTs.
+// Authenticator verifies stateful SQLite user sessions, dedicated admin sessions, and Bearer JWTs (HS256/RS256 OIDC).
 type Authenticator struct {
-	hmacSecret    []byte
-	adminUserHash [32]byte
-	adminPassHash [32]byte
+	hmacSecret        []byte
+	store             *store.Store
+	buildTenantRecord func(ctx context.Context, username string) (store.TenantRecord, error)
+
+	adminUserHash  [32]byte
+	adminPassHash  [32]byte
 	adminUserName  string
 	hasAdminPass   bool
 	adminTokenHash [32]byte
 	hasAdminToken  bool
-	oidcIssuer     string
-	jwksURL        string
 	secureCookie   bool
-	allowDevLogin  bool
-	sessionTTL     time.Duration
 	httpClient     *http.Client
 
-	mu             sync.RWMutex
-	rsaKeys        map[string]*rsa.PublicKey
-	jwksAt         time.Time
-	jwksTTL        time.Duration
-	jwksMinRefresh time.Duration
+	mu                 sync.RWMutex
+	allowSelfReg       bool
+	sessionTTL         time.Duration
+	rememberSessionTTL time.Duration
+	oidcIssuer         string
+	jwksURL            string
+	rsaKeys            map[string]*rsa.PublicKey
+	jwksAt             time.Time
+	jwksTTL            time.Duration
+	jwksMinRefresh     time.Duration
 }
 
 // Options configures the Authenticator.
 type Options struct {
-	SigningSecret string
-	AdminUsername string
-	AdminPassword string
-	AdminToken    string
-	OIDCIssuer    string
-	OIDCJWKSURL   string
-	SecureCookie  bool
-	AllowDevLogin bool
-	SessionTTL    time.Duration
+	SigningSecret         string
+	Store                 *store.Store
+	BuildTenantRecord     func(ctx context.Context, username string) (store.TenantRecord, error)
+	AdminUsername         string
+	AdminPassword         string
+	AdminToken            string
+	OIDCIssuer            string
+	OIDCJWKSURL           string
+	SecureCookie          bool
+	AllowSelfRegistration bool
+	SessionTTL            time.Duration
+	RememberSessionTTL    time.Duration
 }
 
-// New creates an Authenticator with the supplied signing and optional OIDC JWKS configuration.
+// New creates an Authenticator with stateful SQLite session support and optional OIDC JWKS verification.
 func New(opts Options) *Authenticator {
 	ttl := opts.SessionTTL
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
+	}
+	remTTL := opts.RememberSessionTTL
+	if remTTL < ttl {
+		remTTL = 168 * time.Hour
+		if remTTL < ttl {
+			remTTL = ttl
+		}
 	}
 	adminUser := strings.TrimSpace(opts.AdminUsername)
 	if adminUser == "" {
@@ -92,32 +121,60 @@ func New(opts Options) *Authenticator {
 	adminPass := strings.TrimSpace(opts.AdminPassword)
 	adminTokStr := strings.TrimSpace(opts.AdminToken)
 	return &Authenticator{
-		hmacSecret:     []byte(opts.SigningSecret),
-		adminUserName:  adminUser,
-		adminUserHash:  sha256.Sum256([]byte(adminUser)),
-		adminPassHash:  sha256.Sum256([]byte(adminPass)),
-		hasAdminPass:   adminPass != "",
-		adminTokenHash: sha256.Sum256([]byte(adminTokStr)),
-		hasAdminToken:  adminTokStr != "",
-		oidcIssuer:     strings.TrimSpace(opts.OIDCIssuer),
-		jwksURL:        strings.TrimSpace(opts.OIDCJWKSURL),
-		secureCookie:   opts.SecureCookie,
-		allowDevLogin:  opts.AllowDevLogin,
-		sessionTTL:     ttl,
-		httpClient:     &http.Client{Timeout: 5 * time.Second},
-		rsaKeys:        make(map[string]*rsa.PublicKey),
-		jwksTTL:        10 * time.Minute,
-		jwksMinRefresh: 30 * time.Second,
+		hmacSecret:         []byte(opts.SigningSecret),
+		store:              opts.Store,
+		buildTenantRecord:  opts.BuildTenantRecord,
+		adminUserName:      adminUser,
+		adminUserHash:      sha256.Sum256([]byte(adminUser)),
+		adminPassHash:      sha256.Sum256([]byte(adminPass)),
+		hasAdminPass:       adminPass != "",
+		adminTokenHash:     sha256.Sum256([]byte(adminTokStr)),
+		hasAdminToken:      adminTokStr != "",
+		secureCookie:       opts.SecureCookie,
+		allowSelfReg:       opts.AllowSelfRegistration,
+		sessionTTL:         ttl,
+		rememberSessionTTL: remTTL,
+		oidcIssuer:         strings.TrimSpace(opts.OIDCIssuer),
+		jwksURL:            strings.TrimSpace(opts.OIDCJWKSURL),
+		httpClient:         &http.Client{Timeout: 5 * time.Second},
+		rsaKeys:            make(map[string]*rsa.PublicKey),
+		jwksTTL:            10 * time.Minute,
+		jwksMinRefresh:     30 * time.Second,
 	}
 }
 
-// UpdateDynamicAuth hot-reloads dev login and OIDC settings, clearing cached JWKS keys when jwksURL changes.
-func (a *Authenticator) UpdateDynamicAuth(allowDevLogin bool, oidcIssuer, oidcJWKSURL string) {
+// Store returns the attached SQLite control-plane store (may be nil in JWT-only unit tests).
+func (a *Authenticator) Store() *store.Store {
+	return a.store
+}
+
+// AllowSelfRegistration reports whether public self-registration at /auth/register is currently enabled.
+func (a *Authenticator) AllowSelfRegistration() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.allowSelfReg
+}
+
+// SessionTTLs returns the active standard and "remember me" session durations.
+func (a *Authenticator) SessionTTLs() (time.Duration, time.Duration) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.sessionTTL, a.rememberSessionTTL
+}
+
+// UpdateDynamicAuth hot-reloads self-registration, session TTLs, and OIDC settings, clearing cached JWKS keys when jwksURL changes.
+func (a *Authenticator) UpdateDynamicAuth(allowSelfReg bool, sessionTTL, rememberSessionTTL time.Duration, oidcIssuer, oidcJWKSURL string) {
 	nextIssuer := strings.TrimSpace(oidcIssuer)
 	nextJWKS := strings.TrimSpace(oidcJWKSURL)
 	a.mu.Lock()
 	jwksChanged := a.jwksURL != nextJWKS
-	a.allowDevLogin = allowDevLogin
+	a.allowSelfReg = allowSelfReg
+	if sessionTTL > 0 {
+		a.sessionTTL = sessionTTL
+	}
+	if rememberSessionTTL >= a.sessionTTL {
+		a.rememberSessionTTL = rememberSessionTTL
+	}
 	a.oidcIssuer = nextIssuer
 	a.jwksURL = nextJWKS
 	if jwksChanged {
@@ -125,6 +182,65 @@ func (a *Authenticator) UpdateDynamicAuth(allowDevLogin bool, oidcIssuer, oidcJW
 		a.jwksAt = time.Time{}
 	}
 	a.mu.Unlock()
+}
+
+// StartSessionCleanupLoop periodically purges expired rows from user_sessions until ctx is cancelled.
+func (a *Authenticator) StartSessionCleanupLoop(ctx context.Context) {
+	if a.store == nil {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(sessionCleanupPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = a.store.DeleteExpiredSessions(ctx, time.Now().UTC())
+			}
+		}
+	}()
+}
+
+// CreateUserSession creates and persists a new stateful opaque browser session for username.
+func (a *Authenticator) CreateUserSession(ctx context.Context, username, userAgent, ipAddr string, rememberMe bool) (string, store.UserSessionRecord, error) {
+	if a.store == nil {
+		return "", store.UserSessionRecord{}, errors.New("auth: session store is not configured")
+	}
+	rawToken, err := GenerateRandomToken(32)
+	if err != nil {
+		return "", store.UserSessionRecord{}, fmt.Errorf("auth: generate session token: %w", err)
+	}
+	sidSuffix, err := GenerateRandomToken(12)
+	if err != nil {
+		return "", store.UserSessionRecord{}, fmt.Errorf("auth: generate session id: %w", err)
+	}
+	baseTTL, rememberTTL := a.SessionTTLs()
+	ttl := baseTTL
+	if rememberMe {
+		ttl = rememberTTL
+	}
+	now := time.Now().UTC()
+	ua := strings.TrimSpace(userAgent)
+	if len(ua) > 256 {
+		ua = ua[:256]
+	}
+	rec := store.UserSessionRecord{
+		SessionID:  "sess_" + sidSuffix,
+		TokenHash:  HashSessionToken(rawToken),
+		Username:   username,
+		UserAgent:  ua,
+		IPAddr:     strings.TrimSpace(ipAddr),
+		RememberMe: rememberMe,
+		CreatedAt:  now,
+		LastSeenAt: now,
+		ExpiresAt:  now.Add(ttl),
+	}
+	if err := a.store.CreateSession(ctx, rec); err != nil {
+		return "", store.UserSessionRecord{}, err
+	}
+	return rawToken, rec, nil
 }
 
 type jwtHeader struct {
@@ -142,13 +258,14 @@ type jwtClaims struct {
 	Iat      int64  `json:"iat,omitempty"`
 }
 
-// IssueSessionToken mints an HS256 JWT bound to tenantID and subject.
+// IssueSessionToken mints an HS256 JWT bound to tenantID and subject (for Bearer/programmatic API usage).
 func (a *Authenticator) IssueSessionToken(tenantID, subject string) (string, time.Time, error) {
 	if err := ValidateTenantID(tenantID); err != nil {
 		return "", time.Time{}, err
 	}
+	ttl, _ := a.SessionTTLs()
 	now := time.Now().UTC()
-	exp := now.Add(a.sessionTTL)
+	exp := now.Add(ttl)
 	headerBytes, _ := json.Marshal(jwtHeader{Alg: "HS256", Typ: "JWT"})
 	claimsBytes, _ := json.Marshal(jwtClaims{
 		Sub:      subject,
@@ -164,7 +281,7 @@ func (a *Authenticator) IssueSessionToken(tenantID, subject string) (string, tim
 	return signingInput + "." + sig, exp, nil
 }
 
-// SetSessionCookie writes the signed gateway cookie scoped to Path=/.
+// SetSessionCookie writes the gateway session cookie scoped to Path=/.
 func (a *Authenticator) SetSessionCookie(w http.ResponseWriter, token string, expires time.Time) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
@@ -204,8 +321,9 @@ func (a *Authenticator) VerifyAdminCredentials(username, password string) bool {
 
 // IssueAdminToken mints an HS256 JWT with role="admin" strictly for admin endpoints.
 func (a *Authenticator) IssueAdminToken(username string) (string, time.Time, error) {
+	ttl, _ := a.SessionTTLs()
 	now := time.Now().UTC()
-	exp := now.Add(a.sessionTTL)
+	exp := now.Add(ttl)
 	headerBytes, _ := json.Marshal(jwtHeader{Alg: "HS256", Typ: "JWT"})
 	claimsBytes, _ := json.Marshal(jwtClaims{
 		Sub:  username,
@@ -307,6 +425,12 @@ func (a *Authenticator) verifyHS256Claims(token string) (jwtClaims, error) {
 
 // AuthenticateRequest extracts and validates either an Authorization Bearer JWT or the gateway session cookie.
 func (a *Authenticator) AuthenticateRequest(r *http.Request) (Principal, error) {
+	return a.AuthenticateRequestAndRenew(nil, r)
+}
+
+// AuthenticateRequestAndRenew validates credentials and performs debounced sliding expiration renewal
+// for stateful SQLite cookie sessions when w is non-nil.
+func (a *Authenticator) AuthenticateRequestAndRenew(w http.ResponseWriter, r *http.Request) (Principal, error) {
 	if authz := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authz), "bearer ") {
 		token := strings.TrimSpace(authz[len("bearer "):])
 		return a.VerifyToken(token)
@@ -315,10 +439,60 @@ func (a *Authenticator) AuthenticateRequest(r *http.Request) (Principal, error) 
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
 		return Principal{}, errors.New("missing authentication credentials")
 	}
-	return a.VerifyToken(cookie.Value)
+	rawToken := strings.TrimSpace(cookie.Value)
+	if a.store == nil {
+		return a.VerifyToken(rawToken)
+	}
+
+	tokenHash := HashSessionToken(rawToken)
+	view, err := a.store.LookupSessionByTokenHash(r.Context(), tokenHash)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Principal{}, errors.New("invalid or expired session")
+		}
+		return Principal{}, err
+	}
+
+	now := time.Now().UTC()
+	if !view.Session.ExpiresAt.After(now) {
+		_ = a.store.DeleteSessionByHash(r.Context(), tokenHash)
+		return Principal{}, errors.New("session expired")
+	}
+	if view.User.Status != store.UserActive {
+		return Principal{}, ErrUserDisabled
+	}
+
+	baseTTL, rememberTTL := a.SessionTTLs()
+	ttl := baseTTL
+	if view.Session.RememberMe {
+		ttl = rememberTTL
+	}
+	effExpires := view.Session.ExpiresAt
+	// Only slide expires_at when w != nil so the browser cookie's Expires attribute stays in sync with SQLite.
+	needSlide := w != nil && effExpires.Sub(now) < ttl/2
+	needTouch := now.Sub(view.Session.LastSeenAt) >= sessionTouchInterval
+	if needSlide || needTouch {
+		var nextExpPtr *time.Time
+		if needSlide {
+			nextExp := now.Add(ttl)
+			nextExpPtr = &nextExp
+			effExpires = nextExp
+		}
+		if err := a.store.TouchSession(r.Context(), view.Session.SessionID, now, nextExpPtr); err == nil && nextExpPtr != nil {
+			a.SetSessionCookie(w, rawToken, *nextExpPtr)
+		}
+	}
+
+	return Principal{
+		TenantID:           view.User.Username,
+		Subject:            view.User.Username,
+		SessionID:          view.Session.SessionID,
+		MustChangePassword: view.User.MustChangePassword,
+		Expires:            effExpires,
+	}, nil
 }
 
-// VerifyToken validates an HS256 or RS256 JWT and resolves the caller's Principal.
+// VerifyToken validates an HS256 or RS256 (OIDC) JWT and resolves the caller's Principal.
 func (a *Authenticator) VerifyToken(token string) (Principal, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -400,39 +574,13 @@ func (a *Authenticator) VerifyToken(token string) (Principal, error) {
 	}, nil
 }
 
-// HandleDevLogin authenticates a local/development user via GET /auth/login?user=<tenant> when enabled.
-func (a *Authenticator) HandleDevLogin(w http.ResponseWriter, r *http.Request) {
-	a.mu.RLock()
-	allowed := a.allowDevLogin
-	a.mu.RUnlock()
-	if !allowed {
-		http.Error(w, "dev login disabled", http.StatusNotFound)
-		return
+// ClientIP extracts a clean client IP string from r.RemoteAddr (without trusting spoofable X-Forwarded-For by default).
+func ClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil {
+		return host
 	}
-	user := strings.TrimSpace(r.URL.Query().Get("user"))
-	if user == "" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(devLoginHTML))
-		return
-	}
-	if err := ValidateTenantID(user); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	token, exp, err := a.IssueSessionToken(user, user)
-	if err != nil {
-		http.Error(w, "failed to issue session", http.StatusInternalServerError)
-		return
-	}
-	a.SetSessionCookie(w, token, exp)
-	http.Redirect(w, r, "/u/"+user+"/", http.StatusFound)
-}
-
-// HandleLogout clears the gateway session cookie.
-func (a *Authenticator) HandleLogout(w http.ResponseWriter, r *http.Request) {
-	a.ClearSessionCookie(w)
-	http.Redirect(w, r, "/auth/login", http.StatusFound)
+	return strings.TrimSpace(r.RemoteAddr)
 }
 
 // IsCrossSiteRequest reports whether a browser marked the request as cross-site via Fetch Metadata
@@ -527,29 +675,3 @@ func (a *Authenticator) lookupRSAKey(kid string) (*rsa.PublicKey, error) {
 	}
 	return key, nil
 }
-
-const devLoginHTML = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>dsh-cloud Sign In</title>
-  <style>
-    body { font-family: system-ui, -apple-system, sans-serif; display: grid; place-items: center; min-height: 100vh; margin: 0; background: #0f172a; color: #e2e8f0; }
-    form { background: #1e293b; padding: 2rem; border-radius: 12px; width: min(360px, 90vw); box-shadow: 0 20px 40px rgba(0,0,0,.35); }
-    h1 { margin: 0 0 .5rem; font-size: 1.25rem; }
-    p { margin: 0 0 1.25rem; color: #94a3b8; font-size: .9rem; }
-    input { width: 100%; box-sizing: border-box; padding: .65rem .75rem; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; margin-bottom: 1rem; }
-    button { width: 100%; padding: .7rem; border: 0; border-radius: 8px; background: #3b82f6; color: #fff; font-weight: 600; cursor: pointer; }
-  </style>
-</head>
-<body>
-  <form method="GET" action="/auth/login">
-    <h1>DeepSeek Harness Cloud</h1>
-    <p>Enter a tenant ID (lowercase letters, digits, hyphens) to launch your isolated DSH workspace.</p>
-    <input name="user" placeholder="alice" pattern="[a-z0-9][a-z0-9_\-]{0,62}" required autofocus />
-    <button type="submit">Continue</button>
-  </form>
-</body>
-</html>
-`

@@ -54,7 +54,9 @@ type DynamicConfigView struct {
 	OutboundHTTPProxy           string `json:"outboundHttpProxy"`
 	ContainerImage              string `json:"containerImage"`
 	LLMProxyContainerHost       string `json:"llmProxyContainerHost"`
-	AllowDevLogin               bool   `json:"allowDevLogin"`
+	AllowSelfRegistration       bool   `json:"allowSelfRegistration"`
+	SessionTTL                  string `json:"sessionTtl"`
+	RememberSessionTTL          string `json:"rememberSessionTtl"`
 	OIDCIssuer                  string `json:"oidcIssuer"`
 	OIDCJWKSURL                 string `json:"oidcJwksUrl"`
 	UpstreamLLMBaseURL          string `json:"upstreamLlmBaseUrl"`
@@ -333,7 +335,9 @@ func toDynamicConfigView(c config.Config) DynamicConfigView {
 		OutboundHTTPProxy:           c.OutboundHTTPProxy,
 		ContainerImage:              c.ContainerImage,
 		LLMProxyContainerHost:       c.LLMProxyContainerHost,
-		AllowDevLogin:               c.AllowDevLogin,
+		AllowSelfRegistration:       c.AllowSelfRegistration,
+		SessionTTL:                  config.FormatDuration(c.SessionTTL),
+		RememberSessionTTL:          config.FormatDuration(c.RememberSessionTTL),
 		OIDCIssuer:                  c.OIDCIssuer,
 		OIDCJWKSURL:                 c.OIDCJWKSURL,
 		UpstreamLLMBaseURL:          c.UpstreamLLMBaseURL,
@@ -481,12 +485,24 @@ func applyRawOverride(dst *config.DynamicOverrides, key string, raw []byte) erro
 			return fmt.Errorf("llmProxyContainerHost must be a string")
 		}
 		dst.LLMProxyContainerHost = &v
-	case "allowDevLogin":
+	case "allowSelfRegistration":
 		var v bool
 		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("allowDevLogin must be a boolean")
+			return fmt.Errorf("allowSelfRegistration must be a boolean")
 		}
-		dst.AllowDevLogin = &v
+		dst.AllowSelfRegistration = &v
+	case "sessionTtl":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("sessionTtl must be a duration string")
+		}
+		dst.SessionTTL = &v
+	case "rememberSessionTtl":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("rememberSessionTtl must be a duration string")
+		}
+		dst.RememberSessionTTL = &v
 	case "oidcIssuer":
 		var v string
 		if err := json.Unmarshal(raw, &v); err != nil {

@@ -710,6 +710,31 @@ func TestSecurityHardeningSymlinkProbeSSRFAndDeleteNoResurrect(t *testing.T) {
 		t.Fatal("expected probeGuest to reject oversized (>64 KiB) status payload")
 	}
 
+	// 2b. probeGuest MUST send a loopback Host header even when dialing a container DNS endpoint.
+	var seenProbeHost string
+	hostCheckGuest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenProbeHost = r.Host
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ready":true,"activeTasks":false}`))
+	}))
+	defer hostCheckGuest.Close()
+	hostCheckDialer := &net.Dialer{Timeout: 2 * time.Second}
+	hostCheckAddr := strings.TrimPrefix(hostCheckGuest.URL, "http://")
+	gs, err := probeGuest(context.Background(), &runtime.InstanceHandle{
+		Endpoint: "http://dsh-cloud-alice:3080",
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return hostCheckDialer.DialContext(ctx, network, hostCheckAddr)
+			},
+		},
+	}, "secret-value")
+	if err != nil || !gs.Ready {
+		t.Fatalf("expected shared-network probeGuest to succeed, got gs=%+v err=%v", gs, err)
+	}
+	if seenProbeHost != "127.0.0.1:3080" {
+		t.Fatalf("expected loopback Host header 127.0.0.1:3080, got %q", seenProbeHost)
+	}
+
 	// 3. Concurrent EnsureRunning waiting during DeleteTenant MUST fail with ErrTenantDeleted instead of resurrecting.
 	stopEntered := make(chan struct{})
 	stopRelease := make(chan struct{})

@@ -36,16 +36,23 @@ func main() {
 	flag.StringVar(&cfg.CloudRoot, "cloud-root", cfg.CloudRoot, "Standalone dsh-cloud root containing images/ and guest-plugin/")
 	flag.StringVar(&cfg.DevRepoMount, "dev-repo-mount", cfg.DevRepoMount, "Optional read-only host deepseek-harness repository mount for local development")
 	flag.DurationVar(&cfg.IdleTimeout, "idle-timeout", cfg.IdleTimeout, "Idle duration before scale-to-zero")
-	flag.BoolVar(&cfg.AllowDevLogin, "allow-dev-login", cfg.AllowDevLogin, "Enable /auth/login?user=<tenant> local sign-in flow")
+	flag.BoolVar(&cfg.AllowSelfRegistration, "allow-self-registration", cfg.AllowSelfRegistration, "Allow public user self-registration at /auth/register")
 	flag.StringVar(&cfg.AdminUsername, "admin-username", cfg.AdminUsername, "Administrator username for /admin/login")
 	flag.StringVar(&cfg.AdminPassword, "admin-password", cfg.AdminPassword, "Administrator password for /admin/login")
 	flag.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "Optional bearer token for headless admin API automation")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	ephemeralAuthSecret := cfg.AuthSigningSecret == ""
 	if err := cfg.Validate(); err != nil {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
+	}
+	if ephemeralAuthSecret {
+		logger.Warn("DSH_CLOUD_AUTH_SECRET is not set; using an ephemeral random signing secret (admin sessions will reset on restart)")
+	}
+	if cfg.AdminPassword == "" && cfg.AdminToken == "" {
+		logger.Warn("neither DSH_CLOUD_ADMIN_PASSWORD (--admin-password) nor DSH_CLOUD_ADMIN_TOKEN is configured; /admin login is disabled until set")
 	}
 
 	runtimeCfg, err := config.NewRuntimeStore(cfg)
@@ -54,9 +61,6 @@ func main() {
 		os.Exit(1)
 	}
 	effective := runtimeCfg.Current()
-	if effective.AllowDevLogin {
-		logger.Warn("dev login is enabled (/auth/login?user=<tenant>); disable with --allow-dev-login=false in production")
-	}
 
 	st, err := store.Open(filepath.Join(effective.DataDir, "dsh-cloud.sqlite"))
 	if err != nil {
@@ -124,14 +128,21 @@ func main() {
 
 	authenticator := auth.New(auth.Options{
 		SigningSecret: effective.AuthSigningSecret,
-		AdminUsername: effective.AdminUsername,
-		AdminPassword: effective.AdminPassword,
-		AdminToken:    effective.AdminToken,
-		OIDCIssuer:    effective.OIDCIssuer,
-		OIDCJWKSURL:   effective.OIDCJWKSURL,
-		SecureCookie:  effective.IsPublicHTTPS(),
-		AllowDevLogin: effective.AllowDevLogin,
+		Store:         st,
+		BuildTenantRecord: func(ctx context.Context, username string) (store.TenantRecord, error) {
+			return manager.PrepareTenantRecord(ctx, username, nil, nil)
+		},
+		AdminUsername:         effective.AdminUsername,
+		AdminPassword:         effective.AdminPassword,
+		AdminToken:            effective.AdminToken,
+		OIDCIssuer:            effective.OIDCIssuer,
+		OIDCJWKSURL:           effective.OIDCJWKSURL,
+		SecureCookie:          effective.IsPublicHTTPS(),
+		AllowSelfRegistration: effective.AllowSelfRegistration,
+		SessionTTL:            effective.SessionTTL,
+		RememberSessionTTL:    effective.RememberSessionTTL,
 	})
+	authenticator.StartSessionCleanupLoop(rootCtx)
 
 	proxy := gateway.NewProxy(authenticator, manager, effective.IsPublicHTTPS(), effective.WakeHoldTimeout)
 	portalHandler := portal.NewHandler(authenticator, manager, effective.MaxImportArchiveBytes)
@@ -142,7 +153,7 @@ func main() {
 		manager.UpdateConfig(newCfg)
 		proxy.SetWakeHoldTimeout(newCfg.WakeHoldTimeout)
 		portalHandler.SetMaxImportBytes(newCfg.MaxImportArchiveBytes)
-		authenticator.UpdateDynamicAuth(newCfg.AllowDevLogin, newCfg.OIDCIssuer, newCfg.OIDCJWKSURL)
+		authenticator.UpdateDynamicAuth(newCfg.AllowSelfRegistration, newCfg.SessionTTL, newCfg.RememberSessionTTL, newCfg.OIDCIssuer, newCfg.OIDCJWKSURL)
 		if oldCfg.UpstreamLLMBaseURL != newCfg.UpstreamLLMBaseURL || oldCfg.MasterDeepSeekAPIKey != newCfg.MasterDeepSeekAPIKey {
 			if err := llmProxy.UpdateLegacyUpstream(newCfg.UpstreamLLMBaseURL, newCfg.MasterDeepSeekAPIKey); err != nil {
 				logger.Warn("failed to hot-reload legacy LLM upstream", "error", err)
@@ -156,8 +167,7 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	mux.HandleFunc("/auth/login", authenticator.HandleDevLogin)
-	mux.HandleFunc("/auth/logout", authenticator.HandleLogout)
+	authenticator.Register(mux)
 	adminHandler.Register(mux)
 	portalHandler.Register(mux)
 	mux.HandleFunc("/u/", proxy.ServeTenant)

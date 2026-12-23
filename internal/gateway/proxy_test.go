@@ -132,7 +132,7 @@ func TestGatewayRoutingTenantIsolationCookieRewriteAndWebSocket(t *testing.T) {
 	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
 	defer mgr.Shutdown(context.Background())
 
-	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret, AllowDevLogin: true})
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
 	aliceTok, _, _ := authenticator.IssueSessionToken("alice", "alice")
 
 	proxy := NewProxy(authenticator, mgr, true, 5*time.Second)
@@ -388,7 +388,7 @@ func TestWebSocketUpgradeDoesNotWakeStoppedInstance(t *testing.T) {
 	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
 	defer mgr.Shutdown(context.Background())
 
-	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret, AllowDevLogin: true})
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
 	aliceTok, _, _ := authenticator.IssueSessionToken("alice", "alice")
 	proxy := NewProxy(authenticator, mgr, true, 5*time.Second)
 
@@ -408,5 +408,158 @@ func TestWebSocketUpgradeDoesNotWakeStoppedInstance(t *testing.T) {
 	}
 	if _, running := mgr.GetRunning("alice"); running {
 		t.Fatal("WebSocket upgrade to stopped instance must not wake the tenant")
+	}
+}
+
+func TestGatewayAuthNextRedirectAndForcePasswordChange(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	drv := &proxyTestDriver{dataDir: dir}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	defer mgr.Shutdown(context.Background())
+
+	authenticator := auth.New(auth.Options{
+		SigningSecret: cfg.AuthSigningSecret,
+		Store:         st,
+		SessionTTL:    time.Hour,
+	})
+	proxy := NewProxy(authenticator, mgr, false, 5*time.Second)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/u/", proxy.ServeTenant)
+	mux.HandleFunc("/", proxy.ServeRoot)
+
+	// 1. Unauthenticated HTML request preserves safe next query param.
+	unauthReq := httptest.NewRequest(http.MethodGet, "/u/alice/chat?id=42", nil)
+	unauthReq.Header.Set("Accept", "text/html")
+	unauthRec := httptest.NewRecorder()
+	mux.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusFound || unauthRec.Header().Get("Location") != "/auth/login?next=%2Fu%2Falice%2Fchat%3Fid%3D42" {
+		t.Fatalf("expected 302 with next param, got %d loc=%q", unauthRec.Code, unauthRec.Header().Get("Location"))
+	}
+
+	// 2. User with must_change_password=true is forced to /account on HTML and 403 on API.
+	hash, _ := auth.HashPassword("temp-password-123")
+	if _, err := st.CreateUser(context.Background(), store.UserRecord{
+		Username:           "alice",
+		PasswordHash:       hash,
+		Status:             store.UserActive,
+		MustChangePassword: true,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	rawTok, _, err := authenticator.CreateUserSession(context.Background(), "alice", "TestAgent", "127.0.0.1", false)
+	if err != nil {
+		t.Fatalf("CreateUserSession: %v", err)
+	}
+
+	htmlReq := httptest.NewRequest(http.MethodGet, "/u/alice/", nil)
+	htmlReq.Header.Set("Accept", "text/html")
+	htmlReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: rawTok})
+	htmlRec := httptest.NewRecorder()
+	mux.ServeHTTP(htmlRec, htmlReq)
+	if htmlRec.Code != http.StatusFound || htmlRec.Header().Get("Location") != "/account?forcePasswordChange=1" {
+		t.Fatalf("expected 302 to /account?forcePasswordChange=1, got %d loc=%q", htmlRec.Code, htmlRec.Header().Get("Location"))
+	}
+
+	apiReq := httptest.NewRequest(http.MethodGet, "/u/alice/api/ping", nil)
+	apiReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: rawTok})
+	apiRec := httptest.NewRecorder()
+	mux.ServeHTTP(apiRec, apiReq)
+	if apiRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for mustChangePassword API request, got %d", apiRec.Code)
+	}
+}
+
+func TestGatewayWebSocketUpgradeDoesNotSlideSessionExpiry(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	drv := &proxyTestDriver{dataDir: dir}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	defer mgr.Shutdown(context.Background())
+
+	authenticator := auth.New(auth.Options{
+		SigningSecret:      cfg.AuthSigningSecret,
+		Store:              st,
+		SessionTTL:         10 * time.Minute,
+		RememberSessionTTL: time.Hour,
+	})
+	hash, _ := auth.HashPassword("password123")
+	if _, err := st.CreateUser(context.Background(), store.UserRecord{
+		Username:     "alice",
+		PasswordHash: hash,
+		Status:       store.UserActive,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	rawTok, sess, err := authenticator.CreateUserSession(context.Background(), "alice", "UA", "127.0.0.1", false)
+	if err != nil {
+		t.Fatalf("CreateUserSession: %v", err)
+	}
+	nearExpiry := time.Now().UTC().Add(3 * time.Minute)
+	if err := st.TouchSession(context.Background(), sess.SessionID, time.Now().UTC().Add(-7*time.Minute), &nearExpiry); err != nil {
+		t.Fatalf("TouchSession seed: %v", err)
+	}
+
+	proxy := NewProxy(authenticator, mgr, false, 5*time.Second)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/u/", proxy.ServeTenant)
+
+	// WebSocket upgrade must not slide DB expires_at (since hijacked WS responses drop w.Header Set-Cookie).
+	wsReq := httptest.NewRequest(http.MethodGet, "/u/alice/api/remote.mux", nil)
+	wsReq.Host = "127.0.0.1:8090"
+	wsReq.Header.Set("Connection", "Upgrade")
+	wsReq.Header.Set("Upgrade", "websocket")
+	wsReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: rawTok})
+	wsRec := httptest.NewRecorder()
+	mux.ServeHTTP(wsRec, wsReq)
+	if wsRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for stopped WS upgrade, got %d", wsRec.Code)
+	}
+	afterWS, err := st.LookupSessionByTokenHash(context.Background(), auth.HashSessionToken(rawTok))
+	if err != nil {
+		t.Fatalf("LookupSessionByTokenHash: %v", err)
+	}
+	if afterWS.Session.ExpiresAt.Sub(nearExpiry).Abs() > time.Second {
+		t.Fatalf("WebSocket upgrade must not slide DB expires_at: got %v want ~%v", afterWS.Session.ExpiresAt, nearExpiry)
+	}
+
+	// Normal HTTP request slides DB expires_at and returns refreshed Set-Cookie.
+	httpReq := httptest.NewRequest(http.MethodGet, "/u/alice/", nil)
+	httpReq.Header.Set("Accept", "text/html")
+	httpReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: rawTok})
+	httpRec := httptest.NewRecorder()
+	mux.ServeHTTP(httpRec, httpReq)
+	if httpRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 waking HTML, got %d", httpRec.Code)
+	}
+	afterHTTP, err := st.LookupSessionByTokenHash(context.Background(), auth.HashSessionToken(rawTok))
+	if err != nil {
+		t.Fatalf("LookupSessionByTokenHash after HTTP: %v", err)
+	}
+	if time.Until(afterHTTP.Session.ExpiresAt) < 8*time.Minute {
+		t.Fatalf("expected HTTP request to slide DB expires_at, got %v", time.Until(afterHTTP.Session.ExpiresAt))
+	}
+	if len(httpRec.Result().Cookies()) == 0 {
+		t.Fatal("expected HTTP response to emit refreshed Set-Cookie")
 	}
 }

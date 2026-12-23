@@ -1,0 +1,122 @@
+package auth
+
+import (
+	"embed"
+	"html"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+//go:embed assets/login.html assets/register.html assets/logout.html assets/auth.css
+var authAssets embed.FS
+
+func (a *Authenticator) serveLoginPage(w http.ResponseWriter, status int, errMsg, username, nextURL string) {
+	raw, err := authAssets.ReadFile("assets/login.html")
+	if err != nil {
+		http.Error(w, "login ui unavailable", http.StatusInternalServerError)
+		return
+	}
+	errBlock := ""
+	if errMsg != "" {
+		errBlock = `<div class="alert alert-danger" role="alert">` + html.EscapeString(errMsg) + `</div>`
+	}
+	registerLink := ""
+	if a.AllowSelfRegistration() {
+		href := "/auth/register"
+		if nextURL != "" {
+			href += "?next=" + url.QueryEscape(nextURL)
+		}
+		registerLink = `<div class="auth-footer">还没有账号？<a href="` + html.EscapeString(href) + `">立即注册</a></div>`
+	}
+	r := strings.NewReplacer(
+		"{{ERROR_BLOCK}}", errBlock,
+		"{{USERNAME}}", html.EscapeString(username),
+		"{{NEXT_URL}}", html.EscapeString(nextURL),
+		"{{REGISTER_FOOTER}}", registerLink,
+	)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(r.Replace(string(raw))))
+}
+
+func (a *Authenticator) serveRegisterPage(w http.ResponseWriter, status int, errMsg, username, displayName, email, nextURL string) {
+	raw, err := authAssets.ReadFile("assets/register.html")
+	if err != nil {
+		http.Error(w, "register ui unavailable", http.StatusInternalServerError)
+		return
+	}
+	errBlock := ""
+	if errMsg != "" {
+		errBlock = `<div class="alert alert-danger" role="alert">` + html.EscapeString(errMsg) + `</div>`
+	}
+	loginHref := "/auth/login"
+	if nextURL != "" {
+		loginHref += "?next=" + url.QueryEscape(nextURL)
+	}
+
+	disabledBlock := ""
+	formHiddenAttr := ""
+	if !a.AllowSelfRegistration() {
+		disabledBlock = `<div class="alert alert-warn" role="status">当前已关闭自助注册，请联系管理员为您开通账号。</div>`
+		formHiddenAttr = "hidden"
+	}
+
+	r := strings.NewReplacer(
+		"{{ERROR_BLOCK}}", errBlock,
+		"{{DISABLED_BLOCK}}", disabledBlock,
+		"{{FORM_HIDDEN}}", formHiddenAttr,
+		"{{USERNAME}}", html.EscapeString(username),
+		"{{DISPLAY_NAME}}", html.EscapeString(displayName),
+		"{{EMAIL}}", html.EscapeString(email),
+		"{{NEXT_URL}}", html.EscapeString(nextURL),
+		"{{LOGIN_HREF}}", html.EscapeString(loginHref),
+	)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(r.Replace(string(raw))))
+}
+
+func (a *Authenticator) serveLogoutConfirmPage(w http.ResponseWriter) {
+	raw, err := authAssets.ReadFile("assets/logout.html")
+	if err != nil {
+		http.Error(w, "logout ui unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+// HandleAsset serves static stylesheet assets for /auth/* and /account pages.
+func (a *Authenticator) HandleAsset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/auth/assets/")
+	var assetPath, contentType string
+	switch name {
+	case "auth.css":
+		assetPath = "assets/auth.css"
+		contentType = "text/css; charset=utf-8"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	data, err := authAssets.ReadFile(assetPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(data)
+	}
+}

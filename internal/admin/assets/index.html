@@ -53,6 +53,17 @@
             <span class="nav-count" id="nav-instance-count">0</span>
           </button>
 
+          <button type="button" class="nav-item" data-nav="users">
+            <svg class="nav-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+              <circle cx="9" cy="7" r="4"/>
+              <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
+              <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+            </svg>
+            <span class="nav-label">用户管理</span>
+            <span class="nav-count" id="nav-user-count">0</span>
+          </button>
+
           <button type="button" class="nav-item" data-nav="config">
             <svg class="nav-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
@@ -124,6 +135,18 @@
             <span id="poll-label">自动刷新 5s</span>
           </button>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-reload-instances" title="立即刷新实例列表">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+            </svg>
+            刷新
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-new-user" hidden>
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+            </svg>
+            新建用户
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-reload-users" title="立即刷新用户列表" hidden>
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
             </svg>
@@ -232,6 +255,84 @@
           </div>
         </section>
 
+        <!-- VIEW 0.5: User Management -->
+        <section id="view-users" class="view-section" hidden aria-label="用户管理">
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <span class="kpi-label">总用户数</span>
+              <span class="kpi-value" id="u-kpi-total">0</span>
+              <span class="kpi-sub">已注册本地账号</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">正常启用</span>
+              <span class="kpi-value is-ok" id="u-kpi-active">0</span>
+              <span class="kpi-sub">允许登录工作区</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">已停用</span>
+              <span class="kpi-value" id="u-kpi-disabled">0</span>
+              <span class="kpi-sub">会话已吊销</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">活跃会话数</span>
+              <span class="kpi-value is-info" id="u-kpi-sessions">0</span>
+              <span class="kpi-sub">跨设备在线总数</span>
+            </div>
+          </div>
+
+          <div id="unbound-tenants-banner" class="callout callout-info" style="margin-bottom:1rem;" hidden>
+            <div class="callout-body">
+              <strong>发现未绑定账号的历史租户</strong>
+              <span>以下已有数据卷的租户尚未创建本地登录账号，可一键为其补建账号并保留原数据：</span>
+              <div id="unbound-tenants-list" style="display:flex;flex-wrap:wrap;gap:0.45rem;margin-top:0.5rem;"></div>
+            </div>
+          </div>
+
+          <div class="toolbar-row">
+            <div class="seg-tabs" role="tablist" aria-label="用户状态筛选">
+              <button type="button" class="pill-btn is-active" data-user-filter="all" role="tab" aria-selected="true">全部 <span class="tab-num" id="u-tab-all">0</span></button>
+              <button type="button" class="pill-btn" data-user-filter="active" role="tab" aria-selected="false">启用 <span class="tab-num" id="u-tab-active">0</span></button>
+              <button type="button" class="pill-btn" data-user-filter="disabled" role="tab" aria-selected="false">已停用 <span class="tab-num" id="u-tab-disabled">0</span></button>
+            </div>
+
+            <search class="search-box">
+              <label for="user-search" class="visually-hidden">搜索用户</label>
+              <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+              </svg>
+              <input id="user-search" type="search" placeholder="搜索用户名 / 昵称 / 邮箱…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+            </search>
+          </div>
+
+          <div class="instance-table-wrap" tabindex="0" role="region" aria-label="用户列表">
+            <table class="instance-table">
+              <caption class="visually-hidden">全部普通用户账号、状态、租户实例、活跃会话与管理操作</caption>
+              <thead>
+                <tr>
+                  <th scope="col">用户名 / 资料</th>
+                  <th scope="col">账号状态</th>
+                  <th scope="col">关联租户 / Token</th>
+                  <th scope="col">活跃会话</th>
+                  <th scope="col">最近登录 / 创建时间</th>
+                  <th scope="col" class="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody id="users-tbody">
+                <tr><td colspan="6" class="muted-text" style="padding:1.5rem;text-align:center;">加载中…</td></tr>
+              </tbody>
+            </table>
+            <div id="users-empty" class="empty-state" hidden>
+              <strong>暂无用户账号</strong>
+              <span>点击右上角「新建用户」创建账号，或让用户在 <code>/auth/register</code> 自助注册。</span>
+            </div>
+          </div>
+
+          <div class="instances-footer">
+            <span id="users-footer-meta">共 0 个用户</span>
+            <span>密码采用 Argon2id 哈希存储</span>
+          </div>
+        </section>
+
         <!-- VIEW 1: Dynamic Config Center -->
         <section id="view-config" class="view-section" hidden aria-labelledby="page-title">
           <!-- Tabs + Search -->
@@ -241,7 +342,7 @@
               <button type="button" class="pill-btn" data-cat="lifecycle" role="tab" aria-selected="false">生命周期</button>
               <button type="button" class="pill-btn" data-cat="resources" role="tab" aria-selected="false">资源与网络</button>
               <button type="button" class="pill-btn" data-cat="auth" role="tab" aria-selected="false">鉴权与回退</button>
-              <button type="button" class="pill-btn" data-cat="all" role="tab" aria-selected="false">全部 <span class="tab-num">20</span></button>
+              <button type="button" class="pill-btn" data-cat="all" role="tab" aria-selected="false">全部 <span class="tab-num">23</span></button>
             </div>
 
             <search class="search-box">
@@ -249,15 +350,8 @@
               <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
               </svg>
-              <input id="cfg-search" type="search" placeholder="搜索全部 20 项配置…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+              <input id="cfg-search" type="search" placeholder="搜索全部 23 项配置…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
             </search>
-          </div>
-
-          <div id="dev-login-warning" class="callout callout-warn" hidden>
-            <div class="callout-body">
-              <strong>未配置 OIDC JWKS 时关闭开发登录</strong>
-              <span>当前 <code>OIDC JWKS URL</code> 为空，关闭后普通租户将无法通过 <code>/auth/login</code> 登录（管理员 <code>/admin/login</code> 不受影响）。</span>
-            </div>
           </div>
 
           <form id="dynamic-config-form" novalidate>
@@ -652,6 +746,102 @@
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost btn-sm" id="del-cancel-btn">取消</button>
         <button type="submit" class="btn btn-danger btn-sm" id="del-submit-btn">确认删除</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Create User Dialog -->
+  <dialog id="create-user-dialog" class="modal-dialog modal-wide" aria-labelledby="cu-title">
+    <form id="create-user-form" class="modal-form">
+      <div class="modal-head">
+        <h2 id="cu-title">新建用户账号</h2>
+      </div>
+      <div id="cu-error" class="alert alert-danger" style="margin-bottom:0;" hidden></div>
+      <div class="field">
+        <label for="cu-username">用户名（同时映射为租户 ID <code>/u/&lt;username&gt;/</code>）</label>
+        <input id="cu-username" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="alice" required />
+      </div>
+      <div class="quota-form-grid">
+        <div class="field">
+          <label for="cu-display-name">昵称（选填）</label>
+          <input id="cu-display-name" type="text" maxlength="64" placeholder="Alice" />
+        </div>
+        <div class="field">
+          <label for="cu-email">邮箱（选填）</label>
+          <input id="cu-email" type="email" maxlength="120" placeholder="alice@example.com" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="cu-password">初始密码（至少 8 位）</label>
+        <div class="quota-unit-row">
+          <input id="cu-password" type="password" minlength="8" maxlength="128" required />
+          <button type="button" class="btn btn-secondary btn-sm" id="cu-gen-pwd">随机生成</button>
+        </div>
+      </div>
+      <label class="check-inline modal-extra">
+        <input id="cu-must-change" type="checkbox" checked />
+        <span>要求用户首次登录时修改密码</span>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="cu-cancel-btn">取消</button>
+        <button type="submit" class="btn btn-primary btn-sm" id="cu-submit-btn">创建用户</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Reset Password Dialog -->
+  <dialog id="reset-password-dialog" class="modal-dialog" aria-labelledby="rp-title">
+    <form id="reset-password-form" class="modal-form">
+      <div class="modal-head">
+        <h2 id="rp-title">重置密码 · <code id="rp-username"></code></h2>
+      </div>
+      <div id="rp-error" class="alert alert-danger" style="margin-bottom:0;" hidden></div>
+      <p class="modal-desc">重置密码将立即吊销该用户在所有设备上的现有会话。</p>
+      <div class="field">
+        <label for="rp-password">新密码（至少 8 位）</label>
+        <div class="quota-unit-row">
+          <input id="rp-password" type="password" minlength="8" maxlength="128" required />
+          <button type="button" class="btn btn-secondary btn-sm" id="rp-gen-pwd">随机生成</button>
+        </div>
+      </div>
+      <label class="check-inline modal-extra">
+        <input id="rp-must-change" type="checkbox" checked />
+        <span>要求用户下次登录时修改密码</span>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="rp-cancel-btn">取消</button>
+        <button type="submit" class="btn btn-primary btn-sm" id="rp-submit-btn">确认重置</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Delete User Dialog -->
+  <dialog id="delete-user-dialog" class="modal-dialog modal-wide" aria-labelledby="du-title">
+    <form id="delete-user-form" class="modal-form">
+      <div class="modal-head">
+        <h2 id="du-title">删除用户 · <code id="du-username"></code></h2>
+      </div>
+      <div id="du-error" class="alert alert-danger" style="margin-bottom:0;" hidden></div>
+      <p class="modal-desc">将删除该用户的登录凭据与所有活跃会话。默认保留租户数据卷，可按需一并清理。</p>
+      <label class="check-inline modal-extra">
+        <input id="du-delete-tenant" type="checkbox" />
+        <span>同时停止并删除关联的租户实例记录</span>
+      </label>
+      <label class="check-inline modal-extra">
+        <input id="du-delete-volume" type="checkbox" />
+        <span>同时彻底删除宿主机数据卷（不可恢复）</span>
+      </label>
+      <label class="check-inline modal-extra">
+        <input id="du-force" type="checkbox" />
+        <span>若实例存在活跃任务则强制停止（force=1）</span>
+      </label>
+      <div id="du-confirm-wrap" class="delete-confirm-box" hidden>
+        <label for="du-confirm-input">请输入用户名 <code id="du-confirm-target"></code> 以确认永久删除数据卷</label>
+        <input id="du-confirm-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="输入完整用户名" />
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="du-cancel-btn">取消</button>
+        <button type="submit" class="btn btn-danger btn-sm" id="du-submit-btn">确认删除</button>
       </div>
     </form>
   </dialog>

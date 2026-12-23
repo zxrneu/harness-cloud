@@ -161,6 +161,36 @@ CREATE TABLE IF NOT EXISTS llm_providers (
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS users (
+	username TEXT PRIMARY KEY,
+	display_name TEXT NOT NULL DEFAULT '',
+	email TEXT NOT NULL DEFAULT '',
+	password_hash TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'active',
+	must_change_password INTEGER NOT NULL DEFAULT 0,
+	last_login_at TEXT,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+	session_id TEXT PRIMARY KEY,
+	token_hash TEXT NOT NULL UNIQUE,
+	username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+	user_agent TEXT NOT NULL DEFAULT '',
+	ip_addr TEXT NOT NULL DEFAULT '',
+	remember_me INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	last_seen_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_sessions_username
+	ON user_sessions(username);
+
+CREATE INDEX IF NOT EXISTS idx_user_sessions_expires
+	ON user_sessions(expires_at);
 `
 	if _, err := db.Exec(ddl); err != nil {
 		return fmt.Errorf("store: migrate schema: %w", err)

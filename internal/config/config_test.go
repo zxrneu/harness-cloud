@@ -44,4 +44,34 @@ func TestValidateHostDataDirAndContainerNetwork(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("validates session TTL invariants and does not set default weak admin password", func(t *testing.T) {
+		cfg := Default()
+		cfg.DataDir = t.TempDir()
+		cfg.AdminPassword = ""
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.AdminPassword != "" {
+			t.Fatalf("expected empty AdminPassword without fallback, got %q", cfg.AdminPassword)
+		}
+		if cfg.AuthSigningSecret == "" {
+			t.Fatal("expected ephemeral AuthSigningSecret to be generated")
+		}
+
+		bad := Default()
+		bad.DataDir = t.TempDir()
+		bad.SessionTTL = 60_000_000_000 // 1m < 5m
+		if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "SessionTTL") {
+			t.Fatalf("expected SessionTTL error, got %v", err)
+		}
+
+		badRem := Default()
+		badRem.DataDir = t.TempDir()
+		badRem.SessionTTL = 24 * 3600_000_000_000
+		badRem.RememberSessionTTL = 12 * 3600_000_000_000
+		if err := badRem.Validate(); err == nil || !strings.Contains(err.Error(), "RememberSessionTTL") {
+			t.Fatalf("expected RememberSessionTTL error, got %v", err)
+		}
+	})
 }

@@ -143,3 +143,101 @@ func TestDesktopDshHomeExportImportAndTraversalRejection(t *testing.T) {
 		t.Fatalf("expected 500 refusing symlinked .dsh export, got %d", recSym.Code)
 	}
 }
+
+func TestAccountProfilePasswordRotationAndSessions(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	_ = cfg.Validate()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "", st)
+	drv := &noopDriver{dataDir: dir}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	authenticator := auth.New(auth.Options{
+		SigningSecret: cfg.AuthSigningSecret,
+		Store:         st,
+		SessionTTL:    time.Hour,
+	})
+
+	hash, _ := auth.HashPassword("initial-pass-123")
+	if _, err := st.CreateUser(context.Background(), store.UserRecord{
+		Username:           "alice",
+		DisplayName:        "Alice",
+		Email:              "alice@example.com",
+		PasswordHash:       hash,
+		Status:             store.UserActive,
+		MustChangePassword: true,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok1, _, err := authenticator.CreateUserSession(context.Background(), "alice", "Device1", "127.0.0.1", false)
+	if err != nil {
+		t.Fatalf("CreateUserSession 1: %v", err)
+	}
+	tok2, _, err := authenticator.CreateUserSession(context.Background(), "alice", "Device2", "127.0.0.2", true)
+	if err != nil {
+		t.Fatalf("CreateUserSession 2: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	NewHandler(authenticator, mgr, 10*1024*1024).Register(mux)
+
+	// MustChangePassword blocks /cloud-api/v1/me/start with 403, but allows /account and /password.
+	reqStart := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/me/start", nil)
+	reqStart.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: tok1})
+	recStart := httptest.NewRecorder()
+	mux.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for start while mustChangePassword=true, got %d", recStart.Code)
+	}
+
+	reqAcct := httptest.NewRequest(http.MethodGet, "/account", nil)
+	reqAcct.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: tok1})
+	recAcct := httptest.NewRecorder()
+	mux.ServeHTTP(recAcct, reqAcct)
+	if recAcct.Code != http.StatusOK || !strings.Contains(recAcct.Body.String(), "alice") {
+		t.Fatalf("expected 200 /account page, got %d", recAcct.Code)
+	}
+
+	// Change password rotates tok1 into a new cookie and revokes tok2 (and old tok1).
+	reqPw := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/me/password", strings.NewReader(`{"currentPassword":"initial-pass-123","newPassword":"new-strong-password-456","confirmPassword":"new-strong-password-456"}`))
+	reqPw.Header.Set("Content-Type", "application/json")
+	reqPw.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: tok1})
+	recPw := httptest.NewRecorder()
+	mux.ServeHTTP(recPw, reqPw)
+	if recPw.Code != http.StatusOK {
+		t.Fatalf("change password expected 200, got %d body=%s", recPw.Code, recPw.Body.String())
+	}
+
+	var rotatedCookie *http.Cookie
+	for _, c := range recPw.Result().Cookies() {
+		if c.Name == auth.SessionCookieName {
+			rotatedCookie = c
+		}
+	}
+	if rotatedCookie == nil || rotatedCookie.Value == "" || rotatedCookie.Value == tok1 {
+		t.Fatal("expected a rotated session cookie after password change")
+	}
+
+	// Old device 2 session must be revoked.
+	reqOld2 := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/sessions", nil)
+	reqOld2.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: tok2})
+	recOld2 := httptest.NewRecorder()
+	mux.ServeHTTP(recOld2, reqOld2)
+	if recOld2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked device 2 session, got %d", recOld2.Code)
+	}
+
+	// Rotated session works and mustChangePassword is now false.
+	reqNew := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/profile", nil)
+	reqNew.AddCookie(rotatedCookie)
+	recNew := httptest.NewRecorder()
+	mux.ServeHTTP(recNew, reqNew)
+	if recNew.Code != http.StatusOK || !strings.Contains(recNew.Body.String(), `"mustChangePassword":false`) {
+		t.Fatalf("expected 200 profile with mustChangePassword=false, got %d body=%s", recNew.Code, recNew.Body.String())
+	}
+}

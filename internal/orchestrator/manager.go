@@ -458,6 +458,14 @@ func probeGuest(ctx context.Context, handle *runtime.InstanceHandle, secret stri
 	if err != nil {
 		return GuestStatus{}, err
 	}
+	// Always present a loopback Host header so DSH web's Host/Origin guard accepts internal
+	// status probes even when handle.Endpoint uses a shared-network container hostname (e.g.
+	// http://dsh-cloud-<tenant>:3080) or vsock endpoint.
+	if port := req.URL.Port(); port != "" {
+		req.Host = "127.0.0.1:" + port
+	} else {
+		req.Host = "127.0.0.1"
+	}
 	req.Header.Set(GatewaySecretHeader, secret)
 	client := &http.Client{
 		Transport: handle.Transport,

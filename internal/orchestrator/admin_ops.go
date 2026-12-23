@@ -160,21 +160,17 @@ func (m *Manager) GetInstanceDetail(ctx context.Context, tenantID string) (Admin
 	return view, nil
 }
 
-// ProvisionTenant pre-creates a new tenant volume and SQLite record, optionally starting the instance immediately.
-func (m *Manager) ProvisionTenant(ctx context.Context, tenantID string, llmTokenQuota, diskQuotaBytes *int64, startNow bool) (AdminInstanceView, error) {
+// PrepareTenantRecord ensures the tenant volume exists and returns a populated TenantRecord
+// using effective default quotas unless explicitly overridden.
+func (m *Manager) PrepareTenantRecord(ctx context.Context, tenantID string, llmTokenQuota, diskQuotaBytes *int64) (store.TenantRecord, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
-		return AdminInstanceView{}, err
+		return store.TenantRecord{}, err
 	}
 	if llmTokenQuota != nil && *llmTokenQuota < 0 {
-		return AdminInstanceView{}, errors.New("llmTokenQuota must be >= 0")
+		return store.TenantRecord{}, errors.New("llmTokenQuota must be >= 0")
 	}
 	if diskQuotaBytes != nil && *diskQuotaBytes < 0 {
-		return AdminInstanceView{}, errors.New("diskQuotaBytes must be >= 0")
-	}
-	if _, err := m.store.GetTenant(ctx, tenantID); err == nil {
-		return AdminInstanceView{}, ErrTenantAlreadyExists
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return AdminInstanceView{}, err
+		return store.TenantRecord{}, errors.New("diskQuotaBytes must be >= 0")
 	}
 
 	cfg := m.config()
@@ -193,23 +189,42 @@ func (m *Manager) ProvisionTenant(ctx context.Context, tenantID string, llmToken
 		var err error
 		volumePath, err = m.driver.EnsureVolume(ctx, tenantID, effDiskQuota)
 		if err != nil {
-			return AdminInstanceView{}, err
+			return store.TenantRecord{}, err
 		}
 	} else {
 		volumePath = filepath.Join(cfg.DataDir, "tenants", tenantID, "home")
 		if err := os.MkdirAll(filepath.Join(volumePath, ".dsh"), 0o700); err != nil {
-			return AdminInstanceView{}, fmt.Errorf("orchestrator: ensure tenant dir: %w", err)
+			return store.TenantRecord{}, fmt.Errorf("orchestrator: ensure tenant dir: %w", err)
 		}
 	}
 
-	if _, err := m.store.CreateTenant(ctx, store.TenantRecord{
+	return store.TenantRecord{
 		TenantID:       tenantID,
 		NodeID:         cfg.NodeID,
 		Driver:         driverName,
 		VolumePath:     volumePath,
 		DiskQuotaBytes: effDiskQuota,
 		LLMTokenQuota:  effTokenQuota,
-	}); err != nil {
+	}, nil
+}
+
+// ProvisionTenant pre-creates a new tenant volume and SQLite record, optionally starting the instance immediately.
+func (m *Manager) ProvisionTenant(ctx context.Context, tenantID string, llmTokenQuota, diskQuotaBytes *int64, startNow bool) (AdminInstanceView, error) {
+	if err := auth.ValidateTenantID(tenantID); err != nil {
+		return AdminInstanceView{}, err
+	}
+	if _, err := m.store.GetTenant(ctx, tenantID); err == nil {
+		return AdminInstanceView{}, ErrTenantAlreadyExists
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return AdminInstanceView{}, err
+	}
+
+	tenantRec, err := m.PrepareTenantRecord(ctx, tenantID, llmTokenQuota, diskQuotaBytes)
+	if err != nil {
+		return AdminInstanceView{}, err
+	}
+
+	if _, err := m.store.CreateTenant(ctx, tenantRec); err != nil {
 		if errors.Is(err, store.ErrTenantAlreadyExists) {
 			return AdminInstanceView{}, ErrTenantAlreadyExists
 		}

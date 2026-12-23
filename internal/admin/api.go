@@ -113,6 +113,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/cloud-api/v1/admin/config/reset", h.handleAdminConfigReset)
 	mux.HandleFunc("/cloud-api/v1/admin/instances", h.handleInstancesRoot)
 	mux.HandleFunc("/cloud-api/v1/admin/instances/", h.handleInstanceItem)
+	mux.HandleFunc("/cloud-api/v1/admin/users", h.handleUsersRoot)
+	mux.HandleFunc("/cloud-api/v1/admin/users/", h.handleUserItem)
 	mux.HandleFunc("/cloud-api/v1/admin/llm/providers", h.handleProvidersRoot)
 	mux.HandleFunc("/cloud-api/v1/admin/llm/providers/", h.handleProviderItem)
 	mux.HandleFunc("/cloud-api/v1/admin/llm/discover-models", h.handleDiscoverModels)

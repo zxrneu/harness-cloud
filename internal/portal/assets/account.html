@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>dsh-cloud — 个人账户</title>
+  <link rel="stylesheet" href="/auth/assets/auth.css" />
+  <style>
+    .acct-shell { max-width: 860px; margin: 0 auto; padding: 1.75rem 1.25rem 3rem; }
+    .acct-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1.5rem; }
+    .acct-title { display: flex; align-items: center; gap: 0.85rem; }
+    .acct-title h1 { margin: 0 0 0.15rem; font-size: 1.2rem; }
+    .acct-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+    .acct-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: 1rem; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 1.35rem; }
+    .card h2 { margin: 0 0 0.25rem; font-size: 1rem; font-weight: 600; }
+    .card-sub { margin: 0 0 1rem; color: var(--text-secondary); font-size: 0.82rem; }
+    .stat-row { display: flex; justify-content: space-between; align-items: center; padding: 0.5rem 0; border-bottom: 1px solid var(--border); font-size: 0.86rem; }
+    .stat-row:last-of-type { border-bottom: 0; }
+    .badge { display: inline-flex; align-items: center; padding: 0.15rem 0.5rem; border-radius: 999px; font-size: 0.74rem; font-weight: 600; border: 1px solid var(--border-strong); background: var(--surface-raised); color: var(--text-secondary); }
+    .badge-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+    .badge-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
+    .progress { height: 6px; border-radius: 999px; background: var(--surface-hover); overflow: hidden; margin-top: 0.45rem; }
+    .progress-bar { height: 100%; background: var(--accent); width: 0%; transition: width 0.25s ease; }
+    .session-list { display: flex; flex-direction: column; gap: 0.65rem; }
+    .session-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.8rem 0.95rem; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface-raised); }
+    .session-meta { font-size: 0.8rem; color: var(--text-secondary); margin-top: 0.2rem; }
+    .session-ua { font-weight: 500; font-size: 0.86rem; word-break: break-word; }
+    .card-head-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.9rem; }
+    .btn-sm { padding: 0.38rem 0.7rem; font-size: 0.8rem; }
+    .inline-msg { margin-bottom: 0.85rem; }
+    @media (max-width: 720px) { .acct-grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main class="acct-shell">
+    <header class="acct-header">
+      <div class="acct-title">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
+        </div>
+        <div>
+          <h1>个人账户 · <code>{{USERNAME}}</code></h1>
+          <p class="muted-text">管理密码、个人资料、活跃登录设备与工作区状态</p>
+        </div>
+      </div>
+      <div class="acct-actions">
+        <a id="btn-open-workspace" href="/u/{{USERNAME}}/" class="btn btn-primary">进入工作区</a>
+        <form method="POST" action="/auth/logout" style="margin:0;">
+          <button type="submit" class="btn btn-secondary">退出登录</button>
+        </form>
+      </div>
+    </header>
+
+    <div id="force-change-banner" class="alert alert-warn" role="alert" hidden>
+      <strong>需要修改密码：</strong>管理员已重置或预设了你的密码，请先在下方完成密码修改，修改后即可进入工作区。
+    </div>
+
+    <div id="global-toast" class="alert" role="status" aria-live="polite" hidden></div>
+
+    <div class="acct-grid">
+      <section class="card" aria-labelledby="profile-heading">
+        <h2 id="profile-heading">个人资料</h2>
+        <p class="card-sub">用户名与工作区路径 <code>/u/{{USERNAME}}/</code> 绑定，不可修改。</p>
+        <div id="profile-msg" class="inline-msg" hidden></div>
+        <form id="profile-form">
+          <div class="field">
+            <label for="display-name">昵称</label>
+            <input id="display-name" name="displayName" type="text" maxlength="64" placeholder="设置显示名称" />
+          </div>
+          <div class="field">
+            <label for="email">邮箱</label>
+            <input id="email" name="email" type="email" maxlength="120" placeholder="you@example.com" />
+          </div>
+          <button type="submit" class="btn btn-primary">保存资料</button>
+        </form>
+
+        <div style="margin-top:1.35rem;padding-top:1rem;border-top:1px solid var(--border);">
+          <div class="card-head-row" style="margin-bottom:0.5rem;">
+            <h2 style="margin:0;font-size:0.95rem;">工作区状态与额度</h2>
+            <button type="button" id="btn-refresh-status" class="btn btn-secondary btn-sm">刷新</button>
+          </div>
+          <div class="stat-row"><span>实例状态</span><span id="ws-state" class="badge">加载中...</span></div>
+          <div class="stat-row"><span>LLM Token 用量</span><span id="ws-tokens">—</span></div>
+          <div class="progress" aria-hidden="true"><div id="ws-token-bar" class="progress-bar"></div></div>
+          <div style="display:flex;gap:0.5rem;margin-top:0.85rem;">
+            <button type="button" id="btn-ws-start" class="btn btn-secondary btn-sm">启动工作区</button>
+            <button type="button" id="btn-ws-stop" class="btn btn-secondary btn-sm">停止工作区</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="password-heading">
+        <h2 id="password-heading">修改密码</h2>
+        <p class="card-sub">修改密码后将自动轮换当前凭证，并立即注销其他全部设备的登录会话。</p>
+        <div id="password-msg" class="inline-msg" hidden></div>
+        <form id="password-form">
+          <div class="field">
+            <label for="current-password">当前密码</label>
+            <input id="current-password" name="currentPassword" type="password" autocomplete="current-password" required />
+          </div>
+          <div class="field">
+            <label for="new-password">新密码</label>
+            <input id="new-password" name="newPassword" type="password" minlength="8" maxlength="128" autocomplete="new-password" required />
+            <p class="field-hint">至少 8 位字符。</p>
+          </div>
+          <div class="field">
+            <label for="confirm-password">确认新密码</label>
+            <input id="confirm-password" name="confirmPassword" type="password" minlength="8" maxlength="128" autocomplete="new-password" required />
+          </div>
+          <button type="submit" class="btn btn-primary btn-block">更新密码</button>
+        </form>
+      </section>
+    </div>
+
+    <section class="card" aria-labelledby="sessions-heading">
+      <div class="card-head-row">
+        <div>
+          <h2 id="sessions-heading">活跃登录设备</h2>
+          <p class="card-sub" style="margin-bottom:0;">可随时远程下线异常设备，或一键退出全部设备。</p>
+        </div>
+        <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+          <button type="button" id="btn-revoke-others" class="btn btn-secondary btn-sm">下线其他设备</button>
+          <button type="button" id="btn-logout-all" class="btn btn-danger btn-sm">退出全部设备</button>
+        </div>
+      </div>
+      <div id="session-list" class="session-list">
+        <p class="muted-text">正在加载会话列表...</p>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const $ = (id) => document.getElementById(id);
+      let mustChange = false;
+
+      function fmtTime(iso) {
+        if (!iso) return '—';
+        try { return new Date(iso).toLocaleString(); } catch (_) { return iso; }
+      }
+
+      function showMsg(el, kind, text) {
+        el.className = 'alert ' + (kind === 'ok' ? 'alert-ok' : kind === 'warn' ? 'alert-warn' : 'alert-danger') + ' inline-msg';
+        el.textContent = text;
+        el.hidden = false;
+      }
+
+      function showToast(kind, text) {
+        const el = $('global-toast');
+        el.className = 'alert ' + (kind === 'ok' ? 'alert-ok' : 'alert-danger');
+        el.textContent = text;
+        el.hidden = false;
+        setTimeout(() => { el.hidden = true; }, 4500);
+      }
+
+      function syncMustChangeUI() {
+        $('force-change-banner').hidden = !mustChange;
+        const wsBtn = $('btn-open-workspace');
+        if (mustChange) {
+          wsBtn.setAttribute('aria-disabled', 'true');
+          wsBtn.style.pointerEvents = 'none';
+          wsBtn.style.opacity = '0.5';
+        } else {
+          wsBtn.removeAttribute('aria-disabled');
+          wsBtn.style.pointerEvents = '';
+          wsBtn.style.opacity = '';
+        }
+      }
+
+      async function loadProfile() {
+        const res = await fetch('/cloud-api/v1/me/profile', { credentials: 'same-origin' });
+        if (res.status === 401) { window.location.href = '/auth/login?next=/account'; return; }
+        if (!res.ok) return;
+        const data = await res.json();
+        const p = data.profile || {};
+        $('display-name').value = p.displayName || '';
+        $('email').value = p.email || '';
+        mustChange = Boolean(p.mustChangePassword);
+        syncMustChangeUI();
+      }
+
+      async function loadStatus() {
+        const res = await fetch('/cloud-api/v1/me/status', { credentials: 'same-origin' });
+        if (!res.ok) return;
+        const s = await res.json();
+        const badge = $('ws-state');
+        badge.textContent = s.state || 'stopped';
+        badge.className = 'badge ' + (s.state === 'running' ? 'badge-ok' : s.state === 'starting' ? 'badge-warn' : '');
+        const used = Number(s.llmTokensUsed || 0);
+        const quota = Number(s.llmTokenQuota || 0);
+        $('ws-tokens').textContent = quota > 0 ? `${used.toLocaleString()} / ${quota.toLocaleString()}` : `${used.toLocaleString()}（无上限）`;
+        $('ws-token-bar').style.width = quota > 0 ? Math.min(100, (used / quota) * 100) + '%' : '0%';
+      }
+
+      async function loadSessions() {
+        const res = await fetch('/cloud-api/v1/me/sessions', { credentials: 'same-origin' });
+        if (!res.ok) return;
+        const data = await res.json();
+        const list = $('session-list');
+        const sessions = data.sessions || [];
+        if (sessions.length === 0) {
+          list.innerHTML = '<p class="muted-text">暂无活跃会话</p>';
+          return;
+        }
+        list.innerHTML = '';
+        sessions.forEach((s) => {
+          const item = document.createElement('div');
+          item.className = 'session-item';
+          const left = document.createElement('div');
+          const ua = document.createElement('div');
+          ua.className = 'session-ua';
+          ua.textContent = s.userAgent || '未知浏览器/客户端';
+          if (s.isCurrent) {
+            const b = document.createElement('span');
+            b.className = 'badge badge-ok';
+            b.style.marginLeft = '0.5rem';
+            b.textContent = '当前设备';
+            ua.appendChild(b);
+          }
+          if (s.rememberMe) {
+            const b = document.createElement('span');
+            b.className = 'badge';
+            b.style.marginLeft = '0.4rem';
+            b.textContent = '记住我';
+            ua.appendChild(b);
+          }
+          const meta = document.createElement('div');
+          meta.className = 'session-meta';
+          meta.textContent = `IP: ${s.ipAddr || '—'} · 最近活跃: ${fmtTime(s.lastSeenAt)} · 过期时间: ${fmtTime(s.expiresAt)}`;
+          left.appendChild(ua);
+          left.appendChild(meta);
+
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn btn-secondary btn-sm';
+          btn.textContent = s.isCurrent ? '退出此设备' : '下线';
+          btn.addEventListener('click', async () => {
+            const r = await fetch('/cloud-api/v1/me/sessions/' + encodeURIComponent(s.sessionId), {
+              method: 'DELETE',
+              credentials: 'same-origin',
+            });
+            if (r.ok) {
+              if (s.isCurrent) { window.location.href = '/auth/login'; return; }
+              showToast('ok', '已下线指定设备');
+              loadSessions();
+            } else {
+              showToast('err', await r.text());
+            }
+          });
+
+          item.appendChild(left);
+          item.appendChild(btn);
+          list.appendChild(item);
+        });
+      }
+
+      $('profile-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const r = await fetch('/cloud-api/v1/me/profile', {
+          method: 'PATCH',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            displayName: $('display-name').value,
+            email: $('email').value,
+          }),
+        });
+        if (r.ok) {
+          showMsg($('profile-msg'), 'ok', '个人资料已保存');
+        } else {
+          showMsg($('profile-msg'), 'err', (await r.text()).trim() || '保存失败');
+        }
+      });
+
+      $('password-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const r = await fetch('/cloud-api/v1/me/password', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            currentPassword: $('current-password').value,
+            newPassword: $('new-password').value,
+            confirmPassword: $('confirm-password').value,
+          }),
+        });
+        if (r.ok) {
+          $('password-form').reset();
+          mustChange = false;
+          syncMustChangeUI();
+          showMsg($('password-msg'), 'ok', '密码已更新，其他设备会话已自动下线');
+          loadSessions();
+        } else {
+          showMsg($('password-msg'), 'err', (await r.text()).trim() || '密码更新失败');
+        }
+      });
+
+      $('btn-revoke-others').addEventListener('click', async () => {
+        const r = await fetch('/cloud-api/v1/me/sessions/revoke-others', { method: 'POST', credentials: 'same-origin' });
+        if (r.ok) {
+          const d = await r.json();
+          showToast('ok', `已下线 ${d.revoked || 0} 个其他设备`);
+          loadSessions();
+        } else {
+          showToast('err', await r.text());
+        }
+      });
+
+      $('btn-logout-all').addEventListener('click', async () => {
+        if (!confirm('确认退出全部设备？当前浏览器也将回到登录页。')) return;
+        const r = await fetch('/cloud-api/v1/me/logout-all', { method: 'POST', credentials: 'same-origin' });
+        if (r.ok) window.location.href = '/auth/login';
+      });
+
+      $('btn-refresh-status').addEventListener('click', loadStatus);
+      $('btn-ws-start').addEventListener('click', async () => {
+        const r = await fetch('/cloud-api/v1/me/start', { method: 'POST', credentials: 'same-origin' });
+        if (r.ok) { showToast('ok', '工作区已启动'); loadStatus(); }
+        else showToast('err', (await r.text()).trim() || '启动失败');
+      });
+      $('btn-ws-stop').addEventListener('click', async () => {
+        const r = await fetch('/cloud-api/v1/me/stop', { method: 'POST', credentials: 'same-origin' });
+        if (r.ok) { showToast('ok', '工作区已停止'); loadStatus(); }
+        else showToast('err', (await r.text()).trim() || '停止失败');
+      });
+
+      Promise.all([loadProfile(), loadStatus(), loadSessions()]);
+    })();
+  </script>
+</body>
+</html>

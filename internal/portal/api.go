@@ -52,8 +52,14 @@ func (h *Handler) importLimit() int64 {
 	return 512 * 1024 * 1024
 }
 
-// Register mounts all /cloud-api/v1/me/* routes on mux.
+// Register mounts /account and all /cloud-api/v1/me/* routes on mux.
 func (h *Handler) Register(mux *http.ServeMux) {
+	mux.HandleFunc("/account", h.handleAccountPage)
+	mux.HandleFunc("/cloud-api/v1/me/profile", h.handleProfile)
+	mux.HandleFunc("/cloud-api/v1/me/password", h.handleChangePassword)
+	mux.HandleFunc("/cloud-api/v1/me/sessions", h.handleSessionsRoot)
+	mux.HandleFunc("/cloud-api/v1/me/sessions/", h.handleSessionItem)
+	mux.HandleFunc("/cloud-api/v1/me/logout-all", h.handleLogoutAll)
 	mux.HandleFunc("/cloud-api/v1/me/status", h.handleStatus)
 	mux.HandleFunc("/cloud-api/v1/me/start", h.handleStart)
 	mux.HandleFunc("/cloud-api/v1/me/stop", h.handleStop)
@@ -89,9 +95,13 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	principal, err := h.auth.AuthenticateRequest(r)
+	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
 	if err != nil {
 		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if principal.MustChangePassword {
+		http.Error(w, "password change required", http.StatusForbidden)
 		return
 	}
 	if _, err := h.manager.EnsureRunning(r.Context(), principal.TenantID); err != nil {
@@ -111,9 +121,13 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	principal, err := h.auth.AuthenticateRequest(r)
+	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
 	if err != nil {
 		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if principal.MustChangePassword {
+		http.Error(w, "password change required", http.StatusForbidden)
 		return
 	}
 	force := r.URL.Query().Get("force") == "1"
@@ -138,9 +152,13 @@ func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	principal, err := h.auth.AuthenticateRequest(r)
+	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
 	if err != nil {
 		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if principal.MustChangePassword {
+		http.Error(w, "password change required", http.StatusForbidden)
 		return
 	}
 	force := r.URL.Query().Get("force") == "1"
@@ -170,9 +188,13 @@ func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	principal, err := h.auth.AuthenticateRequest(r)
+	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
 	if err != nil {
 		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if principal.MustChangePassword {
+		http.Error(w, "password change required", http.StatusForbidden)
 		return
 	}
 	force := r.URL.Query().Get("force") == "1"
@@ -218,9 +240,13 @@ func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	principal, err := h.auth.AuthenticateRequest(r)
+	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
 	if err != nil {
 		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if principal.MustChangePassword {
+		http.Error(w, "password change required", http.StatusForbidden)
 		return
 	}
 	force := r.URL.Query().Get("force") == "1"
