@@ -92,11 +92,15 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 
 	// WebSocket upgrades hijack the raw TCP connection and discard w.Header(), so never slide
 	// session expiry on WS handshakes (otherwise SQLite expires_at advances while the browser cookie does not).
+	// Passive background polls (e.g. experimental-inspector bootstrap retries from an idle tab)
+	// also skip session sliding so idle background tabs do not churn session state.
+	wsUpgrade := isWebSocketUpgrade(r)
+	passivePoll := !wsUpgrade && isPassiveBackgroundPoll(r, strippedPath)
 	var (
 		principal auth.Principal
 		err       error
 	)
-	if isWebSocketUpgrade(r) {
+	if wsUpgrade || passivePoll {
 		principal, err = p.auth.AuthenticateRequest(r)
 	} else {
 		principal, err = p.auth.AuthenticateRequestAndRenew(w, r)
@@ -142,7 +146,7 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if isWebSocketUpgrade(r) {
+	if wsUpgrade {
 		if r.Method != http.MethodGet {
 			http.Error(w, "websocket upgrade requires GET", http.StatusMethodNotAllowed)
 			return
@@ -155,10 +159,11 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 
 	inst, running := p.manager.GetRunning(tenantID)
 	if !running {
-		// Background browser tabs run automatic WebSocket reconnect loops after an instance is
-		// idle-reaped; never wake a stopped instance on a bare WebSocket upgrade so scale-to-zero
-		// stays effective. Any HTML page navigation or HTTP API call will wake the instance.
-		if isWebSocketUpgrade(r) {
+		// Background browser tabs run automatic WebSocket reconnect loops and passive polling
+		// endpoints (such as experimental-inspector bootstrap retries) even after an instance is
+		// idle-reaped; never wake a stopped instance on those so scale-to-zero stays effective.
+		// Any HTML page navigation or interactive HTTP API call will wake the instance.
+		if wsUpgrade || passivePoll {
 			w.Header().Set("Retry-After", "5")
 			http.Error(w, "instance stopped; reload or send an HTTP request to wake", http.StatusServiceUnavailable)
 			return
@@ -182,14 +187,14 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if isWebSocketUpgrade(r) {
+	if wsUpgrade {
 		p.proxyWebSocket(w, r, tenantID, strippedPath, inst)
 		return
 	}
-	p.proxyHTTP(w, r, tenantID, strippedPath, inst)
+	p.proxyHTTP(w, r, tenantID, strippedPath, inst, !passivePoll)
 }
 
-func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, strippedPath string, inst *orchestrator.ActiveInstance) {
+func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, strippedPath string, inst *orchestrator.ActiveInstance, touchTraffic bool) {
 	targetURL, err := url.Parse(inst.Handle.Endpoint)
 	if err != nil {
 		http.Error(w, "invalid upstream endpoint", http.StatusBadGateway)
@@ -227,7 +232,9 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 			prepareUpstreamHeaders(out.Header, inst.GatewaySecret)
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			p.manager.TouchTraffic(tenantID)
+			if touchTraffic {
+				p.manager.TouchTraffic(tenantID)
+			}
 			rewriteSetCookies(resp.Header, prefix, p.isPublicHTTPS)
 			rewriteLocationHeader(resp.Header, prefix)
 			return nil
@@ -625,4 +632,22 @@ func wantsHTML(r *http.Request) bool {
 func isWebSocketUpgrade(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
 		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}
+
+// isPassiveBackgroundPoll reports whether an HTTP request is a known client background polling
+// endpoint emitted automatically by an open idle DSH browser tab. Such requests are still proxied
+// normally when the tenant instance is running, but they do not refresh LastTrafficAt, do not slide
+// login session expiry, and do not wake a stopped instance — preventing idle tabs (especially with
+// the experimental-inspector bundle enabled) from defeating scale-to-zero.
+func isPassiveBackgroundPoll(r *http.Request, strippedPath string) bool {
+	switch strippedPath {
+	case "/api/experimental-inspector/bootstrap":
+		return r.Method == http.MethodGet || r.Method == http.MethodHead
+	case "/api/account/getNotifications",
+		"/api/remoteConnection/pairingRequests",
+		"/api/remoteConnection/status":
+		return r.Method == http.MethodPost
+	default:
+		return false
+	}
 }

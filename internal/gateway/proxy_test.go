@@ -630,3 +630,94 @@ func TestGatewayUpstreamHostRewritesHostOriginAndBlocksCrossSite(t *testing.T) {
 		t.Fatalf("expected 403 for cross-origin request with UpstreamHost, got %d", recCross.Code)
 	}
 }
+
+func TestPassiveBackgroundPollsDoNotWakeOrTouchTraffic(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	cfg.BootTimeout = 5 * time.Second
+	cfg.IdleTimeout = 40 * time.Millisecond
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	drv := &proxyTestDriver{dataDir: dir}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	defer mgr.Shutdown(context.Background())
+
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
+	aliceTok, _, _ := authenticator.IssueSessionToken("alice", "alice")
+	proxy := NewProxy(authenticator, mgr, true, 5*time.Second)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/u/", proxy.ServeTenant)
+
+	passiveCases := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/u/alice/api/experimental-inspector/bootstrap"},
+		{http.MethodHead, "/u/alice/api/experimental-inspector/bootstrap"},
+		{http.MethodPost, "/u/alice/api/account/getNotifications"},
+		{http.MethodPost, "/u/alice/api/remoteConnection/pairingRequests"},
+		{http.MethodPost, "/u/alice/api/remoteConnection/status"},
+	}
+
+	// 1. Stopped instance: passive background polls return 503 and must NOT wake the instance.
+	for _, tc := range passiveCases {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Host = "cloud.example.com"
+		req.Header.Set("Authorization", "Bearer "+aliceTok)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s %s on stopped instance: expected 503, got %d", tc.method, tc.path, rec.Code)
+		}
+		if _, running := mgr.GetRunning("alice"); running {
+			t.Fatalf("%s %s must not wake a stopped instance", tc.method, tc.path)
+		}
+	}
+
+	// 2. Wake instance via a real interactive API call.
+	reqWake := httptest.NewRequest(http.MethodGet, "/u/alice/api/ping", nil)
+	reqWake.Host = "cloud.example.com"
+	reqWake.Header.Set("Authorization", "Bearer "+aliceTok)
+	recWake := httptest.NewRecorder()
+	mux.ServeHTTP(recWake, reqWake)
+	if recWake.Code != http.StatusOK {
+		t.Fatalf("expected 200 waking instance via /api/ping, got %d", recWake.Code)
+	}
+	inst, running := mgr.GetRunning("alice")
+	if !running {
+		t.Fatal("expected alice instance to be running after interactive call")
+	}
+	initialTraffic := inst.LastTrafficAt
+
+	// 3. Running instance: passive background polls still proxy normally (200 OK)
+	// but must NOT refresh LastTrafficAt, allowing idle reaping to proceed on schedule.
+	time.Sleep(60 * time.Millisecond)
+	for _, tc := range passiveCases {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Host = "cloud.example.com"
+		req.Header.Set("Authorization", "Bearer "+aliceTok)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s on running instance: expected 200, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+	if !inst.LastTrafficAt.Equal(initialTraffic) {
+		t.Fatalf("passive background polls must not advance LastTrafficAt: before=%v after=%v", initialTraffic, inst.LastTrafficAt)
+	}
+
+	mgr.ReapIdleOnce(context.Background())
+	if _, stillRunning := mgr.GetRunning("alice"); stillRunning {
+		t.Fatal("expected idle instance to be reaped despite passive background polls")
+	}
+}
