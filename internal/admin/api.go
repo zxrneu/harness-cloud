@@ -117,6 +117,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/cloud-api/v1/admin/users/", h.handleUserItem)
 	mux.HandleFunc("/cloud-api/v1/admin/llm/providers", h.handleProvidersRoot)
 	mux.HandleFunc("/cloud-api/v1/admin/llm/providers/", h.handleProviderItem)
+	mux.HandleFunc("/cloud-api/v1/admin/llm/export", h.handleExportLLMProviders)
+	mux.HandleFunc("/cloud-api/v1/admin/llm/import", h.handleImportLLMProviders)
 	mux.HandleFunc("/cloud-api/v1/admin/llm/discover-models", h.handleDiscoverModels)
 	mux.HandleFunc("/cloud-api/v1/admin/llm/refresh-instances", h.handleRefreshInstances)
 }
@@ -264,112 +266,21 @@ func (h *Handler) handleUpsertProvider(w http.ResponseWriter, r *http.Request, p
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if !allowedProtocols[req.Protocol] {
-		http.Error(w, "unsupported protocol: must be openai-completions, openai-responses, anthropic-messages, or google-generative-ai", http.StatusBadRequest)
+	rec, err := validateAndNormalizeProvider(providerID, req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	parsedURL, err := url.Parse(strings.TrimSpace(req.BaseURL))
-	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
-		http.Error(w, "baseUrl must be a valid http:// or https:// URL", http.StatusBadRequest)
-		return
-	}
-	cleanModels := make([]store.LLMModelSpec, 0, len(req.Models))
-	seen := make(map[string]struct{}, len(req.Models))
-	for _, m := range req.Models {
-		id := strings.TrimSpace(m.ID)
-		if id == "" {
-			continue
-		}
-		if _, dup := seen[id]; dup {
-			http.Error(w, fmt.Sprintf("duplicate model id %q", id), http.StatusBadRequest)
-			return
-		}
-		seen[id] = struct{}{}
-		cleanInputs := make([]string, 0, len(m.Input))
-		seenIn := make(map[string]bool, 2)
-		for _, in := range m.Input {
-			norm := strings.ToLower(strings.TrimSpace(in))
-			if allowedInputs[norm] && !seenIn[norm] {
-				seenIn[norm] = true
-				cleanInputs = append(cleanInputs, norm)
-			}
-		}
-		if len(cleanInputs) == 0 {
-			cleanInputs = []string{"text"}
-		}
-
-		var cleanReasoning map[string]string
-		if len(m.ReasoningEfforts) > 0 {
-			cleanReasoning = make(map[string]string, len(m.ReasoningEfforts))
-			hasNonOff := false
-			for rawLvl, rawVal := range m.ReasoningEfforts {
-				lvl := strings.ToLower(strings.TrimSpace(rawLvl))
-				if !allowedReasoningLevels[lvl] {
-					http.Error(w, fmt.Sprintf("unsupported reasoning level %q on model %q", rawLvl, id), http.StatusBadRequest)
-					return
-				}
-				val := strings.TrimSpace(rawVal)
-				if lvl != "off" {
-					if val == "" {
-						val = lvl
-					}
-					hasNonOff = true
-				}
-				cleanReasoning[lvl] = val
-			}
-			if !hasNonOff {
-				http.Error(w, fmt.Sprintf("model %q reasoningEfforts must include at least one level besides off", id), http.StatusBadRequest)
-				return
-			}
-		}
-
-		cleanModels = append(cleanModels, store.LLMModelSpec{
-			ID:               id,
-			Name:             strings.TrimSpace(m.Name),
-			ContextWindow:    m.ContextWindow,
-			MaxTokens:        m.MaxTokens,
-			Input:            cleanInputs,
-			ReasoningEfforts: cleanReasoning,
-		})
-	}
-	if len(cleanModels) == 0 {
-		http.Error(w, "at least one model id is required", http.StatusBadRequest)
-		return
-	}
-	displayName := strings.TrimSpace(req.DisplayName)
-	if displayName == "" {
-		displayName = providerID
-	}
-	defaultModelID := strings.TrimSpace(req.DefaultModelID)
-	if defaultModelID != "" {
-		if _, ok := seen[defaultModelID]; !ok {
-			http.Error(w, fmt.Sprintf("defaultModelId %q is not in models list", defaultModelID), http.StatusBadRequest)
-			return
-		}
-	}
-
-	cleanBaseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	cleanAPIKey := strings.TrimSpace(req.APIKey)
-	if cleanAPIKey == "" {
+	if rec.APIKey == "" {
 		if existing, gErr := h.store.GetLLMProvider(r.Context(), providerID); gErr == nil && existing.APIKey != "" {
-			if !sameURLOrigin(cleanBaseURL, existing.BaseURL) {
+			if !sameURLOrigin(rec.BaseURL, existing.BaseURL) {
 				http.Error(w, "changing baseUrl origin requires providing apiKey again", http.StatusBadRequest)
 				return
 			}
 		}
 	}
 
-	saved, err := h.store.UpsertLLMProvider(r.Context(), store.LLMProviderRecord{
-		ProviderID:     providerID,
-		DisplayName:    displayName,
-		Protocol:       req.Protocol,
-		BaseURL:        cleanBaseURL,
-		APIKey:         cleanAPIKey,
-		Models:         cleanModels,
-		Enabled:        req.Enabled,
-		IsDefault:      req.IsDefault,
-		DefaultModelID: defaultModelID,
-	})
+	saved, err := h.store.UpsertLLMProvider(r.Context(), rec)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

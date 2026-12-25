@@ -162,6 +162,34 @@ export interface ProviderView {
   updatedAt: string;
 }
 
+export type LLMImportMode = 'merge' | 'replace';
+
+export interface ImportValidationError {
+  index: number;
+  providerId?: string;
+  message: string;
+}
+
+export interface LLMImportSummary {
+  created: string[];
+  updated: string[];
+  deleted: string[];
+  warnings: string[];
+  runningInstances: number;
+}
+
+export interface LLMImportResponse {
+  mode: LLMImportMode;
+  dryRun: boolean;
+  summary: LLMImportSummary;
+  providers?: ProviderView[];
+}
+
+export interface LLMImportErrorResponse {
+  error?: string;
+  errors?: ImportValidationError[];
+}
+
 export interface ReasoningRow {
   level: ReasoningLevel;
   value: string;

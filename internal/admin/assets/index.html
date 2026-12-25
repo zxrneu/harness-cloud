@@ -158,6 +158,18 @@
             </svg>
             重载文件
           </button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-import-llm" title="从 JSON 文件或文本导入统一 LLM 提供商" hidden>
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+            导入配置
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-export-llm" title="导出全部统一 LLM 提供商配置为 JSON（含明文 API Key）" hidden>
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            导出全部
+          </button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-instances">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/>
@@ -173,7 +185,7 @@
 
         <div id="refresh-banner" class="callout callout-info" hidden>
           <div class="callout-body">
-            <strong>容器级参数已保存</strong>
+            <strong id="refresh-banner-title">容器级参数已保存</strong>
             <span id="refresh-banner-text">变更已对新启动实例生效；可立即滚动刷新当前运行中的租户实例。</span>
           </div>
           <div class="callout-actions">
@@ -842,6 +854,57 @@
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost btn-sm" id="du-cancel-btn">取消</button>
         <button type="submit" class="btn btn-danger btn-sm" id="du-submit-btn">确认删除</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Import Unified LLM Providers Dialog -->
+  <dialog id="llm-import-dialog" class="modal-dialog modal-wide" aria-labelledby="llm-import-title">
+    <form id="llm-import-form" class="modal-form">
+      <div class="modal-head">
+        <h2 id="llm-import-title">导入统一 LLM 配置</h2>
+      </div>
+      <p class="modal-desc">支持上传导出的 <code>.json</code> 文件或直接粘贴 JSON 内容。提交前会先由服务端完成全量校验与变更预览，整批操作在单个事务内原子执行。</p>
+
+      <fieldset class="import-mode-group">
+        <legend>导入模式</legend>
+        <label class="import-mode-option">
+          <input type="radio" name="llmImportMode" value="merge" checked />
+          <span>
+            <strong>合并覆盖（默认）</strong>
+            <small>按 <code>providerId</code> 新增或更新，保留未提及的已有提供商；同域名下 <code>apiKey</code> 留空可保留原密钥。</small>
+          </span>
+        </label>
+        <label class="import-mode-option">
+          <input type="radio" name="llmImportMode" value="replace" />
+          <span>
+            <strong>全量替换</strong>
+            <small>先清空现有全部提供商，再完整写入导入列表（不会继承旧密钥）。</small>
+          </span>
+        </label>
+      </fieldset>
+
+      <div id="llm-import-replace-warn" class="alert alert-danger" style="margin-bottom:0;" hidden>
+        全量替换模式将删除当前未出现在导入 JSON 中的所有提供商，请先仔细核对下方预览中的「将删除」列表。
+      </div>
+
+      <div class="field">
+        <div class="import-source-head">
+          <label for="llm-import-json">配置 JSON（<code>schemaVersion: 1</code>）</label>
+          <div class="inline-actions">
+            <input id="llm-import-file" type="file" accept=".json,application/json" hidden />
+            <button type="button" class="btn btn-secondary btn-xs" id="llm-import-pick-file">选择 .json 文件</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="llm-import-preview-btn">校验并预览</button>
+          </div>
+        </div>
+        <textarea id="llm-import-json" class="import-json-input" rows="9" spellcheck="false" placeholder='粘贴导出的 JSON，例如：&#10;{&#10;  "schemaVersion": 1,&#10;  "providers": [ ... ]&#10;}' autofocus></textarea>
+      </div>
+
+      <div id="llm-import-preview" class="import-preview" aria-live="polite" hidden></div>
+
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="llm-import-cancel-btn">取消</button>
+        <button type="submit" class="btn btn-primary btn-sm" id="llm-import-submit-btn" disabled>确认导入</button>
       </div>
     </form>
   </dialog>

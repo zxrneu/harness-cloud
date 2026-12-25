@@ -446,12 +446,15 @@ function switchView(view, updateHash = true) {
     });
     const onInstances = view === 'instances';
     const onUsers = view === 'users';
+    const onLLM = view === 'llm';
     byId('btn-new-tenant').hidden = !onInstances;
     byId('btn-toggle-poll').hidden = !onInstances;
     byId('btn-reload-instances').hidden = !onInstances;
     byId('btn-new-user').hidden = !onUsers;
     byId('btn-reload-users').hidden = !onUsers;
     byId('btn-reload-disk').hidden = view !== 'config';
+    byId('btn-import-llm').hidden = !onLLM;
+    byId('btn-export-llm').hidden = !onLLM;
     instancesCtrl.onViewChange(onInstances);
     usersCtrl.onViewChange(onUsers);
     if (updateHash) {
@@ -1221,6 +1224,7 @@ function maybeShowRefreshBanner(data) {
     const banner = byId('refresh-banner');
     if (data && data.requiresInstanceRefresh) {
         const names = (data.affectedContainerFields ?? []).map((k) => FIELD_BY_KEY[k]?.label ?? k);
+        byId('refresh-banner-title').textContent = '容器级参数已保存';
         byId('refresh-banner-text').textContent =
             `已更新容器级参数（${names.join('、')}）。当前有 ${data.runningInstances} 个运行中实例，可立即滚动刷新使其生效。`;
         banner.hidden = false;
@@ -1495,6 +1499,7 @@ function renderProviderList() {
             `<div class="inline-actions">` +
             `<button type="button" class="btn btn-secondary btn-xs" data-action="edit">编辑</button>` +
             `<button type="button" class="btn btn-secondary btn-xs" data-action="test">测试连通性</button>` +
+            `<button type="button" class="btn btn-ghost btn-xs" data-action="export">导出</button>` +
             `<button type="button" class="btn btn-danger btn-xs" data-action="delete">删除</button>` +
             `</div>` +
             `</div>`);
@@ -1796,6 +1801,9 @@ function bindLLMEvents() {
         if (action === 'edit') {
             fillProviderForm(target);
         }
+        else if (action === 'export') {
+            void exportLLMProviders(id);
+        }
         else if (action === 'test') {
             showToast(`正在测试 ${id} 连通性…`, true);
             try {
@@ -1862,6 +1870,369 @@ function bindLLMEvents() {
     });
     byId('btn-new-provider').addEventListener('click', () => fillProviderForm(null));
     byId('btn-reset-provider').addEventListener('click', () => fillProviderForm(null));
+    byId('btn-export-llm').addEventListener('click', () => {
+        void exportLLMProviders();
+    });
+    bindLLMImportDialog();
+}
+function parseDownloadFilename(contentDisposition, fallback) {
+    if (!contentDisposition)
+        return fallback;
+    const match = contentDisposition.match(/filename="?([^";\r\n]+)"?/i);
+    return match && match[1] ? match[1] : fallback;
+}
+async function exportLLMProviders(providerId) {
+    if (!providerId && state.providers.length === 0) {
+        showToast('当前没有可导出的 LLM 提供商', false);
+        return;
+    }
+    try {
+        const resp = await fetch('/cloud-api/v1/admin/llm/export', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(providerId ? { providerId } : {}),
+        });
+        if (!resp.ok) {
+            const msg = (await resp.text()).trim();
+            throw new Error(msg || `HTTP ${resp.status}`);
+        }
+        const blob = await resp.blob();
+        const fallbackName = providerId
+            ? `dsh-cloud-llm-${providerId}.json`
+            : 'dsh-cloud-llm-providers.json';
+        const filename = parseDownloadFilename(resp.headers.get('Content-Disposition'), fallbackName);
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        const label = providerId ? `提供商 ${providerId}` : `${state.providers.length} 个 LLM 提供商`;
+        showToast(`已导出 ${label}（文件包含明文 API Key，请妥善保管）`, true);
+    }
+    catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(`导出失败：${msg}`, false);
+    }
+}
+function parseImportJSONText(rawText) {
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+        return { ok: false, message: '请先选择 .json 文件或粘贴统一 LLM 配置 JSON' };
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(trimmed);
+    }
+    catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, message: `JSON 语法错误：${msg}` };
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, message: '根节点必须是 JSON 对象（包含 providers 数组）' };
+    }
+    const obj = parsed;
+    if (!Array.isArray(obj.providers)) {
+        return { ok: false, message: '缺少 providers 数组字段' };
+    }
+    let schemaVersion = 0;
+    if (obj.schemaVersion !== undefined) {
+        if (typeof obj.schemaVersion !== 'number' || !Number.isInteger(obj.schemaVersion) || obj.schemaVersion < 1) {
+            return { ok: false, message: 'schemaVersion 必须是正整数（当前支持 1）' };
+        }
+        schemaVersion = obj.schemaVersion;
+    }
+    return { ok: true, payload: { schemaVersion, providers: obj.providers } };
+}
+function bindLLMImportDialog() {
+    const dialog = byId('llm-import-dialog');
+    const form = byId('llm-import-form');
+    const fileInput = byId('llm-import-file');
+    const pickFileBtn = byId('llm-import-pick-file');
+    const previewBtn = byId('llm-import-preview-btn');
+    const jsonArea = byId('llm-import-json');
+    const previewBox = byId('llm-import-preview');
+    const replaceWarn = byId('llm-import-replace-warn');
+    const cancelBtn = byId('llm-import-cancel-btn');
+    const submitBtn = byId('llm-import-submit-btn');
+    const modeRadios = Array.from(dialog.querySelectorAll('input[name="llmImportMode"]'));
+    let previewValidated = false;
+    let lastPreviewKey = '';
+    let submitting = false;
+    let previewSeq = 0;
+    let previewAbort = null;
+    const getMode = () => {
+        const checked = modeRadios.find((r) => r.checked);
+        return checked?.value === 'replace' ? 'replace' : 'merge';
+    };
+    const syncModeUI = () => {
+        const isReplace = getMode() === 'replace';
+        replaceWarn.hidden = !isReplace;
+        submitBtn.textContent = isReplace ? '确认全量替换' : '确认导入';
+        submitBtn.className = `btn btn-sm ${isReplace ? 'btn-danger' : 'btn-primary'}`;
+    };
+    const invalidatePreview = () => {
+        previewValidated = false;
+        lastPreviewKey = '';
+        submitBtn.disabled = true;
+    };
+    const cancelPendingPreview = () => {
+        previewSeq++;
+        if (previewAbort) {
+            previewAbort.abort();
+            previewAbort = null;
+        }
+    };
+    const renderPreviewErrors = (errors) => {
+        previewBox.hidden = false;
+        previewBox.className = 'import-preview is-error';
+        const items = errors
+            .map((e) => {
+            const prefix = e.index >= 0
+                ? `第 ${e.index + 1} 项${e.providerId ? ` (${e.providerId})` : ''}：`
+                : '';
+            return `<li>${esc(prefix + e.message)}</li>`;
+        })
+            .join('');
+        previewBox.innerHTML =
+            `<div><strong>校验未通过（共 ${errors.length} 处错误）</strong></div>` +
+                `<ul class="import-preview-list is-err">${items}</ul>`;
+    };
+    const renderPreviewSummary = (summary) => {
+        previewBox.hidden = false;
+        previewBox.className = 'import-preview is-ok';
+        const renderChips = (ids, chipClass) => ids.length
+            ? ids.map((id) => `<span class="chip ${chipClass}"><code>${esc(id)}</code></span>`).join('')
+            : '<span class="muted-text">无</span>';
+        let html = `<div class="import-preview-row"><span class="import-preview-label">将新增 (${summary.created.length})</span><div class="import-preview-chips">${renderChips(summary.created, 'chip-immediate')}</div></div>` +
+            `<div class="import-preview-row"><span class="import-preview-label">将更新 (${summary.updated.length})</span><div class="import-preview-chips">${renderChips(summary.updated, 'chip-nextboot')}</div></div>`;
+        if (getMode() === 'replace' || summary.deleted.length > 0) {
+            html += `<div class="import-preview-row"><span class="import-preview-label">将删除 (${summary.deleted.length})</span><div class="import-preview-chips">${renderChips(summary.deleted, 'chip-danger')}</div></div>`;
+        }
+        if (summary.warnings.length > 0) {
+            const warnItems = summary.warnings.map((w) => `<li>${esc(w)}</li>`).join('');
+            html +=
+                `<div><strong>注意事项</strong></div>` +
+                    `<ul class="import-preview-list is-warn">${warnItems}</ul>`;
+        }
+        previewBox.innerHTML = html;
+    };
+    const runPreview = async () => {
+        cancelPendingPreview();
+        const mySeq = previewSeq;
+        invalidatePreview();
+        const rawSnapshot = jsonArea.value;
+        const parsed = parseImportJSONText(rawSnapshot);
+        if (!parsed.ok) {
+            renderPreviewErrors([{ index: -1, message: parsed.message }]);
+            return false;
+        }
+        const mode = getMode();
+        const controller = new AbortController();
+        previewAbort = controller;
+        previewBtn.disabled = true;
+        previewBtn.textContent = '校验中…';
+        try {
+            const resp = await fetch('/cloud-api/v1/admin/llm/import', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
+                body: JSON.stringify({
+                    mode,
+                    dryRun: true,
+                    schemaVersion: parsed.payload.schemaVersion ?? 0,
+                    providers: parsed.payload.providers,
+                }),
+            });
+            if (mySeq !== previewSeq || !dialog.open)
+                return false;
+            if (!resp.ok) {
+                let errs = [];
+                try {
+                    const errBody = (await resp.json());
+                    if (Array.isArray(errBody.errors) && errBody.errors.length > 0) {
+                        errs = errBody.errors;
+                    }
+                    else if (errBody.error) {
+                        errs = [{ index: -1, message: errBody.error }];
+                    }
+                }
+                catch {
+                    errs = [{ index: -1, message: `HTTP ${resp.status}` }];
+                }
+                if (mySeq !== previewSeq || !dialog.open)
+                    return false;
+                renderPreviewErrors(errs.length ? errs : [{ index: -1, message: `校验失败 (HTTP ${resp.status})` }]);
+                return false;
+            }
+            const data = (await resp.json());
+            if (mySeq !== previewSeq || !dialog.open)
+                return false;
+            renderPreviewSummary(data.summary);
+            previewValidated = true;
+            lastPreviewKey = `${mode}:${rawSnapshot.trim()}`;
+            submitBtn.disabled = false;
+            return true;
+        }
+        catch (err) {
+            if (controller.signal.aborted || mySeq !== previewSeq || !dialog.open)
+                return false;
+            const msg = err instanceof Error ? err.message : String(err);
+            renderPreviewErrors([{ index: -1, message: `预览请求失败：${msg}` }]);
+            return false;
+        }
+        finally {
+            if (mySeq === previewSeq) {
+                previewAbort = null;
+                previewBtn.disabled = false;
+                previewBtn.textContent = '校验并预览';
+            }
+        }
+    };
+    const resetDialogState = () => {
+        cancelPendingPreview();
+        previewBtn.disabled = false;
+        previewBtn.textContent = '校验并预览';
+        modeRadios.forEach((r) => {
+            r.checked = r.value === 'merge';
+        });
+        fileInput.value = '';
+        jsonArea.value = '';
+        previewBox.hidden = true;
+        previewBox.innerHTML = '';
+        invalidatePreview();
+        syncModeUI();
+    };
+    byId('btn-import-llm').addEventListener('click', () => {
+        resetDialogState();
+        dialog.showModal();
+    });
+    cancelBtn.addEventListener('click', () => dialog.close('cancel'));
+    dialog.addEventListener('close', () => {
+        dialog.returnValue = '';
+        resetDialogState();
+    });
+    pickFileBtn.addEventListener('click', () => {
+        fileInput.value = '';
+        fileInput.click();
+    });
+    fileInput.addEventListener('change', async () => {
+        const file = fileInput.files?.[0];
+        if (!file)
+            return;
+        try {
+            jsonArea.value = await file.text();
+            await runPreview();
+        }
+        catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            invalidatePreview();
+            renderPreviewErrors([{ index: -1, message: `读取文件失败：${msg}` }]);
+        }
+    });
+    jsonArea.addEventListener('input', () => {
+        if (previewValidated && lastPreviewKey !== `${getMode()}:${jsonArea.value.trim()}`) {
+            invalidatePreview();
+        }
+    });
+    modeRadios.forEach((radio) => {
+        radio.addEventListener('change', () => {
+            syncModeUI();
+            if (jsonArea.value.trim()) {
+                void runPreview();
+            }
+            else {
+                cancelPendingPreview();
+                invalidatePreview();
+            }
+        });
+    });
+    previewBtn.addEventListener('click', () => {
+        void runPreview();
+    });
+    form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (submitting)
+            return;
+        const currentKey = `${getMode()}:${jsonArea.value.trim()}`;
+        if (!previewValidated || lastPreviewKey !== currentKey) {
+            const ok = await runPreview();
+            if (!ok)
+                return;
+        }
+        const parsed = parseImportJSONText(jsonArea.value);
+        if (!parsed.ok) {
+            invalidatePreview();
+            renderPreviewErrors([{ index: -1, message: parsed.message }]);
+            return;
+        }
+        submitting = true;
+        submitBtn.disabled = true;
+        const mode = getMode();
+        try {
+            const resp = await fetch('/cloud-api/v1/admin/llm/import', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    mode,
+                    dryRun: false,
+                    schemaVersion: parsed.payload.schemaVersion ?? 0,
+                    providers: parsed.payload.providers,
+                }),
+            });
+            if (!resp.ok) {
+                let errs = [];
+                try {
+                    const errBody = (await resp.json());
+                    if (Array.isArray(errBody.errors) && errBody.errors.length > 0) {
+                        errs = errBody.errors;
+                    }
+                    else if (errBody.error) {
+                        errs = [{ index: -1, message: errBody.error }];
+                    }
+                }
+                catch {
+                    errs = [{ index: -1, message: `HTTP ${resp.status}` }];
+                }
+                invalidatePreview();
+                renderPreviewErrors(errs.length ? errs : [{ index: -1, message: `导入失败 (HTTP ${resp.status})` }]);
+                return;
+            }
+            const data = (await resp.json());
+            const s = data.summary;
+            if (Array.isArray(data.providers)) {
+                state.providers = data.providers;
+                renderProviderList();
+            }
+            else {
+                await loadProviders();
+            }
+            fillProviderForm(null);
+            dialog.close('imported');
+            const parts = [`新增 ${s.created.length}`, `更新 ${s.updated.length}`];
+            if (s.deleted.length > 0)
+                parts.push(`删除 ${s.deleted.length}`);
+            showToast(`导入成功：${parts.join('、')}（宿主机代理已热生效）`, true);
+            if (s.runningInstances > 0) {
+                const banner = byId('refresh-banner');
+                byId('refresh-banner-title').textContent = '统一 LLM 配置已导入';
+                byId('refresh-banner-text').textContent =
+                    `配置已热加载至宿主机代理；当前有 ${s.runningInstances} 个运行中实例，可立即滚动刷新以更新容器内模型目录。`;
+                banner.hidden = false;
+            }
+        }
+        catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            invalidatePreview();
+            renderPreviewErrors([{ index: -1, message: `导入请求失败：${msg}` }]);
+        }
+        finally {
+            submitting = false;
+            submitBtn.disabled = !previewValidated;
+        }
+    });
 }
 function initGlobalEvents() {
     document.querySelectorAll('.nav-item').forEach((btn) => {

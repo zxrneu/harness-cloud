@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -681,6 +683,172 @@ func (s *Store) DeleteLLMProvider(ctx context.Context, providerID string) error 
 		return sql.ErrNoRows
 	}
 	return err
+}
+
+// ErrOriginChangeRequiresAPIKey is returned when merge-importing an existing provider whose
+// baseUrl origin changed while leaving apiKey empty.
+var ErrOriginChangeRequiresAPIKey = errors.New("store: changing baseUrl origin requires providing apiKey again")
+
+// ImportLLMProvidersResult reports the outcome of an atomic batch provider import.
+type ImportLLMProvidersResult struct {
+	Created []string
+	Updated []string
+	Deleted []string
+}
+
+// ImportLLMProviders atomically merges or replaces admin-managed LLM providers in a single SQLite transaction.
+// In merge mode (replaceAll=false), an empty rec.APIKey preserves the previously stored key for an existing provider
+// only when the baseUrl origin matches; changing origin without supplying apiKey fails the transaction.
+// In replace mode (replaceAll=true), existing rows are cleared before inserting the imported providers verbatim.
+func (s *Store) ImportLLMProviders(ctx context.Context, records []LLMProviderRecord, replaceAll bool) (ImportLLMProvidersResult, error) {
+	now := formatTime(time.Now())
+	type preparedRow struct {
+		rec        LLMProviderRecord
+		modelsJSON string
+	}
+	prepared := make([]preparedRow, 0, len(records))
+	incomingIDs := make(map[string]struct{}, len(records))
+	hasDefault := false
+	for _, rec := range records {
+		if _, dup := incomingIDs[rec.ProviderID]; dup {
+			return ImportLLMProvidersResult{}, fmt.Errorf("store: duplicate provider_id %q in import batch", rec.ProviderID)
+		}
+		incomingIDs[rec.ProviderID] = struct{}{}
+		modelsBytes, err := json.Marshal(rec.Models)
+		if err != nil {
+			return ImportLLMProvidersResult{}, fmt.Errorf("store: marshal models for %q: %w", rec.ProviderID, err)
+		}
+		if rec.IsDefault {
+			hasDefault = true
+		}
+		prepared = append(prepared, preparedRow{rec: rec, modelsJSON: string(modelsBytes)})
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ImportLLMProvidersResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type existingInfo struct {
+		apiKey    string
+		baseURL   string
+		createdAt string
+	}
+	existing := make(map[string]existingInfo)
+	var existingOrder []string
+	rows, err := tx.QueryContext(ctx, `SELECT provider_id, api_key, base_url, created_at FROM llm_providers ORDER BY provider_id ASC`)
+	if err != nil {
+		return ImportLLMProvidersResult{}, err
+	}
+	for rows.Next() {
+		var id, key, baseURL, created string
+		if err := rows.Scan(&id, &key, &baseURL, &created); err != nil {
+			_ = rows.Close()
+			return ImportLLMProvidersResult{}, err
+		}
+		existing[id] = existingInfo{apiKey: key, baseURL: baseURL, createdAt: created}
+		existingOrder = append(existingOrder, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return ImportLLMProvidersResult{}, err
+	}
+	_ = rows.Close()
+
+	// Enforce same-origin key preservation inside the write transaction to prevent TOCTOU drift.
+	if !replaceAll {
+		for _, item := range prepared {
+			rec := item.rec
+			if rec.APIKey == "" {
+				if prev, existed := existing[rec.ProviderID]; existed && prev.apiKey != "" {
+					if !sameOriginURL(rec.BaseURL, prev.baseURL) {
+						return ImportLLMProvidersResult{}, fmt.Errorf("%w (%s)", ErrOriginChangeRequiresAPIKey, rec.ProviderID)
+					}
+				}
+			}
+		}
+	}
+
+	res := ImportLLMProvidersResult{
+		Created: []string{},
+		Updated: []string{},
+		Deleted: []string{},
+	}
+
+	if replaceAll {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM llm_providers`); err != nil {
+			return ImportLLMProvidersResult{}, fmt.Errorf("store: clear llm providers: %w", err)
+		}
+		for _, id := range existingOrder {
+			if _, kept := incomingIDs[id]; !kept {
+				res.Deleted = append(res.Deleted, id)
+			}
+		}
+	} else if hasDefault {
+		if _, err := tx.ExecContext(ctx, `UPDATE llm_providers SET is_default = 0`); err != nil {
+			return ImportLLMProvidersResult{}, fmt.Errorf("store: reset default llm provider: %w", err)
+		}
+	}
+
+	for _, item := range prepared {
+		rec := item.rec
+		prev, existed := existing[rec.ProviderID]
+		if existed {
+			res.Updated = append(res.Updated, rec.ProviderID)
+		} else {
+			res.Created = append(res.Created, rec.ProviderID)
+		}
+
+		apiKey := rec.APIKey
+		if !replaceAll && apiKey == "" && existed {
+			apiKey = prev.apiKey
+		}
+		createdAt := now
+		if existed && prev.createdAt != "" {
+			createdAt = prev.createdAt
+		}
+		enabledInt := 0
+		if rec.Enabled {
+			enabledInt = 1
+		}
+		defaultInt := 0
+		if rec.IsDefault {
+			defaultInt = 1
+		}
+
+		_, err = tx.ExecContext(ctx, `
+INSERT INTO llm_providers (provider_id, display_name, protocol, base_url, api_key, models_json, enabled, is_default, default_model_id, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(provider_id) DO UPDATE SET
+	display_name = excluded.display_name,
+	protocol = excluded.protocol,
+	base_url = excluded.base_url,
+	api_key = excluded.api_key,
+	models_json = excluded.models_json,
+	enabled = excluded.enabled,
+	is_default = excluded.is_default,
+	default_model_id = excluded.default_model_id,
+	updated_at = excluded.updated_at
+`, rec.ProviderID, rec.DisplayName, rec.Protocol, rec.BaseURL, apiKey, item.modelsJSON, enabledInt, defaultInt, rec.DefaultModelID, createdAt, now)
+		if err != nil {
+			return ImportLLMProvidersResult{}, fmt.Errorf("store: import llm provider %q: %w", rec.ProviderID, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return ImportLLMProvidersResult{}, err
+	}
+	return res, nil
+}
+
+func sameOriginURL(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
 }
 
 type scanner interface {

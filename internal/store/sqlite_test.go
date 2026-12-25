@@ -159,3 +159,151 @@ func TestListGetUpdateQuotasAndDeleteTenant(t *testing.T) {
 		t.Fatalf("expected sql.ErrNoRows on repeat delete, got %v", err)
 	}
 }
+
+func TestImportLLMProvidersMergeAndReplace(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "llm.sqlite"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := st.UpsertLLMProvider(ctx, LLMProviderRecord{
+		ProviderID:     "deepseek-corp",
+		DisplayName:    "DeepSeek Old",
+		Protocol:       "anthropic-messages",
+		BaseURL:        "https://api.deepseek.com/anthropic",
+		APIKey:         "sk-old-ds-secret",
+		Models:         []LLMModelSpec{{ID: "deepseek-chat", Input: []string{"text"}}},
+		Enabled:        true,
+		IsDefault:      true,
+		DefaultModelID: "deepseek-chat",
+	}); err != nil {
+		t.Fatalf("seed deepseek-corp: %v", err)
+	}
+	if _, err := st.UpsertLLMProvider(ctx, LLMProviderRecord{
+		ProviderID:  "keep-me",
+		DisplayName: "Keep Me",
+		Protocol:    "openai-completions",
+		BaseURL:     "https://keep.example.com/v1",
+		APIKey:      "sk-keep",
+		Models:      []LLMModelSpec{{ID: "m1", Input: []string{"text"}}},
+		Enabled:     true,
+	}); err != nil {
+		t.Fatalf("seed keep-me: %v", err)
+	}
+
+	// 1. Merge mode: update deepseek-corp with empty APIKey (must preserve old key),
+	// add openai-prod as new default (must clear IsDefault on deepseek-corp), and keep keep-me intact.
+	mergeRes, err := st.ImportLLMProviders(ctx, []LLMProviderRecord{
+		{
+			ProviderID:     "deepseek-corp",
+			DisplayName:    "DeepSeek Updated",
+			Protocol:       "anthropic-messages",
+			BaseURL:        "https://api.deepseek.com/anthropic",
+			APIKey:         "",
+			Models:         []LLMModelSpec{{ID: "deepseek-chat", Input: []string{"text"}}, {ID: "deepseek-reasoner", Input: []string{"text"}}},
+			Enabled:        true,
+			IsDefault:      false,
+			DefaultModelID: "deepseek-chat",
+		},
+		{
+			ProviderID:     "openai-prod",
+			DisplayName:    "OpenAI Prod",
+			Protocol:       "openai-responses",
+			BaseURL:        "https://api.openai.com/v1",
+			APIKey:         "sk-openai-new",
+			Models:         []LLMModelSpec{{ID: "gpt-5", Input: []string{"text", "image"}}},
+			Enabled:        true,
+			IsDefault:      true,
+			DefaultModelID: "gpt-5",
+		},
+	}, false)
+	if err != nil {
+		t.Fatalf("ImportLLMProviders merge: %v", err)
+	}
+	if len(mergeRes.Created) != 1 || mergeRes.Created[0] != "openai-prod" ||
+		len(mergeRes.Updated) != 1 || mergeRes.Updated[0] != "deepseek-corp" ||
+		len(mergeRes.Deleted) != 0 {
+		t.Fatalf("unexpected merge summary: %+v", mergeRes)
+	}
+
+	ds, err := st.GetLLMProvider(ctx, "deepseek-corp")
+	if err != nil {
+		t.Fatalf("GetLLMProvider deepseek-corp: %v", err)
+	}
+	if ds.APIKey != "sk-old-ds-secret" || ds.DisplayName != "DeepSeek Updated" || ds.IsDefault || len(ds.Models) != 2 {
+		t.Fatalf("unexpected merged deepseek-corp: %+v", ds)
+	}
+	oai, err := st.GetLLMProvider(ctx, "openai-prod")
+	if err != nil {
+		t.Fatalf("GetLLMProvider openai-prod: %v", err)
+	}
+	if !oai.IsDefault || oai.APIKey != "sk-openai-new" {
+		t.Fatalf("unexpected merged openai-prod: %+v", oai)
+	}
+	if _, err := st.GetLLMProvider(ctx, "keep-me"); err != nil {
+		t.Fatalf("expected keep-me to survive merge: %v", err)
+	}
+
+	// 1b. Merge mode must reject cross-origin baseUrl change when APIKey is empty inside the transaction.
+	if _, err := st.ImportLLMProviders(ctx, []LLMProviderRecord{
+		{
+			ProviderID:  "deepseek-corp",
+			DisplayName: "Cross Origin Attack",
+			Protocol:    "anthropic-messages",
+			BaseURL:     "https://evil.example.com/anthropic",
+			APIKey:      "",
+			Models:      []LLMModelSpec{{ID: "m1"}},
+			Enabled:     true,
+		},
+	}, false); !errors.Is(err, ErrOriginChangeRequiresAPIKey) {
+		t.Fatalf("expected ErrOriginChangeRequiresAPIKey, got %v", err)
+	}
+
+	// 2. Replace mode: clears existing providers, deletes unmentioned ones, and writes APIKey verbatim.
+	repRes, err := st.ImportLLMProviders(ctx, []LLMProviderRecord{
+		{
+			ProviderID:  "deepseek-corp",
+			DisplayName: "DeepSeek Replaced NoKey",
+			Protocol:    "anthropic-messages",
+			BaseURL:     "http://127.0.0.1:8000/anthropic",
+			APIKey:      "",
+			Models:      []LLMModelSpec{{ID: "local-ds", Input: []string{"text"}}},
+			Enabled:     true,
+			IsDefault:   true,
+		},
+		{
+			ProviderID:  "gemini-lab",
+			DisplayName: "Gemini Lab",
+			Protocol:    "google-generative-ai",
+			BaseURL:     "https://generativelanguage.googleapis.com/v1beta",
+			APIKey:      "AIza-test-key",
+			Models:      []LLMModelSpec{{ID: "gemini-2.5-pro", Input: []string{"text", "image"}}},
+			Enabled:     true,
+		},
+	}, true)
+	if err != nil {
+		t.Fatalf("ImportLLMProviders replace: %v", err)
+	}
+	if len(repRes.Created) != 1 || repRes.Created[0] != "gemini-lab" ||
+		len(repRes.Updated) != 1 || repRes.Updated[0] != "deepseek-corp" ||
+		len(repRes.Deleted) != 2 || repRes.Deleted[0] != "keep-me" || repRes.Deleted[1] != "openai-prod" {
+		t.Fatalf("unexpected replace summary: %+v", repRes)
+	}
+
+	list, err := st.ListLLMProviders(ctx)
+	if err != nil {
+		t.Fatalf("ListLLMProviders: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("expected 2 providers after replace, got %d", len(list))
+	}
+	dsAfter, err := st.GetLLMProvider(ctx, "deepseek-corp")
+	if err != nil {
+		t.Fatalf("GetLLMProvider deepseek-corp after replace: %v", err)
+	}
+	if dsAfter.APIKey != "" || !dsAfter.IsDefault {
+		t.Fatalf("expected replace mode to write empty APIKey verbatim and set IsDefault, got %+v", dsAfter)
+	}
+}

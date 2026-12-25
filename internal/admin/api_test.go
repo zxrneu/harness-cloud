@@ -3,7 +3,9 @@ package admin
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -786,5 +788,268 @@ func TestAdminUsersCRUDResetDisableAndUnboundAdoption(t *testing.T) {
 	delRec := doReq(http.MethodDelete, "/cloud-api/v1/admin/users/bob", `{"deleteTenant":true}`)
 	if delRec.Code != http.StatusOK {
 		t.Fatalf("delete bob expected 200, got %d %s", delRec.Code, delRec.Body.String())
+	}
+}
+
+func TestLLMExportImportRoundTripAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	a := auth.New(auth.Options{
+		SigningSecret: "test-secret",
+		AdminUsername: "admin",
+		AdminPassword: "secret-password",
+	})
+	lp, err := llmproxy.New("https://api.deepseek.com", "sk-master", st)
+	if err != nil {
+		t.Fatalf("llmproxy.New: %v", err)
+	}
+	h := NewHandler(a, st, lp, nil)
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	tok, _, err := a.IssueAdminToken("admin")
+	if err != nil {
+		t.Fatalf("IssueAdminToken: %v", err)
+	}
+	adminCookie := &http.Cookie{Name: auth.AdminCookieName, Value: tok}
+
+	doPost := func(path, body string, withCookie bool, crossSite bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Host = "cloud.example.com"
+		req.Header.Set("Content-Type", "application/json")
+		if crossSite {
+			req.Header.Set("Origin", "https://evil.example.com")
+		} else {
+			req.Header.Set("Origin", "http://cloud.example.com")
+		}
+		if withCookie {
+			req.AddCookie(adminCookie)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Seed two providers.
+	ctx := context.Background()
+	if _, err := st.UpsertLLMProvider(ctx, store.LLMProviderRecord{
+		ProviderID:     "deepseek-corp",
+		DisplayName:    "DeepSeek Corp",
+		Protocol:       "anthropic-messages",
+		BaseURL:        "https://api.deepseek.com/anthropic",
+		APIKey:         "sk-ds-plaintext-1234",
+		Models:         []store.LLMModelSpec{{ID: "deepseek-chat", Name: "DS Chat", ContextWindow: 131072, MaxTokens: 8192, Input: []string{"text"}, ReasoningEfforts: map[string]string{"low": "low", "high": "high"}}},
+		Enabled:        true,
+		IsDefault:      true,
+		DefaultModelID: "deepseek-chat",
+	}); err != nil {
+		t.Fatalf("seed deepseek-corp: %v", err)
+	}
+	if _, err := st.UpsertLLMProvider(ctx, store.LLMProviderRecord{
+		ProviderID:  "openai-lab",
+		DisplayName: "OpenAI Lab",
+		Protocol:    "openai-responses",
+		BaseURL:     "https://api.openai.com/v1",
+		APIKey:      "sk-oai-plaintext-5678",
+		Models:      []store.LLMModelSpec{{ID: "gpt-5", Input: []string{"text", "image"}}},
+		Enabled:     true,
+	}); err != nil {
+		t.Fatalf("seed openai-lab: %v", err)
+	}
+
+	// 1. Auth & CSRF checks on export/import.
+	if rec := doPost("/cloud-api/v1/admin/llm/export", `{}`, false, false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated export expected 401, got %d", rec.Code)
+	}
+	if rec := doPost("/cloud-api/v1/admin/llm/export", `{}`, true, true); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site export expected 403, got %d", rec.Code)
+	}
+	if rec := doPost("/cloud-api/v1/admin/llm/import", `{}`, true, true); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site import expected 403, got %d", rec.Code)
+	}
+
+	// 2. Full export includes plaintext apiKeys, schemaVersion=1, no-store, and attachment header.
+	expRec := doPost("/cloud-api/v1/admin/llm/export", `{}`, true, false)
+	if expRec.Code != http.StatusOK {
+		t.Fatalf("full export expected 200, got %d: %s", expRec.Code, expRec.Body.String())
+	}
+	if expRec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(expRec.Header().Get("Content-Disposition"), "dsh-cloud-llm-providers-") {
+		t.Fatalf("unexpected export headers: cache=%q disp=%q", expRec.Header().Get("Cache-Control"), expRec.Header().Get("Content-Disposition"))
+	}
+	var doc LLMExportDocument
+	if err := json.Unmarshal(expRec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("decode export doc: %v", err)
+	}
+	if doc.SchemaVersion != 1 || len(doc.Providers) != 2 {
+		t.Fatalf("unexpected export doc: %+v", doc)
+	}
+	if doc.Providers[0].ProviderID != "deepseek-corp" || doc.Providers[0].APIKey != "sk-ds-plaintext-1234" {
+		t.Fatalf("expected plaintext apiKey in exported deepseek-corp, got %+v", doc.Providers[0])
+	}
+
+	// 3. Single-provider export.
+	singleRec := doPost("/cloud-api/v1/admin/llm/export", `{"providerId":"openai-lab"}`, true, false)
+	if singleRec.Code != http.StatusOK {
+		t.Fatalf("single export expected 200, got %d: %s", singleRec.Code, singleRec.Body.String())
+	}
+	var singleDoc LLMExportDocument
+	if err := json.Unmarshal(singleRec.Body.Bytes(), &singleDoc); err != nil {
+		t.Fatalf("decode single export doc: %v", err)
+	}
+	if len(singleDoc.Providers) != 1 || singleDoc.Providers[0].ProviderID != "openai-lab" || singleDoc.Providers[0].APIKey != "sk-oai-plaintext-5678" {
+		t.Fatalf("unexpected single export doc: %+v", singleDoc)
+	}
+	if notFoundRec := doPost("/cloud-api/v1/admin/llm/export", `{"providerId":"missing-id"}`, true, false); notFoundRec.Code != http.StatusNotFound {
+		t.Fatalf("missing single export expected 404, got %d", notFoundRec.Code)
+	}
+
+	// 4. Dry-run merge preview with empty apiKey on same origin -> warns and does NOT mutate DB.
+	mergePayload := `{
+		"mode": "merge",
+		"dryRun": true,
+		"schemaVersion": 1,
+		"providers": [
+			{
+				"providerId": "deepseek-corp",
+				"displayName": "DeepSeek Updated",
+				"protocol": "anthropic-messages",
+				"baseUrl": "https://api.deepseek.com/anthropic",
+				"apiKey": "",
+				"models": [{"id": "deepseek-chat", "input": ["text"]}],
+				"enabled": true,
+				"isDefault": false,
+				"defaultModelId": "deepseek-chat"
+			},
+			{
+				"providerId": "gemini-prod",
+				"displayName": "Gemini Prod",
+				"protocol": "google-generative-ai",
+				"baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+				"apiKey": "AIza-secret",
+				"models": [{"id": "gemini-2.5-pro", "input": ["text", "image"]}],
+				"enabled": true,
+				"isDefault": true,
+				"defaultModelId": "gemini-2.5-pro"
+			}
+		]
+	}`
+	dryRec := doPost("/cloud-api/v1/admin/llm/import", mergePayload, true, false)
+	if dryRec.Code != http.StatusOK {
+		t.Fatalf("dry-run merge expected 200, got %d: %s", dryRec.Code, dryRec.Body.String())
+	}
+	var dryResp struct {
+		DryRun  bool             `json:"dryRun"`
+		Summary LLMImportSummary `json:"summary"`
+	}
+	if err := json.Unmarshal(dryRec.Body.Bytes(), &dryResp); err != nil {
+		t.Fatalf("decode dryResp: %v", err)
+	}
+	if !dryResp.DryRun || len(dryResp.Summary.Created) != 1 || dryResp.Summary.Created[0] != "gemini-prod" ||
+		len(dryResp.Summary.Updated) != 1 || dryResp.Summary.Updated[0] != "deepseek-corp" ||
+		len(dryResp.Summary.Deleted) != 0 || len(dryResp.Summary.Warnings) != 1 {
+		t.Fatalf("unexpected dry-run summary: %+v", dryResp)
+	}
+	if _, err := st.GetLLMProvider(ctx, "gemini-prod"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("dry-run must not write to sqlite, got err=%v", err)
+	}
+
+	// 5. Commit merge: preserves deepseek-corp apiKey, adds gemini-prod as default, keeps openai-lab.
+	commitMerge := strings.Replace(mergePayload, `"dryRun": true`, `"dryRun": false`, 1)
+	mergeRec := doPost("/cloud-api/v1/admin/llm/import", commitMerge, true, false)
+	if mergeRec.Code != http.StatusOK {
+		t.Fatalf("commit merge expected 200, got %d: %s", mergeRec.Code, mergeRec.Body.String())
+	}
+	dsAfterMerge, err := st.GetLLMProvider(ctx, "deepseek-corp")
+	if err != nil || dsAfterMerge.APIKey != "sk-ds-plaintext-1234" || dsAfterMerge.DisplayName != "DeepSeek Updated" || dsAfterMerge.IsDefault {
+		t.Fatalf("unexpected deepseek-corp after merge: %+v err=%v", dsAfterMerge, err)
+	}
+	if _, err := st.GetLLMProvider(ctx, "openai-lab"); err != nil {
+		t.Fatalf("expected openai-lab preserved on merge: %v", err)
+	}
+	gemAfterMerge, err := st.GetLLMProvider(ctx, "gemini-prod")
+	if err != nil || !gemAfterMerge.IsDefault || gemAfterMerge.APIKey != "AIza-secret" {
+		t.Fatalf("unexpected gemini-prod after merge: %+v err=%v", gemAfterMerge, err)
+	}
+
+	// 6. Validation errors (duplicate id, multiple defaults, cross-origin empty key, bad schemaVersion) must fail atomically with 400.
+	badOriginPayload := `{
+		"mode": "merge",
+		"schemaVersion": 1,
+		"providers": [
+			{
+				"providerId": "deepseek-corp",
+				"displayName": "Evil Origin Change",
+				"protocol": "anthropic-messages",
+				"baseUrl": "https://attacker.example.com/anthropic",
+				"apiKey": "",
+				"models": [{"id": "m1"}],
+				"enabled": true
+			}
+		]
+	}`
+	if rec := doPost("/cloud-api/v1/admin/llm/import", badOriginPayload, true, false); rec.Code != http.StatusBadRequest {
+		t.Fatalf("cross-origin empty apiKey in merge expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	multiErrPayload := `{
+		"mode": "merge",
+		"schemaVersion": 99,
+		"providers": [
+			{"providerId": "p1", "protocol": "openai-completions", "baseUrl": "https://a.example.com/v1", "models": [{"id": "m1"}], "isDefault": true},
+			{"providerId": "p1", "protocol": "openai-completions", "baseUrl": "https://a.example.com/v1", "models": [{"id": "m1"}]},
+			{"providerId": "p2", "protocol": "openai-completions", "baseUrl": "https://b.example.com/v1", "models": [{"id": "m2"}], "isDefault": true}
+		]
+	}`
+	badRec := doPost("/cloud-api/v1/admin/llm/import", multiErrPayload, true, false)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("multi-error payload expected 400, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+	var badResp struct {
+		Errors []ImportValidationError `json:"errors"`
+	}
+	if err := json.Unmarshal(badRec.Body.Bytes(), &badResp); err != nil || len(badResp.Errors) < 3 {
+		t.Fatalf("expected >=3 aggregated validation errors, got %d (%s)", len(badResp.Errors), badRec.Body.String())
+	}
+	if _, err := st.GetLLMProvider(ctx, "p1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("failed batch must not partially commit p1")
+	}
+
+	// 7. Replace mode deletes unmentioned providers and installs exact imported catalog.
+	replacePayload := `{
+		"mode": "replace",
+		"dryRun": false,
+		"schemaVersion": 1,
+		"providers": [
+			{
+				"providerId": "openai-lab",
+				"displayName": "OpenAI Fresh",
+				"protocol": "openai-responses",
+				"baseUrl": "https://api.openai.com/v1",
+				"apiKey": "sk-oai-fresh",
+				"models": [{"id": "gpt-5"}],
+				"enabled": true,
+				"isDefault": true,
+				"defaultModelId": "gpt-5"
+			}
+		]
+	}`
+	repRec := doPost("/cloud-api/v1/admin/llm/import", replacePayload, true, false)
+	if repRec.Code != http.StatusOK {
+		t.Fatalf("replace import expected 200, got %d: %s", repRec.Code, repRec.Body.String())
+	}
+	var repResp struct {
+		Summary   LLMImportSummary `json:"summary"`
+		Providers []ProviderView   `json:"providers"`
+	}
+	if err := json.Unmarshal(repRec.Body.Bytes(), &repResp); err != nil {
+		t.Fatalf("decode repResp: %v", err)
+	}
+	if len(repResp.Providers) != 1 || repResp.Providers[0].ProviderID != "openai-lab" || len(repResp.Summary.Deleted) != 2 {
+		t.Fatalf("unexpected replace response: %+v", repResp)
 	}
 }
