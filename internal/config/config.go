@@ -24,7 +24,7 @@ type Config struct {
 	PublicBaseURL         string
 	DataDir               string
 	NodeID                string
-	Driver                string // "podman" or "firecracker"
+	Driver                string // "podman", "firecracker", "local", or "cubesandbox"
 	PodmanBinary          string
 	ContainerImage        string
 	HostDataDir           string // optional host path mapped to DataDir when dsh-cloud runs inside a container

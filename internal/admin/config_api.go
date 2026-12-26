@@ -42,7 +42,7 @@ type StaticConfigView struct {
 	HasAuthSigningSecret  bool   `json:"hasAuthSigningSecret"`
 }
 
-// DynamicConfigView exposes all 21 hot-reloadable fields with MasterDeepSeekAPIKey redacted.
+// DynamicConfigView exposes all 27 hot-reloadable fields with MasterDeepSeekAPIKey redacted.
 type DynamicConfigView struct {
 	IdleTimeout                 string `json:"idleTimeout"`
 	IdleCheckInterval           string `json:"idleCheckInterval"`

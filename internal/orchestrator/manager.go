@@ -1024,10 +1024,6 @@ func (m *Manager) scheduleWakeInterval() time.Duration {
 	return interval
 }
 
-func (m *Manager) resolveLLMProxyHost() string {
-	return m.resolveLLMProxyHostWith(m.config())
-}
-
 func (m *Manager) resolveLLMProxyHostWith(cfg config.Config) string {
 	host := strings.TrimSpace(cfg.LLMProxyContainerHost)
 	if m.driver != nil && (m.driver.Name() == "local" || m.driver.Name() == "cubesandbox") && (host == "" || host == config.DefaultLLMProxyContainerHost) {

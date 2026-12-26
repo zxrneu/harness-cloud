@@ -418,13 +418,13 @@ func TestLocalDriverLLMProxyHostAndSchedulePreservedOnBootFailure(t *testing.T) 
 
 	localDrv := &namedDriverStub{fakeDriver: fakeDriver{dataDir: dir}, name: "local"}
 	localMgr := NewManager(cfg, st, localDrv, proxy, nil)
-	if got := localMgr.resolveLLMProxyHost(); got != "127.0.0.1" {
+	if got := localMgr.resolveLLMProxyHostWith(localMgr.config()); got != "127.0.0.1" {
 		t.Fatalf("expected local driver LLM proxy host 127.0.0.1, got %q", got)
 	}
 
 	podmanDrv := &namedDriverStub{fakeDriver: fakeDriver{dataDir: dir}, name: "podman"}
 	podmanMgr := NewManager(cfg, st, podmanDrv, proxy, nil)
-	if got := podmanMgr.resolveLLMProxyHost(); got != config.DefaultLLMProxyContainerHost {
+	if got := podmanMgr.resolveLLMProxyHostWith(podmanMgr.config()); got != config.DefaultLLMProxyContainerHost {
 		t.Fatalf("expected podman driver LLM proxy host %q, got %q", config.DefaultLLMProxyContainerHost, got)
 	}
 
