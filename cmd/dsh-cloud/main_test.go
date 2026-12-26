@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +23,8 @@ import (
 	"github.com/deepseek-ai/dsh-cloud/internal/llmproxy"
 	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
 	"github.com/deepseek-ai/dsh-cloud/internal/portal"
+	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
+	"github.com/deepseek-ai/dsh-cloud/internal/runtime/cubesandbox"
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
@@ -364,14 +368,60 @@ func TestSubscribeRuntimeConfig(t *testing.T) {
 	portalHandler := portal.NewHandler(authenticator, manager, effective.MaxImportArchiveBytes)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	subscribeRuntimeConfig(runtimeCfg, manager, nil, proxy, portalHandler, authenticator, llmProxy, logger)
+	var (
+		mu              sync.Mutex
+		gotTemplateID   string
+		gotUpstreamAuth string
+	)
+	cubeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/sandboxes" {
+			var req struct {
+				TemplateID string `json:"templateID"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			gotTemplateID = req.TemplateID
+			mu.Unlock()
+			http.Error(w, "stop after capturing templateID", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer cubeSrv.Close()
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotUpstreamAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer llmSrv.Close()
+
+	cubeDriver, err := cubesandbox.NewDriver(cubesandbox.Config{
+		APIURL:     cubeSrv.URL,
+		ProxyURL:   cubeSrv.URL,
+		TemplateID: "tpl-initial",
+		DataDir:    dir,
+	})
+	if err != nil {
+		t.Fatalf("cubesandbox.NewDriver: %v", err)
+	}
+
+	subscribeRuntimeConfig(runtimeCfg, manager, cubeDriver, proxy, portalHandler, authenticator, llmProxy, logger)
 
 	newIdle := "25m"
 	allowReg := false
+	newTemplateID := "tpl-hot-reloaded"
+	newUpstreamURL := llmSrv.URL
+	newMasterKey := "sk-hot-reloaded-master"
 	if _, _, err := runtimeCfg.Update(func(cur config.RuntimeSnapshot) (config.DynamicOverrides, error) {
 		next := cur.Overrides.Clone()
 		next.IdleTimeout = &newIdle
 		next.AllowSelfRegistration = &allowReg
+		next.CubeSandboxTemplateID = &newTemplateID
+		next.UpstreamLLMBaseURL = &newUpstreamURL
+		next.MasterDeepSeekAPIKey = &newMasterKey
 		return next, nil
 	}); err != nil {
 		t.Fatalf("runtimeCfg.Update: %v", err)
@@ -382,6 +432,31 @@ func TestSubscribeRuntimeConfig(t *testing.T) {
 	}
 	if authenticator.AllowSelfRegistration() {
 		t.Fatalf("expected authenticator AllowSelfRegistration=false after hot-reload")
+	}
+
+	// Verify cubeDriver received the updated fallback template ID.
+	_, _ = cubeDriver.Start(context.Background(), runtime.StartSpec{TenantID: "alice"})
+	mu.Lock()
+	tpl := gotTemplateID
+	mu.Unlock()
+	if tpl != newTemplateID {
+		t.Fatalf("expected cubeDriver templateID=%q after hot-reload, got %q", newTemplateID, tpl)
+	}
+
+	// Verify llmProxy forwarded to the hot-reloaded upstream with the updated master key.
+	vtok, err := llmProxy.IssueVirtualToken("alice", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueVirtualToken: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/internal/llm/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+vtok)
+	llmProxy.ServeHTTP(rec, req)
+	mu.Lock()
+	authHdr := gotUpstreamAuth
+	mu.Unlock()
+	if rec.Code != http.StatusOK || authHdr != "Bearer "+newMasterKey {
+		t.Fatalf("expected llmProxy hot-reload to forward with updated key, got code=%d auth=%q body=%s", rec.Code, authHdr, rec.Body.String())
 	}
 }
 

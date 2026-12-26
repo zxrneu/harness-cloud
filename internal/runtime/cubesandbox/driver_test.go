@@ -612,3 +612,71 @@ func TestCubeSandboxLiveSmoke(t *testing.T) {
 		t.Fatalf("file did not persist across pause/resume: got %q", afterResume.String())
 	}
 }
+
+func TestCubeSandboxDriverHelpers(t *testing.T) {
+	t.Run("buildGuestEnvs with outbound proxy and leading-dot domain", func(t *testing.T) {
+		spec := runtime.StartSpec{
+			PublicBaseURL:     "https://cloud.example.com/u/alice/",
+			TrustedAuthority:  "cloud.example.com",
+			LLMVirtualToken:   "dsh_vt_test",
+			LLMProxyBaseURL:   "http://192.168.110.20:18091/internal/llm",
+			NodeMaxOldSpaceMB: 2048,
+			Network: runtime.NetworkPolicy{
+				OutboundHTTPProxy: "http://proxy.internal:3128",
+			},
+		}
+		envs := buildGuestEnvs(spec, "..cube.app", "3080-sb-1.cube.app", true)
+		wantNoProxy := runtime.BuildNoProxyValue(spec.LLMProxyBaseURL, ".cube.app")
+
+		if envs["HTTP_PROXY"] != "http://proxy.internal:3128" || envs["HTTPS_PROXY"] != "http://proxy.internal:3128" {
+			t.Fatalf("unexpected proxy envs: HTTP_PROXY=%q HTTPS_PROXY=%q", envs["HTTP_PROXY"], envs["HTTPS_PROXY"])
+		}
+		if envs["NO_PROXY"] != wantNoProxy || envs["no_proxy"] != wantNoProxy {
+			t.Fatalf("NO_PROXY=%q no_proxy=%q, want %q", envs["NO_PROXY"], envs["no_proxy"], wantNoProxy)
+		}
+		if !strings.Contains(envs["NO_PROXY"], ".cube.app") || strings.Contains(envs["NO_PROXY"], "..cube.app") || !strings.Contains(envs["NO_PROXY"], "192.168.110.20") {
+			t.Fatalf("NO_PROXY missing normalized domain or LLM proxy host: %q", envs["NO_PROXY"])
+		}
+		if envs["DSH_CLOUD_NODE_MAX_OLD_SPACE_MB"] != "2048" {
+			t.Fatalf("DSH_CLOUD_NODE_MAX_OLD_SPACE_MB=%q, want 2048", envs["DSH_CLOUD_NODE_MAX_OLD_SPACE_MB"])
+		}
+		if envs["DSH_CLOUD_LLM_PATCH"] != guestLLMPatch {
+			t.Fatalf("DSH_CLOUD_LLM_PATCH=%q, want %q", envs["DSH_CLOUD_LLM_PATCH"], guestLLMPatch)
+		}
+	})
+
+	t.Run("backfillStateFromInfo", func(t *testing.T) {
+		// Nil state is a safe no-op.
+		backfillStateFromInfo(nil, SandboxInfo{Domain: "cube.app", EnvdAccessToken: "tok-nil"})
+
+		// Empty/whitespace fields are filled from trimmed info values.
+		st := TenantState{Domain: "   ", EnvdAccessToken: "\t"}
+		backfillStateFromInfo(&st, SandboxInfo{Domain: " cube.app ", EnvdAccessToken: " tok-123 "})
+		if st.Domain != "cube.app" || st.EnvdAccessToken != "tok-123" {
+			t.Fatalf("backfill empty state: got %+v", st)
+		}
+
+		// Already-populated fields are preserved even when info differs or is empty.
+		backfillStateFromInfo(&st, SandboxInfo{Domain: "other.app", EnvdAccessToken: "tok-other"})
+		backfillStateFromInfo(&st, SandboxInfo{})
+		if st.Domain != "cube.app" || st.EnvdAccessToken != "tok-123" {
+			t.Fatalf("backfill overwrote populated state: got %+v", st)
+		}
+	})
+
+	t.Run("SetDefaultTemplateID", func(t *testing.T) {
+		drv, err := NewDriver(Config{
+			APIURL:     "http://127.0.0.1:13000",
+			ProxyURL:   "http://127.0.0.1:18080",
+			TemplateID: "tpl-initial",
+			DataDir:    t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("NewDriver: %v", err)
+		}
+		drv.SetDefaultTemplateID("  tpl-updated  ")
+		if got := drv.fallbackTemplateID(); got != "tpl-updated" {
+			t.Fatalf("fallbackTemplateID()=%q, want tpl-updated", got)
+		}
+	})
+}

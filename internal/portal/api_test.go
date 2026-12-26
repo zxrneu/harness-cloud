@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -921,3 +923,120 @@ func TestAccountPageAndStaticAssets(t *testing.T) {
 	}
 }
 
+type fakeHomeArchiverDriver struct {
+	noopDriver
+	exportCalls int
+	exportData  []byte
+	lastImport  []byte
+}
+
+func (d *fakeHomeArchiverDriver) ExportDshHome(_ context.Context, _ string, dst io.Writer) error {
+	d.exportCalls++
+	_, err := dst.Write(d.exportData)
+	return err
+}
+
+func (d *fakeHomeArchiverDriver) ImportDshHome(_ context.Context, _ string, src io.Reader, maxUncompressedBytes int64) error {
+	buf, err := runtime.ValidateAndBufferTarGz(src, maxUncompressedBytes)
+	if err != nil {
+		return err
+	}
+	d.lastImport = buf
+	return nil
+}
+
+func makeTestTarGz(t *testing.T, name string, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(data)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatalf("tar WriteHeader: %v", err)
+	}
+	if _, err := tw.Write(data); err != nil {
+		t.Fatalf("tar Write: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar Close: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestPortalHomeArchiverExportImportDispatch(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "archiver.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	validTarGz := makeTestTarGz(t, "config.yml", []byte("theme: dark\n"))
+	llm, _ := llmproxy.New("https://api.deepseek.com", "", st)
+	drv := &fakeHomeArchiverDriver{
+		noopDriver: noopDriver{dataDir: dir},
+		exportData: validTarGz,
+	}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
+	tok, _, err := authenticator.IssueSessionToken("alice", "alice")
+	if err != nil {
+		t.Fatalf("IssueSessionToken: %v", err)
+	}
+
+	const importLimit = 64 * 1024
+	mux := http.NewServeMux()
+	NewHandler(authenticator, mgr, importLimit).Register(mux)
+
+	do := func(method, path string, body io.Reader) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, body)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. HEAD /export must return 405 without invoking HomeArchiver.ExportDshHome.
+	if rec := do(http.MethodHead, "/cloud-api/v1/me/dsh-home/export", nil); rec.Code != http.StatusMethodNotAllowed || drv.exportCalls != 0 {
+		t.Fatalf("HEAD export: got code=%d exportCalls=%d, want 405 and 0", rec.Code, drv.exportCalls)
+	}
+
+	// 2. GET /export streams via HomeArchiver with gzip, attachment, and no-store headers.
+	recExp := do(http.MethodGet, "/cloud-api/v1/me/dsh-home/export", nil)
+	if recExp.Code != http.StatusOK ||
+		recExp.Header().Get("Content-Type") != "application/gzip" ||
+		recExp.Header().Get("Content-Disposition") != `attachment; filename="dsh-home-alice.tar.gz"` ||
+		recExp.Header().Get("Cache-Control") != "no-store" ||
+		!bytes.Equal(recExp.Body.Bytes(), validTarGz) || drv.exportCalls != 1 {
+		t.Fatalf("GET export mismatch: code=%d ct=%q disp=%q cc=%q len=%d calls=%d",
+			recExp.Code, recExp.Header().Get("Content-Type"), recExp.Header().Get("Content-Disposition"),
+			recExp.Header().Get("Cache-Control"), recExp.Body.Len(), drv.exportCalls)
+	}
+
+	// 3. POST /import accepts a valid tar.gz archive via HomeArchiver.
+	if rec := do(http.MethodPost, "/cloud-api/v1/me/dsh-home/import", bytes.NewReader(validTarGz)); rec.Code != http.StatusOK || !bytes.Equal(drv.lastImport, validTarGz) {
+		t.Fatalf("valid import: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. POST /import returns 400 Bad Request on corrupt archive (runtime.ErrInvalidArchive).
+	if rec := do(http.MethodPost, "/cloud-api/v1/me/dsh-home/import", strings.NewReader("not-a-valid-tar-gz")); rec.Code != http.StatusBadRequest {
+		t.Fatalf("corrupt import: got %d, want 400", rec.Code)
+	}
+
+	// 5. POST /import returns 413 when an incompressible archive exceeds maxImportBytes.
+	incompressible := make([]byte, importLimit+16*1024)
+	if _, err := rand.Read(incompressible); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	oversizedTarGz := makeTestTarGz(t, "blob.bin", incompressible)
+	if rec := do(http.MethodPost, "/cloud-api/v1/me/dsh-home/import", bytes.NewReader(oversizedTarGz)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized import: got %d body=%s, want 413", rec.Code, rec.Body.String())
+	}
+}

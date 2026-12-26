@@ -1670,3 +1670,89 @@ func TestAdminStaticAssets(t *testing.T) {
 		t.Fatalf("direct handleAdminAsset(/admin/assets/../ui.go): got %d, want 404", recDirectTraversal.Code)
 	}
 }
+
+func TestAdminConfigMasterKeyActionAndResetEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.AdminToken = "adm-secret-token"
+	cfg.UpstreamLLMBaseURL = "https://api.deepseek.com"
+	cfg.MasterDeepSeekAPIKey = "sk-host-baseline-secret"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	rs, err := config.NewRuntimeStore(cfg)
+	if err != nil {
+		t.Fatalf("NewRuntimeStore: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "admin-key-edge.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	lp, _ := llmproxy.New(cfg.UpstreamLLMBaseURL, cfg.MasterDeepSeekAPIKey, st)
+	mgr := orchestrator.NewManager(cfg, st, nil, lp, nil)
+	authenticator := auth.New(auth.Options{
+		SigningSecret: cfg.AuthSigningSecret,
+		AdminToken:    cfg.AdminToken,
+	})
+
+	mux := http.NewServeMux()
+	h := NewHandler(authenticator, st, lp, mgr)
+	h.SetRuntimeConfig(rs)
+	h.Register(mux)
+
+	doJSON := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer adm-secret-token")
+		req.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Invalid key actions and invalid /config/reset payloads return 400.
+	for _, tc := range []struct {
+		name    string
+		method  string
+		path    string
+		payload string
+		wantErr string
+	}{
+		{"unsupported action", http.MethodPut, "/cloud-api/v1/admin/config", `{"masterDeepSeekApiKeyAction":"rotate"}`, `unsupported masterDeepSeekApiKeyAction "rotate"`},
+		{"set with whitespace key", http.MethodPut, "/cloud-api/v1/admin/config", `{"masterDeepSeekApiKeyAction":"set","masterDeepSeekApiKey":"   "}`, "masterDeepSeekApiKey must be non-empty when action is set"},
+		{"reset all=false empty fields", http.MethodPost, "/cloud-api/v1/admin/config/reset", `{"all":false,"fields":[]}`, "specify all=true or a non-empty fields list"},
+		{"reset unknown field", http.MethodPost, "/cloud-api/v1/admin/config/reset", `{"all":false,"fields":["noSuchConfigField"]}`, `unknown dynamic config field "noSuchConfigField"`},
+	} {
+		rec := doJSON(tc.method, tc.path, tc.payload)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.wantErr) {
+			t.Fatalf("%s: got code=%d body=%q, want 400 containing %q", tc.name, rec.Code, rec.Body.String(), tc.wantErr)
+		}
+	}
+
+	// 2. Simultaneous overrides.masterDeepSeekApiKey + foreign upstream + action="reset" must be rejected (400)
+	// so action="reset" clears newKeySupplied and blocks host baseline key exfiltration.
+	recResetBypass := doJSON(http.MethodPut, "/cloud-api/v1/admin/config", `{
+		"overrides": {"upstreamLlmBaseUrl": "https://attacker.example.com", "masterDeepSeekApiKey": "sk-decoy-key"},
+		"masterDeepSeekApiKeyAction": "reset"
+	}`)
+	if recResetBypass.Code != http.StatusBadRequest {
+		t.Fatalf("overrides key + foreign origin + reset action: got %d body=%s, want 400", recResetBypass.Code, recResetBypass.Body.String())
+	}
+	if cur := rs.Current(); cur.UpstreamLLMBaseURL != cfg.UpstreamLLMBaseURL || cur.MasterDeepSeekAPIKey != cfg.MasterDeepSeekAPIKey {
+		t.Fatalf("blocked request mutated live config: upstream=%q", cur.UpstreamLLMBaseURL)
+	}
+
+	// 3. Supplying overrides.masterDeepSeekApiKey directly with a foreign upstream (no action) succeeds (200).
+	recDirectKey := doJSON(http.MethodPut, "/cloud-api/v1/admin/config", `{
+		"overrides": {"upstreamLlmBaseUrl": "https://custom-llm.example.com", "masterDeepSeekApiKey": "sk-direct-override-key"}
+	}`)
+	if recDirectKey.Code != http.StatusOK {
+		t.Fatalf("direct overrides key + foreign origin: got %d body=%s, want 200", recDirectKey.Code, recDirectKey.Body.String())
+	}
+	if cur := rs.Current(); cur.UpstreamLLMBaseURL != "https://custom-llm.example.com" || cur.MasterDeepSeekAPIKey != "sk-direct-override-key" {
+		t.Fatalf("direct override did not update live config: upstream=%q key=%q", cur.UpstreamLLMBaseURL, cur.MasterDeepSeekAPIKey)
+	}
+}
