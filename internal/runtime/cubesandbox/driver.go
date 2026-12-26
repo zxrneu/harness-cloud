@@ -2,13 +2,10 @@ package cubesandbox
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -172,6 +169,38 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 	// Ensure any stale dsh process from an unclean prior shutdown is stopped before rotating secrets.
 	_ = d.stopGuestDSH(ctx, st, 2*time.Second)
 
+	hasLLMPatch, err := d.prepareAndInjectSecrets(ctx, st, spec)
+	if err != nil {
+		return nil, err
+	}
+
+	domain := d.effectiveDomain(st.Domain)
+	upstreamHost := fmt.Sprintf("%d-%s.%s", guestPort, st.SandboxID, domain)
+	envs := buildGuestEnvs(spec, domain, upstreamHost, hasLLMPatch)
+
+	// Launch standard dsh-cloud-entrypoint detached in its own session/process group (PGID == PID)
+	// as unprivileged user dsh (uid 1000) so envd exits cleanly while dsh keeps running, and Stop
+	// can cleanly signal the entire process group before pausing.
+	launchCmd := fmt.Sprintf(
+		"rm -f %s && : > %s && if command -v setsid >/dev/null 2>&1; then setsid %s </dev/null >>%s 2>&1 & else nohup %s </dev/null >>%s 2>&1 & fi; echo $! > %s",
+		guestPIDPath, guestLogPath, guestEntrypoint, guestLogPath, guestEntrypoint, guestLogPath, guestPIDPath,
+	)
+	if res, runErr := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
+		Cmd:  "/bin/sh",
+		Args: []string{"-c", launchCmd},
+		User: guestUser,
+		Cwd:  "/home/dsh/workspaces/default",
+		Envs: envs,
+	}); runErr != nil || res.ExitCode != 0 {
+		return nil, fmt.Errorf("cubesandbox: launch dsh failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
+	}
+
+	started = true
+	d.startKeepalive(spec.TenantID, st.SandboxID)
+	return d.buildGuestHandle(st.SandboxID, upstreamHost), nil
+}
+
+func (d *Driver) prepareAndInjectSecrets(ctx context.Context, st TenantState, spec runtime.StartSpec) (bool, error) {
 	// Recreate /run/dsh-cloud and /run/dsh-cloud-llm cleanly to prevent symlink planting across boots.
 	prepCmd := `set -eu
 rm -rf /run/dsh-cloud /run/dsh-cloud-llm
@@ -184,22 +213,22 @@ chmod 0700 /run/dsh-cloud /run/dsh-cloud-llm
 		Args: []string{"-c", prepCmd},
 		User: "root",
 	}); runErr != nil || res.ExitCode != 0 {
-		return nil, fmt.Errorf("cubesandbox: prepare runtime dirs failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
+		return false, fmt.Errorf("cubesandbox: prepare runtime dirs failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
 	}
 
 	// Inject ephemeral gateway secret via envd Files API (never exposed in CubeAPI metadata or envVars).
 	if err := d.envd.WriteFile(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, guestUser, guestSecretPath, []byte(spec.GatewaySecret+"\n")); err != nil {
-		return nil, fmt.Errorf("cubesandbox: inject gateway secret: %w", err)
+		return false, fmt.Errorf("cubesandbox: inject gateway secret: %w", err)
 	}
 
 	hasLLMPatch := false
 	if spec.LLMPatchFile != "" {
 		patchBytes, readErr := os.ReadFile(spec.LLMPatchFile)
 		if readErr != nil {
-			return nil, fmt.Errorf("cubesandbox: read llm patch file: %w", readErr)
+			return false, fmt.Errorf("cubesandbox: read llm patch file: %w", readErr)
 		}
 		if err := d.envd.WriteFile(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, guestUser, guestLLMPatch, patchBytes); err != nil {
-			return nil, fmt.Errorf("cubesandbox: inject llm patch: %w", err)
+			return false, fmt.Errorf("cubesandbox: inject llm patch: %w", err)
 		}
 		hasLLMPatch = true
 	}
@@ -214,12 +243,13 @@ chmod 0700 /run/dsh-cloud /run/dsh-cloud-llm
 		Args: []string{"-c", chmodCmd},
 		User: "root",
 	}); runErr != nil || res.ExitCode != 0 {
-		return nil, fmt.Errorf("cubesandbox: secure runtime secret perms failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
+		return false, fmt.Errorf("cubesandbox: secure runtime secret perms failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
 	}
 
-	domain := d.effectiveDomain(st.Domain)
-	upstreamHost := fmt.Sprintf("%d-%s.%s", guestPort, st.SandboxID, domain)
+	return hasLLMPatch, nil
+}
 
+func buildGuestEnvs(spec runtime.StartSpec, domain, upstreamHost string, hasLLMPatch bool) map[string]string {
 	trustedHosts := []string{}
 	if ta := strings.TrimSpace(spec.TrustedAuthority); ta != "" {
 		trustedHosts = append(trustedHosts, ta)
@@ -253,27 +283,7 @@ chmod 0700 /run/dsh-cloud /run/dsh-cloud-llm
 		envs["NO_PROXY"] = noProxy
 		envs["no_proxy"] = noProxy
 	}
-
-	// Launch standard dsh-cloud-entrypoint detached in its own session/process group (PGID == PID)
-	// as unprivileged user dsh (uid 1000) so envd exits cleanly while dsh keeps running, and Stop
-	// can cleanly signal the entire process group before pausing.
-	launchCmd := fmt.Sprintf(
-		"rm -f %s && : > %s && if command -v setsid >/dev/null 2>&1; then setsid %s </dev/null >>%s 2>&1 & else nohup %s </dev/null >>%s 2>&1 & fi; echo $! > %s",
-		guestPIDPath, guestLogPath, guestEntrypoint, guestLogPath, guestEntrypoint, guestLogPath, guestPIDPath,
-	)
-	if res, runErr := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
-		Cmd:  "/bin/sh",
-		Args: []string{"-c", launchCmd},
-		User: guestUser,
-		Cwd:  "/home/dsh/workspaces/default",
-		Envs: envs,
-	}); runErr != nil || res.ExitCode != 0 {
-		return nil, fmt.Errorf("cubesandbox: launch dsh failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
-	}
-
-	started = true
-	d.startKeepalive(spec.TenantID, st.SandboxID)
-	return d.buildGuestHandle(st.SandboxID, upstreamHost), nil
+	return envs
 }
 
 // Stop gracefully shuts down dsh inside the MicroVM, cleans runtime secrets, caches disk usage,
@@ -304,13 +314,7 @@ func (d *Driver) Stop(ctx context.Context, tenantID string, runtimeID string, gr
 	if waitErr := d.envd.WaitReady(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken); waitErr == nil {
 		_ = d.stopGuestDSH(ctx, st, grace)
 		if usage, uErr := d.measureLiveDiskUsage(ctx, st); uErr == nil {
-			st.LastDiskUsage = &DiskUsageCache{
-				UsedBytes:  usage.UsedBytes,
-				FileCount:  usage.FileCount,
-				Exists:     usage.Exists,
-				RecordedAt: time.Now().UTC(),
-			}
-			_ = d.state.Save(st)
+			d.saveDiskUsageCache(&st, usage)
 		}
 	}
 
@@ -404,223 +408,6 @@ func (d *Driver) DeleteVolume(ctx context.Context, tenantID string) error {
 	return d.state.Delete(tenantID)
 }
 
-// ComputeDiskUsage reports live /home/dsh disk consumption when running, or the cached pre-pause value when paused.
-func (d *Driver) ComputeDiskUsage(ctx context.Context, tenantID string) (runtime.DiskUsage, error) {
-	st, ok, err := d.resolveTenantState(ctx, tenantID, "")
-	if err != nil {
-		return runtime.DiskUsage{}, err
-	}
-	if !ok || st.SandboxID == "" {
-		return runtime.DiskUsage{Exists: false}, nil
-	}
-
-	info, getErr := d.api.GetSandbox(ctx, st.SandboxID)
-	if errors.Is(getErr, ErrNotFound) {
-		return runtime.DiskUsage{Exists: false}, nil
-	}
-	if getErr == nil && strings.EqualFold(info.State, "running") {
-		backfillStateFromInfo(&st, info)
-		usage, mErr := d.measureLiveDiskUsage(ctx, st)
-		if mErr != nil {
-			return runtime.DiskUsage{}, mErr
-		}
-		st.LastDiskUsage = &DiskUsageCache{
-			UsedBytes:  usage.UsedBytes,
-			FileCount:  usage.FileCount,
-			Exists:     usage.Exists,
-			RecordedAt: time.Now().UTC(),
-		}
-		_ = d.state.Save(st)
-		return usage, nil
-	}
-
-	if st.LastDiskUsage != nil {
-		return runtime.DiskUsage{
-			UsedBytes: st.LastDiskUsage.UsedBytes,
-			FileCount: st.LastDiskUsage.FileCount,
-			Exists:    st.LastDiskUsage.Exists,
-		}, nil
-	}
-	// Sandbox exists (paused) but no cached measurement yet.
-	return runtime.DiskUsage{Exists: true}, nil
-}
-
-// ExportDshHome temporarily resumes the quiesced sandbox (without launching dsh), archives /home/dsh/.dsh
-// excluding cache/ and node_modules/, streams it via envd GET /files, and pauses the sandbox again.
-func (d *Driver) ExportDshHome(ctx context.Context, tenantID string, dst io.Writer) error {
-	st, cleanup, err := d.withMaintenanceSandbox(ctx, tenantID, false)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-
-	if st.SandboxID == "" {
-		// Tenant has never booted; emit an empty valid tar.gz archive.
-		return runtime.WriteEmptyTarGz(dst)
-	}
-
-	const tmpArchive = "/tmp/dsh-home-export.tar.gz"
-	// Export only regular files and directories (skipping symlinks, sockets, FIFOs, cache/, and node_modules/)
-	// so the archive matches portal's local exporter and round-trips cleanly through ImportDshHome.
-	exportScript := fmt.Sprintf(`set -eu
-mkdir -p /home/dsh/.dsh
-rm -f %s
-cd /home/dsh/.dsh
-LIST=$(mktemp /tmp/dsh-export-list-XXXXXX)
-trap 'rm -f "$LIST"' EXIT
-find . \
-  \( -path './cache' -o -path './cache/*' -o -name 'node_modules' \) -prune \
-  -o \( -type f -o -type d \) ! -path '.' -print > "$LIST"
-if [ -s "$LIST" ]; then
-  tar -czf %s --no-recursion -T "$LIST"
-else
-  tar -czf %s -T /dev/null
-fi
-`, tmpArchive, tmpArchive, tmpArchive)
-
-	res, err := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
-		Cmd:  "/bin/sh",
-		Args: []string{"-c", exportScript},
-		User: guestUser,
-	})
-	if err != nil || res.ExitCode != 0 {
-		return fmt.Errorf("cubesandbox: export .dsh failed (exit=%d err=%v stderr=%s)", res.ExitCode, err, strings.TrimSpace(res.Stderr))
-	}
-	defer func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = d.envd.RunCommand(cleanCtx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
-			Cmd:  "/bin/sh",
-			Args: []string{"-c", "rm -f " + tmpArchive},
-			User: guestUser,
-		})
-	}()
-
-	return d.envd.ReadFile(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, guestUser, tmpArchive, dst)
-}
-
-// ImportDshHome validates the incoming Desktop-compatible .dsh tar.gz archive on the control plane,
-// uploads it to the quiesced sandbox via envd, atomically swaps /home/dsh/.dsh, and re-pauses the sandbox.
-func (d *Driver) ImportDshHome(ctx context.Context, tenantID string, src io.Reader, maxUncompressedBytes int64) error {
-	verifiedArchive, err := runtime.ValidateAndBufferTarGz(src, maxUncompressedBytes)
-	if err != nil {
-		return err
-	}
-
-	st, cleanup, err := d.withMaintenanceSandbox(ctx, tenantID, true)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-
-	const tmpArchive = "/tmp/dsh-home-import.tar.gz"
-	if err := d.envd.WriteFile(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, guestUser, tmpArchive, verifiedArchive); err != nil {
-		return fmt.Errorf("cubesandbox: upload import archive: %w", err)
-	}
-
-	importScript := fmt.Sprintf(`set -eu
-umask 077
-STAGE=$(mktemp -d /home/dsh/.dsh-import-XXXXXX)
-cleanup() { rm -rf "$STAGE" %s; }
-trap cleanup EXIT
-tar --no-same-owner --no-same-permissions -xzf %s -C "$STAGE"
-chmod 0700 "$STAGE"
-BACKUP="/home/dsh/.dsh.bak.$$"
-HAD_BACKUP=0
-if [ -d /home/dsh/.dsh ]; then
-  mv /home/dsh/.dsh "$BACKUP"
-  HAD_BACKUP=1
-fi
-if ! mv "$STAGE" /home/dsh/.dsh; then
-  if [ "$HAD_BACKUP" = "1" ]; then
-    mv "$BACKUP" /home/dsh/.dsh || true
-  fi
-  exit 1
-fi
-rm -rf "$BACKUP"
-`, tmpArchive, tmpArchive)
-
-	res, err := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
-		Cmd:  "/bin/sh",
-		Args: []string{"-c", importScript},
-		User: guestUser,
-	})
-	if err != nil || res.ExitCode != 0 {
-		return fmt.Errorf("cubesandbox: apply imported .dsh failed (exit=%d err=%v stderr=%s)", res.ExitCode, err, strings.TrimSpace(res.Stderr))
-	}
-
-	if usage, uErr := d.measureLiveDiskUsage(ctx, st); uErr == nil {
-		st.LastDiskUsage = &DiskUsageCache{
-			UsedBytes:  usage.UsedBytes,
-			FileCount:  usage.FileCount,
-			Exists:     usage.Exists,
-			RecordedAt: time.Now().UTC(),
-		}
-		_ = d.state.Save(st)
-	}
-	return nil
-}
-
-func (d *Driver) withMaintenanceSandbox(ctx context.Context, tenantID string, createIfMissing bool) (TenantState, func(), error) {
-	noop := func() {}
-	st, ok, err := d.resolveTenantState(ctx, tenantID, "")
-	if err != nil {
-		return TenantState{}, noop, err
-	}
-	if !ok || st.SandboxID == "" {
-		if !createIfMissing {
-			return TenantState{}, noop, nil
-		}
-		tplID := d.fallbackTemplateID()
-		if tplID == "" {
-			return TenantState{}, noop, errors.New("cubesandbox: template ID is required to initialize tenant volume")
-		}
-		st, err = d.ensureSandboxRunning(ctx, tenantID, tplID, nil)
-		if err != nil {
-			return TenantState{}, noop, err
-		}
-	} else {
-		info, getErr := d.api.GetSandbox(ctx, st.SandboxID)
-		if errors.Is(getErr, ErrNotFound) {
-			if !createIfMissing {
-				return TenantState{}, noop, nil
-			}
-			st, err = d.ensureSandboxRunning(ctx, tenantID, d.fallbackTemplateID(), nil)
-			if err != nil {
-				return TenantState{}, noop, err
-			}
-		} else if getErr != nil {
-			return TenantState{}, noop, getErr
-		} else if strings.EqualFold(info.State, "paused") {
-			resumed, rErr := d.api.ResumeSandbox(ctx, st.SandboxID, d.timeoutSeconds())
-			if rErr != nil {
-				return TenantState{}, noop, fmt.Errorf("cubesandbox: resume for maintenance: %w", rErr)
-			}
-			if resumed.Domain != "" {
-				st.Domain = resumed.Domain
-			}
-			if resumed.EnvdAccessToken != "" {
-				st.EnvdAccessToken = resumed.EnvdAccessToken
-			}
-			_ = d.state.Save(st)
-		}
-	}
-
-	if err := d.envd.WaitReady(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken); err != nil {
-		pauseCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_ = d.api.PauseSandbox(pauseCtx, st.SandboxID)
-		cancel()
-		return TenantState{}, noop, err
-	}
-
-	cleanup := func() {
-		pauseCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		_ = d.api.PauseSandbox(pauseCtx, st.SandboxID)
-	}
-	return st, cleanup, nil
-}
-
 func (d *Driver) ensureSandboxRunning(ctx context.Context, tenantID, templateID string, netCfg *SandboxNetworkConfig) (TenantState, error) {
 	st, ok, err := d.resolveTenantState(ctx, tenantID, "")
 	if err != nil {
@@ -630,23 +417,13 @@ func (d *Driver) ensureSandboxRunning(ctx context.Context, tenantID, templateID 
 	if ok && st.SandboxID != "" {
 		info, getErr := d.api.GetSandbox(ctx, st.SandboxID)
 		if getErr == nil {
-			if info.Domain != "" {
-				st.Domain = info.Domain
-			}
-			if info.EnvdAccessToken != "" {
-				st.EnvdAccessToken = info.EnvdAccessToken
-			}
+			syncStateFromInfo(&st, info)
 			if strings.EqualFold(info.State, "paused") {
 				resumed, rErr := d.api.ResumeSandbox(ctx, st.SandboxID, d.timeoutSeconds())
 				if rErr != nil {
 					return TenantState{}, fmt.Errorf("cubesandbox: resume sandbox %s: %w", st.SandboxID, rErr)
 				}
-				if resumed.Domain != "" {
-					st.Domain = resumed.Domain
-				}
-				if resumed.EnvdAccessToken != "" {
-					st.EnvdAccessToken = resumed.EnvdAccessToken
-				}
+				syncStateFromInfo(&st, resumed)
 			} else {
 				_ = d.api.SetTimeout(ctx, st.SandboxID, d.timeoutSeconds())
 			}
@@ -769,34 +546,6 @@ rm -rf /run/dsh-cloud/* /run/dsh-cloud-llm/*
 	return err
 }
 
-func (d *Driver) measureLiveDiskUsage(ctx context.Context, st TenantState) (runtime.DiskUsage, error) {
-	script := `if [ ! -d /home/dsh ]; then echo "0 0 0"; exit 0; fi
-BYTES=$(du -sb /home/dsh 2>/dev/null | awk '{print $1}')
-FILES=$(find /home/dsh -type f 2>/dev/null | wc -l)
-echo "1 ${BYTES:-0} ${FILES:-0}"
-`
-	res, err := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
-		Cmd:  "/bin/sh",
-		Args: []string{"-c", script},
-		User: guestUser,
-	})
-	if err != nil {
-		return runtime.DiskUsage{}, fmt.Errorf("cubesandbox: measure disk usage: %w", err)
-	}
-	fields := strings.Fields(strings.TrimSpace(res.Stdout))
-	if len(fields) < 3 {
-		return runtime.DiskUsage{Exists: true}, nil
-	}
-	exists := fields[0] == "1"
-	used, _ := strconv.ParseInt(fields[1], 10, 64)
-	files, _ := strconv.Atoi(fields[2])
-	return runtime.DiskUsage{
-		UsedBytes: used,
-		FileCount: files,
-		Exists:    exists,
-	}, nil
-}
-
 func (d *Driver) startKeepalive(tenantID, sandboxID string) {
 	d.mu.Lock()
 	if prev, exists := d.keepalives[tenantID]; exists {
@@ -840,51 +589,6 @@ func (d *Driver) stopKeepalive(tenantID string) {
 	d.mu.Unlock()
 }
 
-func (d *Driver) buildGuestHandle(sandboxID, upstreamHost string) *runtime.InstanceHandle {
-	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	proxyHost := d.proxyHost
-	var tlsCfg *tls.Config
-	if d.proxyIsTLS {
-		tlsCfg = &tls.Config{
-			ServerName: stripPort(upstreamHost),
-			RootCAs:    d.rootCAs,
-			MinVersion: tls.VersionTLS12,
-		}
-	}
-	transport := &http.Transport{
-		Proxy: nil,
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, proxyHost)
-		},
-		TLSClientConfig:       tlsCfg,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       60 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
-	dialRaw := func(ctx context.Context) (net.Conn, error) {
-		rawConn, err := dialer.DialContext(ctx, "tcp", proxyHost)
-		if err != nil {
-			return nil, err
-		}
-		if tlsCfg == nil {
-			return rawConn, nil
-		}
-		tlsConn := tls.Client(rawConn, tlsCfg.Clone())
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			_ = rawConn.Close()
-			return nil, err
-		}
-		return tlsConn, nil
-	}
-	return &runtime.InstanceHandle{
-		RuntimeID:    sandboxID,
-		Endpoint:     strings.TrimRight(strings.TrimSpace(d.cfg.ProxyURL), "/"),
-		UpstreamHost: upstreamHost,
-		Transport:    transport,
-		DialRaw:      dialRaw,
-	}
-}
-
 func (d *Driver) timeoutSeconds() int {
 	sec := int(d.cfg.Timeout.Seconds())
 	if sec < 120 {
@@ -912,61 +616,14 @@ func backfillStateFromInfo(st *TenantState, info SandboxInfo) {
 	}
 }
 
-// buildSandboxNetworkConfig builds a least-privilege CubeSandbox egress policy that blocks RFC1918
-// and link-local/IMDS ranges while punching explicit /32 holes for the host LLM proxy and optional
-// outbound HTTP proxy (verified against CubeSandbox v0.8.0 where allowOut overrides denyOut).
-func buildSandboxNetworkConfig(spec runtime.StartSpec) *SandboxNetworkConfig {
-	var allow []string
-	addHostIP := func(rawURL string) {
-		u, err := url.Parse(strings.TrimSpace(rawURL))
-		if err != nil {
-			return
-		}
-		host := strings.TrimSpace(u.Hostname())
-		if host == "" {
-			return
-		}
-		ip := net.ParseIP(host)
-		if ip == nil {
-			if addrs, rErr := net.LookupIP(host); rErr == nil {
-				for _, a := range addrs {
-					if v4 := a.To4(); v4 != nil {
-						ip = v4
-						break
-					}
-				}
-			}
-		}
-		if ip == nil {
-			return
-		}
-		v4 := ip.To4()
-		if v4 == nil || v4.IsLoopback() {
-			return
-		}
-		cidr := v4.String() + "/32"
-		for _, existing := range allow {
-			if existing == cidr {
-				return
-			}
-		}
-		allow = append(allow, cidr)
+func syncStateFromInfo(st *TenantState, info SandboxInfo) {
+	if st == nil {
+		return
 	}
-	addHostIP(spec.LLMProxyBaseURL)
-	addHostIP(spec.Network.OutboundHTTPProxy)
-
-	var deny []string
-	if spec.Network.BlockRFC1918 || spec.Network.BlockEastWest {
-		deny = append(deny, "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+	if info.Domain != "" {
+		st.Domain = info.Domain
 	}
-	if spec.Network.BlockCloudMetadata {
-		deny = append(deny, "169.254.0.0/16")
-	}
-	if len(allow) == 0 && len(deny) == 0 {
-		return nil
-	}
-	return &SandboxNetworkConfig{
-		AllowOut: allow,
-		DenyOut:  deny,
+	if info.EnvdAccessToken != "" {
+		st.EnvdAccessToken = info.EnvdAccessToken
 	}
 }

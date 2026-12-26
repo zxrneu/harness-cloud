@@ -315,20 +315,11 @@ func (m *Manager) DeleteTenant(ctx context.Context, tenantID string, force bool,
 		return err
 	}
 
-	m.mu.Lock()
-	if _, busy := m.quiesced[tenantID]; busy {
-		m.mu.Unlock()
-		return ErrTenantMaintenanceBusy
+	qEntry, releaseQuiesce, err := m.acquireQuiesce(tenantID)
+	if err != nil {
+		return err
 	}
-	qEntry := &quiesceEntry{done: make(chan struct{})}
-	m.quiesced[tenantID] = qEntry
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		delete(m.quiesced, tenantID)
-		close(qEntry.done)
-		m.mu.Unlock()
-	}()
+	defer releaseQuiesce()
 
 	if err := m.StopInstance(ctx, tenantID, force); err != nil {
 		return err
@@ -573,12 +564,8 @@ func applyProbeToView(view *AdminInstanceView, gs GuestStatus, pErr error) {
 	view.ActiveTasks = gs.ActiveTasks
 	act := gs.Activity
 	view.Activity = &act
-	if gs.NextScheduledAt != nil && *gs.NextScheduledAt != "" {
-		if t, err := time.Parse(time.RFC3339Nano, *gs.NextScheduledAt); err == nil {
-			view.NextScheduledAt = &t
-		} else if t, err := time.Parse(time.RFC3339, *gs.NextScheduledAt); err == nil {
-			view.NextScheduledAt = &t
-		}
+	if parsed := parseGuestScheduledAt(gs.NextScheduledAt); parsed != nil {
+		view.NextScheduledAt = parsed
 	}
 }
 

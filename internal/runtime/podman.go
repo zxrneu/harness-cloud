@@ -82,22 +82,64 @@ func (d *PodmanDriver) EnsureVolume(_ context.Context, tenantID string, _ int64)
 	return homeDir, nil
 }
 
+type podmanStartMounts struct {
+	secretDir             string // local path cleaned up on start failure
+	volumeMountSrc        string
+	secretMountSrc        string
+	llmMountSrc           string
+	llmPatchContainerPath string
+}
+
 // Start launches an isolated Podman or Docker container for spec.TenantID and returns a reachable handle.
 func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHandle, error) {
 	containerName := containerNameForTenant(spec.TenantID)
 	// Clean up any stale exited container with the same deterministic name.
 	_ = d.runPodman(ctx, "rm", "-f", containerName)
 
+	mounts, err := d.prepareStartMounts(spec)
+	if err != nil {
+		return nil, err
+	}
+
+	var addr string
+	var endpointLabel string
+	var hostPort int
+	useSharedNet := d.cfg.ContainerNetwork != ""
+	if useSharedNet {
+		addr = fmt.Sprintf("%s:3080", containerName)
+		endpointLabel = "http://" + addr
+	} else {
+		hostPort, err = d.allocatePort()
+		if err != nil {
+			_ = os.RemoveAll(mounts.secretDir)
+			return nil, fmt.Errorf("podman: allocate loopback port: %w", err)
+		}
+		addr = fmt.Sprintf("127.0.0.1:%d", hostPort)
+		endpointLabel = "http://" + addr
+	}
+
+	args := d.buildRunArgs(ctx, spec, containerName, mounts, endpointLabel, hostPort, useSharedNet)
+	out, err := d.runPodmanOutput(ctx, args...)
+	if err != nil {
+		_ = os.RemoveAll(mounts.secretDir)
+		return nil, fmt.Errorf("podman: run container %s: %w", containerName, err)
+	}
+	runtimeID := strings.TrimSpace(out)
+	return newTCPHandle(runtimeID, addr), nil
+}
+
+func (d *PodmanDriver) prepareStartMounts(spec StartSpec) (podmanStartMounts, error) {
 	// Wipe and recreate per-boot secret/llm directories so a container cannot plant
 	// symlinks inside the :rw /run/dsh-cloud mount to overwrite host files on next boot.
 	tenantSecretsRoot := filepath.Join(d.cfg.DataDir, "runtime-secrets", spec.TenantID)
 	secretDir := filepath.Join(tenantSecretsRoot, "secret")
 	if err := resetCleanDir(secretDir); err != nil {
-		return nil, fmt.Errorf("podman: reset secret dir: %w", err)
+		return podmanStartMounts{}, fmt.Errorf("podman: reset secret dir: %w", err)
 	}
 	secretHostFile := filepath.Join(secretDir, "gateway-secret")
 	if err := WriteFileNoFollow(secretHostFile, []byte(spec.GatewaySecret+"\n"), 0o600); err != nil {
-		return nil, fmt.Errorf("podman: write secret file: %w", err)
+		_ = os.RemoveAll(secretDir)
+		return podmanStartMounts{}, fmt.Errorf("podman: write secret file: %w", err)
 	}
 	if d.uid() == 0 {
 		_ = d.chownPath(secretDir, guestContainerUID, guestContainerGID)
@@ -109,17 +151,17 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 	if spec.LLMPatchFile != "" {
 		if err := resetCleanDir(llmDir); err != nil {
 			_ = os.RemoveAll(secretDir)
-			return nil, fmt.Errorf("podman: reset llm patch dir: %w", err)
+			return podmanStartMounts{}, fmt.Errorf("podman: reset llm patch dir: %w", err)
 		}
 		patchBytes, err := os.ReadFile(spec.LLMPatchFile)
 		if err != nil {
 			_ = os.RemoveAll(secretDir)
-			return nil, fmt.Errorf("podman: read llm patch file: %w", err)
+			return podmanStartMounts{}, fmt.Errorf("podman: read llm patch file: %w", err)
 		}
 		patchDest := filepath.Join(llmDir, "cloud-llm.patch.yml")
 		if err := WriteFileNoFollow(patchDest, patchBytes, 0o600); err != nil {
 			_ = os.RemoveAll(secretDir)
-			return nil, fmt.Errorf("podman: write llm patch file: %w", err)
+			return podmanStartMounts{}, fmt.Errorf("podman: write llm patch file: %w", err)
 		}
 		if d.uid() == 0 {
 			_ = d.chownPath(llmDir, guestContainerUID, guestContainerGID)
@@ -133,39 +175,32 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 	volumeMountSrc, err := d.translateMountPath(spec.VolumePath)
 	if err != nil {
 		_ = os.RemoveAll(secretDir)
-		return nil, fmt.Errorf("podman: translate volume path: %w", err)
+		return podmanStartMounts{}, fmt.Errorf("podman: translate volume path: %w", err)
 	}
 	secretMountSrc, err := d.translateMountPath(secretDir)
 	if err != nil {
 		_ = os.RemoveAll(secretDir)
-		return nil, fmt.Errorf("podman: translate secret dir: %w", err)
+		return podmanStartMounts{}, fmt.Errorf("podman: translate secret dir: %w", err)
 	}
 	llmMountSrc := ""
 	if llmPatchContainerPath != "" {
 		llmMountSrc, err = d.translateMountPath(llmDir)
 		if err != nil {
 			_ = os.RemoveAll(secretDir)
-			return nil, fmt.Errorf("podman: translate llm dir: %w", err)
+			return podmanStartMounts{}, fmt.Errorf("podman: translate llm dir: %w", err)
 		}
 	}
 
-	var addr string
-	var endpointLabel string
-	var hostPort int
-	useSharedNet := d.cfg.ContainerNetwork != ""
-	if useSharedNet {
-		addr = fmt.Sprintf("%s:3080", containerName)
-		endpointLabel = "http://" + addr
-	} else {
-		hostPort, err = d.allocatePort()
-		if err != nil {
-			_ = os.RemoveAll(secretDir)
-			return nil, fmt.Errorf("podman: allocate loopback port: %w", err)
-		}
-		addr = fmt.Sprintf("127.0.0.1:%d", hostPort)
-		endpointLabel = "http://" + addr
-	}
+	return podmanStartMounts{
+		secretDir:             secretDir,
+		volumeMountSrc:        volumeMountSrc,
+		secretMountSrc:        secretMountSrc,
+		llmMountSrc:           llmMountSrc,
+		llmPatchContainerPath: llmPatchContainerPath,
+	}, nil
+}
 
+func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, containerName string, mounts podmanStartMounts, endpointLabel string, hostPort int, useSharedNet bool) []string {
 	cpuArg := fmt.Sprintf("%.2f", float64(spec.CPUMilli)/1000.0)
 	memArg := fmt.Sprintf("%d", spec.MemoryBytes)
 
@@ -194,8 +229,8 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 	}
 
 	args = append(args,
-		"-v", fmt.Sprintf("%s:/home/dsh:rw", volumeMountSrc),
-		"-v", fmt.Sprintf("%s:/run/dsh-cloud:rw", secretMountSrc),
+		"-v", fmt.Sprintf("%s:/home/dsh:rw", mounts.volumeMountSrc),
+		"-v", fmt.Sprintf("%s:/run/dsh-cloud:rw", mounts.secretMountSrc),
 		"-e", "HOME=/home/dsh",
 		"-e", "DSH_HOME=/home/dsh/.dsh",
 		"-e", "DSH_CLOUD_SECRET_FILE=/run/dsh-cloud/gateway-secret",
@@ -206,10 +241,10 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 		"-e", "DEEPSEEK_BASE_URL="+spec.LLMProxyBaseURL,
 	)
 
-	if llmPatchContainerPath != "" {
+	if mounts.llmPatchContainerPath != "" {
 		args = append(args,
-			"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", llmMountSrc),
-			"-e", "DSH_CLOUD_LLM_PATCH="+llmPatchContainerPath,
+			"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", mounts.llmMountSrc),
+			"-e", "DSH_CLOUD_LLM_PATCH="+mounts.llmPatchContainerPath,
 		)
 	}
 
@@ -227,35 +262,7 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 		)
 	}
 
-	// Linux user-mapping and networking configuration:
-	// - Docker: run as non-root host UID:GID (or 1000:1000 when control plane itself runs as uid 0 in a container)
-	//   and map host.containers.internal via host-gateway.
-	// - Rootless Podman (local or remote rootless podman.sock): --userns=keep-id:uid=1000,gid=1000, plus isolated
-	//   pasta networking (--map-host-loopback,169.254.1.2) unless a shared ContainerNetwork is configured.
-	// - Rootful Podman (remote /run/podman/podman.sock or local root): --userns=keep-id and pasta are rootless-only,
-	//   so run as unprivileged 1000:1000. Podman natively populates host.containers.internal on its bridge without
-	//   Docker's --add-host=...:host-gateway (which fails in Podman when host_containers_internal_ip is unset).
-	if d.targetOS() == "linux" {
-		if d.isDocker() {
-			runUID, runGID := d.uid(), d.gid()
-			if runUID == 0 {
-				runUID, runGID = guestContainerUID, guestContainerGID
-			}
-			args = append(args,
-				"--user", fmt.Sprintf("%d:%d", runUID, runGID),
-				"--add-host=host.containers.internal:host-gateway",
-			)
-		} else if d.isRootlessPodman(ctx) {
-			args = append(args, "--userns=keep-id:uid=1000,gid=1000")
-			if !useSharedNet {
-				args = append(args, "--network=pasta:--map-host-loopback,169.254.1.2")
-			}
-		} else {
-			args = append(args,
-				"--user", fmt.Sprintf("%d:%d", guestContainerUID, guestContainerGID),
-			)
-		}
-	}
+	args = d.appendLinuxRunArgs(ctx, args, useSharedNet)
 
 	if d.cfg.DevRepoMount != "" {
 		args = append(args, "-v", fmt.Sprintf("%s:/opt/dsh:ro", d.cfg.DevRepoMount))
@@ -265,15 +272,39 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 	if image == "" {
 		image = d.cfg.Image
 	}
-	args = append(args, image)
+	return append(args, image)
+}
 
-	out, err := d.runPodmanOutput(ctx, args...)
-	if err != nil {
-		_ = os.RemoveAll(secretDir)
-		return nil, fmt.Errorf("podman: run container %s: %w", containerName, err)
+func (d *PodmanDriver) appendLinuxRunArgs(ctx context.Context, args []string, useSharedNet bool) []string {
+	// Linux user-mapping and networking configuration:
+	// - Docker: run as non-root host UID:GID (or 1000:1000 when control plane itself runs as uid 0 in a container)
+	//   and map host.containers.internal via host-gateway.
+	// - Rootless Podman (local or remote rootless podman.sock): --userns=keep-id:uid=1000,gid=1000, plus isolated
+	//   pasta networking (--map-host-loopback,169.254.1.2) unless a shared ContainerNetwork is configured.
+	// - Rootful Podman (remote /run/podman/podman.sock or local root): --userns=keep-id and pasta are rootless-only,
+	//   so run as unprivileged 1000:1000. Podman natively populates host.containers.internal on its bridge without
+	//   Docker's --add-host=...:host-gateway (which fails in Podman when host_containers_internal_ip is unset).
+	if d.targetOS() != "linux" {
+		return args
 	}
-	runtimeID := strings.TrimSpace(out)
-	return newTCPHandle(runtimeID, addr), nil
+	if d.isDocker() {
+		runUID, runGID := d.uid(), d.gid()
+		if runUID == 0 {
+			runUID, runGID = guestContainerUID, guestContainerGID
+		}
+		return append(args,
+			"--user", fmt.Sprintf("%d:%d", runUID, runGID),
+			"--add-host=host.containers.internal:host-gateway",
+		)
+	}
+	if d.isRootlessPodman(ctx) {
+		args = append(args, "--userns=keep-id:uid=1000,gid=1000")
+		if !useSharedNet {
+			args = append(args, "--network=pasta:--map-host-loopback,169.254.1.2")
+		}
+		return args
+	}
+	return append(args, "--user", fmt.Sprintf("%d:%d", guestContainerUID, guestContainerGID))
 }
 
 // Stop gracefully sends SIGTERM to the tenant's container and removes any residual secret file.

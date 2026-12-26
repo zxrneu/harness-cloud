@@ -23,17 +23,17 @@ import (
 )
 
 type fakeDriver struct {
-	dataDir      string
-	mu           sync.Mutex
-	startCount   atomic.Int32
-	stopCount    atomic.Int32
-	activeTasks  atomic.Bool
-	nextSched    atomic.Value // string
-	failStart    atomic.Bool
-	onStart      func()
-	onProbe      func()
-	onStop       func()
-	servers      map[string]*httptest.Server
+	dataDir     string
+	mu          sync.Mutex
+	startCount  atomic.Int32
+	stopCount   atomic.Int32
+	activeTasks atomic.Bool
+	nextSched   atomic.Value // string
+	failStart   atomic.Bool
+	onStart     func()
+	onProbe     func()
+	onStop      func()
+	servers     map[string]*httptest.Server
 }
 
 func (d *fakeDriver) Name() string { return "fake" }
@@ -814,5 +814,169 @@ func TestMaxRunningInstancesAndProbeUpstreamHost(t *testing.T) {
 	}
 	if seenHost != "3080-sb999.cube.app" {
 		t.Fatalf("expected Host 3080-sb999.cube.app, got %q", seenHost)
+	}
+}
+
+func TestParseGuestScheduledAt(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	wantNano := time.Date(2026, 12, 26, 15, 4, 5, 123456789, time.UTC)
+	wantSec := time.Date(2026, 12, 26, 15, 4, 5, 0, time.UTC)
+
+	tests := []struct {
+		name      string
+		raw       *string
+		wantNil   bool
+		wantTime  time.Time
+		wantNanos int
+	}{
+		{name: "nil pointer", raw: nil, wantNil: true},
+		{name: "empty string", raw: strPtr(""), wantNil: true},
+		{name: "whitespace only", raw: strPtr("   "), wantNil: true},
+		{name: "invalid timestamp", raw: strPtr("not-a-date"), wantNil: true},
+		{name: "padded RFC3339 rejected without trim", raw: strPtr(" 2026-12-26T15:04:05Z "), wantNil: true},
+		{
+			name:      "RFC3339Nano UTC",
+			raw:       strPtr("2026-12-26T15:04:05.123456789Z"),
+			wantTime:  wantNano,
+			wantNanos: 123456789,
+		},
+		{
+			name:     "RFC3339 whole-second UTC",
+			raw:      strPtr("2026-12-26T15:04:05Z"),
+			wantTime: wantSec,
+		},
+		{
+			name:     "RFC3339 with timezone offset",
+			raw:      strPtr("2026-12-26T23:04:05+08:00"),
+			wantTime: wantSec,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseGuestScheduledAt(tc.raw)
+			if tc.wantNil {
+				if got != nil {
+					t.Fatalf("expected nil, got %v", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("expected non-nil time %v, got nil", tc.wantTime)
+			}
+			if !got.Equal(tc.wantTime) {
+				t.Fatalf("got %v, want %v", *got, tc.wantTime)
+			}
+			if tc.wantNanos != 0 && got.Nanosecond() != tc.wantNanos {
+				t.Fatalf("got nanosecond %d, want %d", got.Nanosecond(), tc.wantNanos)
+			}
+		})
+	}
+}
+
+func TestEvictIfUnhealthy(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.BootTimeout = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "dsh-cloud.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	proxy, err := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	if err != nil {
+		t.Fatalf("llmproxy.New: %v", err)
+	}
+
+	drv := &fakeDriver{dataDir: dir}
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	inst, err := mgr.EnsureRunning(ctx, "alice")
+	if err != nil {
+		t.Fatalf("EnsureRunning alice: %v", err)
+	}
+	if cur, ok := mgr.GetRunning("alice"); !ok || cur != inst {
+		t.Fatalf("expected alice to be running")
+	}
+	if got := drv.stopCount.Load(); got != 0 {
+		t.Fatalf("expected stopCount=0, got %d", got)
+	}
+
+	// Case A: reachable instance stays alive.
+	mgr.EvictIfUnhealthy("alice", inst)
+	if cur, ok := mgr.GetRunning("alice"); !ok || cur != inst {
+		t.Fatalf("expected healthy instance to remain active")
+	}
+	if got := drv.stopCount.Load(); got != 0 {
+		t.Fatalf("expected healthy instance not to be stopped, stopCount=%d", got)
+	}
+	rec, err := st.GetInstance(ctx, "alice")
+	if err != nil || rec.State != store.StateRunning {
+		t.Fatalf("expected DB state running, got state=%q err=%v", rec.State, err)
+	}
+
+	// Case B: nil, unknown tenant, or stale pointer guards are no-ops.
+	mgr.EvictIfUnhealthy("alice", nil)
+	mgr.EvictIfUnhealthy("alice", &ActiveInstance{TenantID: "alice"})
+	mgr.EvictIfUnhealthy("missing", inst)
+	if cur, ok := mgr.GetRunning("alice"); !ok || cur != inst {
+		t.Fatalf("expected guard calls to leave alice running")
+	}
+	if got := drv.stopCount.Load(); got != 0 {
+		t.Fatalf("expected guard calls not to invoke Stop, stopCount=%d", got)
+	}
+
+	// Case C: crashed/unreachable instance is evicted exactly once even under concurrent callers.
+	drv.mu.Lock()
+	srv := drv.servers["alice"]
+	drv.mu.Unlock()
+	srv.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mgr.EvictIfUnhealthy("alice", inst)
+		}()
+	}
+	wg.Wait()
+
+	if _, ok := mgr.GetRunning("alice"); ok {
+		t.Fatalf("expected unreachable alice instance to be evicted")
+	}
+	if got := drv.stopCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 Stop call across concurrent evictions, got %d", got)
+	}
+	rec, err = st.GetInstance(ctx, "alice")
+	if err != nil {
+		t.Fatalf("GetInstance after eviction: %v", err)
+	}
+	if rec.State != store.StateStopped || rec.RuntimeID != "" || rec.Endpoint != "" {
+		t.Fatalf("expected stopped/cleared DB record after eviction, got %+v", rec)
+	}
+
+	// Case D: next EnsureRunning recovers cleanly and stale pointer eviction does not disturb new instance.
+	newInst, err := mgr.EnsureRunning(ctx, "alice")
+	if err != nil {
+		t.Fatalf("EnsureRunning recovery: %v", err)
+	}
+	if newInst == inst || drv.startCount.Load() != 2 {
+		t.Fatalf("expected fresh replacement instance (startCount=%d)", drv.startCount.Load())
+	}
+	mgr.EvictIfUnhealthy("alice", inst)
+	if cur, ok := mgr.GetRunning("alice"); !ok || cur != newInst {
+		t.Fatalf("expected stale pointer eviction to leave newInst active")
+	}
+	if got := drv.stopCount.Load(); got != 1 {
+		t.Fatalf("expected stopCount to stay 1, got %d", got)
 	}
 }

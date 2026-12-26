@@ -69,15 +69,11 @@ func (s *Store) CreateUser(ctx context.Context, rec UserRecord) (UserRecord, err
 	if status == "" {
 		status = UserActive
 	}
-	mustChange := 0
-	if rec.MustChangePassword {
-		mustChange = 1
-	}
 	res, err := s.db.ExecContext(ctx, `
 INSERT INTO users (username, display_name, email, password_hash, status, must_change_password, last_login_at, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
 ON CONFLICT(username) DO NOTHING
-`, rec.Username, rec.DisplayName, rec.Email, rec.PasswordHash, string(status), mustChange, now, now)
+`, rec.Username, rec.DisplayName, rec.Email, rec.PasswordHash, string(status), boolToInt(rec.MustChangePassword), now, now)
 	if err != nil {
 		return UserRecord{}, fmt.Errorf("store: create user: %w", err)
 	}
@@ -101,11 +97,6 @@ func (s *Store) CreateUserWithTenant(ctx context.Context, userRec UserRecord, te
 	if status == "" {
 		status = UserActive
 	}
-	mustChange := 0
-	if userRec.MustChangePassword {
-		mustChange = 1
-	}
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return UserRecord{}, err
@@ -116,7 +107,7 @@ func (s *Store) CreateUserWithTenant(ctx context.Context, userRec UserRecord, te
 INSERT INTO users (username, display_name, email, password_hash, status, must_change_password, last_login_at, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
 ON CONFLICT(username) DO NOTHING
-`, userRec.Username, userRec.DisplayName, userRec.Email, userRec.PasswordHash, string(status), mustChange, now, now)
+`, userRec.Username, userRec.DisplayName, userRec.Email, userRec.PasswordHash, string(status), boolToInt(userRec.MustChangePassword), now, now)
 	if err != nil {
 		return UserRecord{}, fmt.Errorf("store: create user: %w", err)
 	}
@@ -194,13 +185,9 @@ func scanUser(row scanner) (UserRecord, error) {
 	}
 	rec.Status = UserStatus(statusStr)
 	rec.MustChangePassword = mustChangeInt != 0
-	rec.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
-	rec.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
-	if lastLoginStr.Valid && lastLoginStr.String != "" {
-		if t, err := time.Parse(time.RFC3339Nano, lastLoginStr.String); err == nil {
-			rec.LastLoginAt = &t
-		}
-	}
+	rec.CreatedAt = parseTime(createdStr)
+	rec.UpdatedAt = parseTime(updatedStr)
+	rec.LastLoginAt = parseNullTime(lastLoginStr)
 	return rec, nil
 }
 
@@ -243,13 +230,9 @@ ORDER BY u.created_at DESC, u.username ASC
 		}
 		rec.User.Status = UserStatus(statusStr)
 		rec.User.MustChangePassword = mustChangeInt != 0
-		rec.User.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
-		rec.User.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
-		if lastLoginStr.Valid && lastLoginStr.String != "" {
-			if t, err := time.Parse(time.RFC3339Nano, lastLoginStr.String); err == nil {
-				rec.User.LastLoginAt = &t
-			}
-		}
+		rec.User.CreatedAt = parseTime(createdStr)
+		rec.User.UpdatedAt = parseTime(updatedStr)
+		rec.User.LastLoginAt = parseNullTime(lastLoginStr)
 		rec.HasTenant = hasTenantInt != 0
 		rec.TenantState = InstanceState(stateStr)
 		out = append(out, rec)
@@ -346,10 +329,6 @@ WHERE username = ?
 // revoking all sessions except keepSessionID (or all sessions if keepSessionID is empty).
 func (s *Store) UpdateUserPassword(ctx context.Context, username, passwordHash string, mustChangePassword bool, keepSessionID string) (UserRecord, error) {
 	now := formatTime(time.Now())
-	mustChange := 0
-	if mustChangePassword {
-		mustChange = 1
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return UserRecord{}, err
@@ -359,7 +338,7 @@ func (s *Store) UpdateUserPassword(ctx context.Context, username, passwordHash s
 	res, err := tx.ExecContext(ctx, `
 UPDATE users SET password_hash = ?, must_change_password = ?, updated_at = ?
 WHERE username = ?
-`, passwordHash, mustChange, now, username)
+`, passwordHash, boolToInt(mustChangePassword), now, username)
 	if err != nil {
 		return UserRecord{}, err
 	}
@@ -412,14 +391,10 @@ func (s *Store) DeleteUser(ctx context.Context, username string) error {
 
 // CreateSession persists a new stateful browser session record.
 func (s *Store) CreateSession(ctx context.Context, rec UserSessionRecord) error {
-	rememberInt := 0
-	if rec.RememberMe {
-		rememberInt = 1
-	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO user_sessions (session_id, token_hash, username, user_agent, ip_addr, remember_me, created_at, last_seen_at, expires_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-`, rec.SessionID, rec.TokenHash, rec.Username, rec.UserAgent, rec.IPAddr, rememberInt,
+`, rec.SessionID, rec.TokenHash, rec.Username, rec.UserAgent, rec.IPAddr, boolToInt(rec.RememberMe),
 		formatTime(rec.CreatedAt), formatTime(rec.LastSeenAt), formatTime(rec.ExpiresAt))
 	return err
 }
@@ -452,18 +427,14 @@ WHERE s.token_hash = ?
 		return SessionAuthView{}, err
 	}
 	out.Session.RememberMe = rememberInt != 0
-	out.Session.CreatedAt, _ = time.Parse(time.RFC3339Nano, sCreated)
-	out.Session.LastSeenAt, _ = time.Parse(time.RFC3339Nano, sLastSeen)
-	out.Session.ExpiresAt, _ = time.Parse(time.RFC3339Nano, sExpires)
+	out.Session.CreatedAt = parseTime(sCreated)
+	out.Session.LastSeenAt = parseTime(sLastSeen)
+	out.Session.ExpiresAt = parseTime(sExpires)
 	out.User.Status = UserStatus(statusStr)
 	out.User.MustChangePassword = mustChangeInt != 0
-	out.User.CreatedAt, _ = time.Parse(time.RFC3339Nano, uCreated)
-	out.User.UpdatedAt, _ = time.Parse(time.RFC3339Nano, uUpdated)
-	if uLastLogin.Valid && uLastLogin.String != "" {
-		if t, err := time.Parse(time.RFC3339Nano, uLastLogin.String); err == nil {
-			out.User.LastLoginAt = &t
-		}
-	}
+	out.User.CreatedAt = parseTime(uCreated)
+	out.User.UpdatedAt = parseTime(uUpdated)
+	out.User.LastLoginAt = parseNullTime(uLastLogin)
 	return out, nil
 }
 
@@ -508,9 +479,9 @@ ORDER BY last_seen_at DESC, created_at DESC
 			return nil, err
 		}
 		rec.RememberMe = rememberInt != 0
-		rec.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
-		rec.LastSeenAt, _ = time.Parse(time.RFC3339Nano, lastSeenStr)
-		rec.ExpiresAt, _ = time.Parse(time.RFC3339Nano, expiresStr)
+		rec.CreatedAt = parseTime(createdStr)
+		rec.LastSeenAt = parseTime(lastSeenStr)
+		rec.ExpiresAt = parseTime(expiresStr)
 		out = append(out, rec)
 	}
 	return out, rows.Err()
