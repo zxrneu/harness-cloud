@@ -1,16 +1,8 @@
-import type {
-  AdminUserView,
-  AdminUsersListResponse,
-  ConfirmOptions,
-  ConfirmResult,
-  UserFilter,
-} from './types';
+import { askConfirm, byId, fetchJSON, showToast } from './dom.js';
+import { errorMessage, esc, formatAbsoluteTime } from './format.js';
+import type { AdminUserView, AdminUsersListResponse, UserFilter } from './types';
 
 export interface UsersModuleDeps {
-  byId: <T extends HTMLElement>(id: string) => T;
-  esc: (value: unknown) => string;
-  showToast: (msg: string, ok: boolean) => void;
-  askConfirm: (opts: ConfirmOptions) => Promise<ConfirmResult>;
   onUsersMutated?: () => void;
 }
 
@@ -20,22 +12,21 @@ export interface UsersModuleController {
   openCreateDialog: (prefillUsername?: string) => void;
 }
 
-async function fetchJSON<T>(url: string, opts?: RequestInit): Promise<T> {
-  const res = await fetch(url, opts);
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(text.trim() || `HTTP ${res.status}`);
-  }
-  return text ? (JSON.parse(text) as T) : ({} as T);
-}
-
-function fmtDate(iso?: string): string {
-  if (!iso) return '从未登录';
-  try {
-    return new Date(iso).toLocaleString('zh-CN', { hour12: false });
-  } catch {
-    return iso;
-  }
+export function filterUsers(
+  users: readonly AdminUserView[],
+  filter: UserFilter,
+  query: string,
+): AdminUserView[] {
+  const q = query.trim().toLowerCase();
+  return users.filter((u) => {
+    if (filter !== 'all' && u.status !== filter) return false;
+    if (!q) return true;
+    return (
+      u.username.toLowerCase().includes(q) ||
+      (u.displayName || '').toLowerCase().includes(q) ||
+      (u.email || '').toLowerCase().includes(q)
+    );
+  });
 }
 
 function genRandomPassword(): string {
@@ -49,8 +40,40 @@ function genRandomPassword(): string {
   return out;
 }
 
-export function initUsersModule(deps: UsersModuleDeps): UsersModuleController {
-  const { byId, esc, showToast, askConfirm, onUsersMutated } = deps;
+function renderUserRow(u: AdminUserView): string {
+  const isActive = u.status === 'active';
+  const statusChip = isActive
+    ? '<span class="chip chip-immediate">启用</span>'
+    : '<span class="chip chip-danger">已停用</span>';
+  const pwdChip = u.mustChangePassword ? ' <span class="chip chip-nextboot">待改密</span>' : '';
+  const profileSub = [u.displayName, u.email].filter(Boolean).join(' · ') || '—';
+  const tenantChip = u.hasTenant
+    ? `<span class="chip ${u.tenantState === 'running' ? 'chip-immediate' : 'chip-muted'}">${esc(u.tenantState)}</span>`
+    : '<span class="chip chip-muted">未初始化</span>';
+  const tokStr =
+    u.llmTokenQuota > 0
+      ? `${u.llmTokensUsed.toLocaleString()} / ${u.llmTokenQuota.toLocaleString()}`
+      : `${u.llmTokensUsed.toLocaleString()} / 无限`;
+
+  return (
+    `<tr>` +
+    `<td data-label="用户名 / 资料"><div class="tenant-cell"><strong><code>${esc(u.username)}</code></strong><div class="muted-text">${esc(profileSub)}</div></div></td>` +
+    `<td data-label="账号状态">${statusChip}${pwdChip}</td>` +
+    `<td data-label="关联租户 / Token">${tenantChip}<div class="muted-text" style="margin-top:0.2rem;">${esc(tokStr)}</div></td>` +
+    `<td data-label="活跃会话"><strong>${u.activeSessionCount}</strong> 个活跃会话</td>` +
+    `<td data-label="最近登录 / 创建时间"><div>${esc(formatAbsoluteTime(u.lastLoginAt, '从未登录'))}</div><div class="muted-text">创建于 ${esc(formatAbsoluteTime(u.createdAt, '—'))}</div></td>` +
+    `<td data-label="操作" class="col-actions"><div class="row-actions">` +
+    `<button type="button" class="btn btn-ghost btn-xs" data-user-action="reset-pwd" data-username="${esc(u.username)}">重置密码</button>` +
+    `<button type="button" class="btn btn-ghost btn-xs" data-user-action="kick" data-username="${esc(u.username)}" ${u.activeSessionCount === 0 ? 'disabled' : ''}>踢下线</button>` +
+    `<button type="button" class="btn btn-ghost btn-xs" data-user-action="toggle-status" data-username="${esc(u.username)}" data-status="${esc(u.status)}">${isActive ? '停用' : '启用'}</button>` +
+    `<button type="button" class="btn btn-danger btn-xs" data-user-action="delete" data-username="${esc(u.username)}">删除</button>` +
+    `</div></td>` +
+    `</tr>`
+  );
+}
+
+export function initUsersModule(deps: UsersModuleDeps = {}): UsersModuleController {
+  const { onUsersMutated } = deps;
 
   let data: AdminUsersListResponse | null = null;
   let activeFilter: UserFilter = 'all';
@@ -96,17 +119,7 @@ export function initUsersModule(deps: UsersModuleDeps): UsersModuleController {
       unboundBanner.hidden = true;
     }
 
-    const q = searchQuery.trim().toLowerCase();
-    const filtered = data.users.filter((u) => {
-      if (activeFilter !== 'all' && u.status !== activeFilter) return false;
-      if (!q) return true;
-      return (
-        u.username.toLowerCase().includes(q) ||
-        (u.displayName || '').toLowerCase().includes(q) ||
-        (u.email || '').toLowerCase().includes(q)
-      );
-    });
-
+    const filtered = filterUsers(data.users, activeFilter, searchQuery);
     byId<HTMLElement>('users-footer-meta').textContent = `显示 ${filtered.length} / 共 ${data.total} 个用户`;
 
     if (filtered.length === 0) {
@@ -115,42 +128,7 @@ export function initUsersModule(deps: UsersModuleDeps): UsersModuleController {
       return;
     }
     emptyEl.hidden = true;
-
-    tbody.innerHTML = filtered.map((u) => renderUserRow(u)).join('');
-  }
-
-  function renderUserRow(u: AdminUserView): string {
-    const isActive = u.status === 'active';
-    const statusChip = isActive
-      ? '<span class="chip chip-immediate">启用</span>'
-      : '<span class="chip chip-danger">已停用</span>';
-    const pwdChip = u.mustChangePassword
-      ? ' <span class="chip chip-nextboot">待改密</span>'
-      : '';
-    const profileSub = [u.displayName, u.email].filter(Boolean).join(' · ') || '—';
-    const tenantChip = u.hasTenant
-      ? `<span class="chip ${u.tenantState === 'running' ? 'chip-immediate' : 'chip-muted'}">${esc(u.tenantState)}</span>`
-      : '<span class="chip chip-muted">未初始化</span>';
-    const tokStr =
-      u.llmTokenQuota > 0
-        ? `${u.llmTokensUsed.toLocaleString()} / ${u.llmTokenQuota.toLocaleString()}`
-        : `${u.llmTokensUsed.toLocaleString()} / 无限`;
-
-    return (
-      `<tr>` +
-      `<td data-label="用户名 / 资料"><div class="tenant-cell"><strong><code>${esc(u.username)}</code></strong><div class="muted-text">${esc(profileSub)}</div></div></td>` +
-      `<td data-label="账号状态">${statusChip}${pwdChip}</td>` +
-      `<td data-label="关联租户 / Token">${tenantChip}<div class="muted-text" style="margin-top:0.2rem;">${esc(tokStr)}</div></td>` +
-      `<td data-label="活跃会话"><strong>${u.activeSessionCount}</strong> 个活跃会话</td>` +
-      `<td data-label="最近登录 / 创建时间"><div>${esc(fmtDate(u.lastLoginAt))}</div><div class="muted-text">创建于 ${esc(fmtDate(u.createdAt))}</div></td>` +
-      `<td data-label="操作" class="col-actions"><div class="row-actions">` +
-      `<button type="button" class="btn btn-ghost btn-xs" data-user-action="reset-pwd" data-username="${esc(u.username)}">重置密码</button>` +
-      `<button type="button" class="btn btn-ghost btn-xs" data-user-action="kick" data-username="${esc(u.username)}" ${u.activeSessionCount === 0 ? 'disabled' : ''}>踢下线</button>` +
-      `<button type="button" class="btn btn-ghost btn-xs" data-user-action="toggle-status" data-username="${esc(u.username)}" data-status="${esc(u.status)}">${isActive ? '停用' : '启用'}</button>` +
-      `<button type="button" class="btn btn-danger btn-xs" data-user-action="delete" data-username="${esc(u.username)}">删除</button>` +
-      `</div></td>` +
-      `</tr>`
-    );
+    tbody.innerHTML = filtered.map(renderUserRow).join('');
   }
 
   async function loadUsers(opts?: { silent?: boolean }): Promise<void> {
@@ -159,8 +137,7 @@ export function initUsersModule(deps: UsersModuleDeps): UsersModuleController {
       render();
     } catch (err) {
       if (!opts?.silent) {
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast(`加载用户列表失败：${msg}`, false);
+        showToast(`加载用户列表失败：${errorMessage(err)}`, false);
       }
     }
   }
@@ -200,220 +177,232 @@ export function initUsersModule(deps: UsersModuleDeps): UsersModuleController {
     deleteDialog.showModal();
   }
 
-  // Bind UI events
-  byId<HTMLButtonElement>('btn-new-user').addEventListener('click', () => openCreateDialog());
-  byId<HTMLButtonElement>('btn-reload-users').addEventListener('click', () => void loadUsers());
+  function bindToolbarAndTableEvents(): void {
+    byId<HTMLButtonElement>('btn-new-user').addEventListener('click', () => openCreateDialog());
+    byId<HTMLButtonElement>('btn-reload-users').addEventListener('click', () => void loadUsers());
 
-  document.querySelectorAll<HTMLButtonElement>('[data-user-filter]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const f = btn.dataset.userFilter as UserFilter;
-      activeFilter = f || 'all';
-      document.querySelectorAll<HTMLButtonElement>('[data-user-filter]').forEach((b) => {
-        const active = b.dataset.userFilter === activeFilter;
-        b.classList.toggle('is-active', active);
-        b.setAttribute('aria-selected', String(active));
+    document.querySelectorAll<HTMLButtonElement>('[data-user-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const f = btn.dataset.userFilter as UserFilter;
+        activeFilter = f || 'all';
+        document.querySelectorAll<HTMLButtonElement>('[data-user-filter]').forEach((b) => {
+          const active = b.dataset.userFilter === activeFilter;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-selected', String(active));
+        });
+        render();
       });
+    });
+
+    byId<HTMLInputElement>('user-search').addEventListener('input', (ev) => {
+      searchQuery = (ev.target as HTMLInputElement).value;
       render();
     });
-  });
 
-  byId<HTMLInputElement>('user-search').addEventListener('input', (ev) => {
-    searchQuery = (ev.target as HTMLInputElement).value;
-    render();
-  });
+    byId<HTMLDivElement>('unbound-tenants-list').addEventListener('click', (ev) => {
+      if (!(ev.target instanceof Element)) return;
+      const btn = ev.target.closest<HTMLButtonElement>('button[data-adopt-tenant]');
+      if (!btn) return;
+      openCreateDialog(btn.dataset.adoptTenant || '');
+    });
 
-  byId<HTMLDivElement>('unbound-tenants-list').addEventListener('click', (ev) => {
-    if (!(ev.target instanceof Element)) return;
-    const btn = ev.target.closest<HTMLButtonElement>('button[data-adopt-tenant]');
-    if (!btn) return;
-    openCreateDialog(btn.dataset.adoptTenant || '');
-  });
+    byId<HTMLTableSectionElement>('users-tbody').addEventListener('click', async (ev) => {
+      if (!(ev.target instanceof Element)) return;
+      const btn = ev.target.closest<HTMLButtonElement>('button[data-user-action]');
+      if (!btn) return;
+      const action = btn.dataset.userAction;
+      const username = btn.dataset.username || '';
+      if (!username) return;
 
-  byId<HTMLTableSectionElement>('users-tbody').addEventListener('click', async (ev) => {
-    if (!(ev.target instanceof Element)) return;
-    const btn = ev.target.closest<HTMLButtonElement>('button[data-user-action]');
-    if (!btn) return;
-    const action = btn.dataset.userAction;
-    const username = btn.dataset.username || '';
-    if (!username) return;
-
-    if (action === 'reset-pwd') {
-      openResetDialog(username);
-      return;
-    }
-    if (action === 'delete') {
-      openDeleteDialog(username);
-      return;
-    }
-    if (action === 'kick') {
-      const res = await askConfirm({
-        title: `强制下线用户 ${username}？`,
-        message: '将立即吊销该用户在所有设备上的登录会话。',
-        confirmText: '确认踢下线',
-        danger: true,
-      });
-      if (!res.confirmed) return;
-      try {
-        const out = await fetchJSON<{ revoked: number }>(
-          `/cloud-api/v1/admin/users/${encodeURIComponent(username)}/revoke-sessions`,
-          { method: 'POST' },
-        );
-        showToast(`已注销 ${username} 的 ${out.revoked} 个会话`, true);
-        await loadUsers();
-      } catch (err) {
-        showToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, false);
+      if (action === 'reset-pwd') {
+        openResetDialog(username);
+        return;
       }
-      return;
-    }
-    if (action === 'toggle-status') {
-      const currentlyActive = btn.dataset.status === 'active';
-      const nextStatus = currentlyActive ? 'disabled' : 'active';
-      const res = await askConfirm({
-        title: currentlyActive ? `停用用户 ${username}？` : `重新启用用户 ${username}？`,
-        message: currentlyActive
-          ? '停用后该用户所有活跃会话将立即失效且无法重新登录。'
-          : '启用后该用户可恢复正常登录并访问其工作区。',
-        confirmText: currentlyActive ? '确认停用' : '确认启用',
-        danger: currentlyActive,
-        extraCheckboxLabel: currentlyActive ? '同时停止该用户正在运行的容器实例' : undefined,
-        extraChecked: currentlyActive,
-      });
-      if (!res.confirmed) return;
-      try {
-        const out = await fetchJSON<{ instanceStopped?: boolean; stopInstanceError?: string }>(
-          `/cloud-api/v1/admin/users/${encodeURIComponent(username)}`,
-          {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ status: nextStatus, stopInstance: res.extraChecked }),
-          },
-        );
-        if (currentlyActive && out.stopInstanceError) {
-          showToast(`已停用用户 ${username}，但停止容器未完成（${out.stopInstanceError}），请到实例管理强制停止`, false);
-        } else {
-          showToast(currentlyActive ? `已停用用户 ${username}` : `已启用用户 ${username}`, true);
+      if (action === 'delete') {
+        openDeleteDialog(username);
+        return;
+      }
+      if (action === 'kick') {
+        const res = await askConfirm({
+          title: `强制下线用户 ${username}？`,
+          message: '将立即吊销该用户在所有设备上的登录会话。',
+          confirmText: '确认踢下线',
+          danger: true,
+        });
+        if (!res.confirmed) return;
+        try {
+          const out = await fetchJSON<{ revoked: number }>(
+            `/cloud-api/v1/admin/users/${encodeURIComponent(username)}/revoke-sessions`,
+            { method: 'POST' },
+          );
+          showToast(`已注销 ${username} 的 ${out.revoked} 个会话`, true);
+          await loadUsers();
+        } catch (err) {
+          showToast(`操作失败：${errorMessage(err)}`, false);
         }
+        return;
+      }
+      if (action === 'toggle-status') {
+        const currentlyActive = btn.dataset.status === 'active';
+        const nextStatus = currentlyActive ? 'disabled' : 'active';
+        const res = await askConfirm({
+          title: currentlyActive ? `停用用户 ${username}？` : `重新启用用户 ${username}？`,
+          message: currentlyActive
+            ? '停用后该用户所有活跃会话将立即失效且无法重新登录。'
+            : '启用后该用户可恢复正常登录并访问其工作区。',
+          confirmText: currentlyActive ? '确认停用' : '确认启用',
+          danger: currentlyActive,
+          extraCheckboxLabel: currentlyActive ? '同时停止该用户正在运行的容器实例' : undefined,
+          extraChecked: currentlyActive,
+        });
+        if (!res.confirmed) return;
+        try {
+          const out = await fetchJSON<{ instanceStopped?: boolean; stopInstanceError?: string }>(
+            `/cloud-api/v1/admin/users/${encodeURIComponent(username)}`,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ status: nextStatus, stopInstance: res.extraChecked }),
+            },
+          );
+          if (currentlyActive && out.stopInstanceError) {
+            showToast(
+              `已停用用户 ${username}，但停止容器未完成（${out.stopInstanceError}），请到实例管理强制停止`,
+              false,
+            );
+          } else {
+            showToast(currentlyActive ? `已停用用户 ${username}` : `已启用用户 ${username}`, true);
+          }
+          await loadUsers();
+          onUsersMutated?.();
+        } catch (err) {
+          showToast(`更新状态失败：${errorMessage(err)}`, false);
+        }
+      }
+    });
+  }
+
+  function bindCreateDialog(): void {
+    byId<HTMLButtonElement>('cu-gen-pwd').addEventListener('click', () => {
+      const inp = byId<HTMLInputElement>('cu-password');
+      inp.value = genRandomPassword();
+      inp.type = 'text';
+    });
+    byId<HTMLButtonElement>('cu-cancel-btn').addEventListener('click', () => createDialog.close());
+    byId<HTMLFormElement>('create-user-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const errEl = byId<HTMLDivElement>('cu-error');
+      errEl.hidden = true;
+      const submitBtn = byId<HTMLButtonElement>('cu-submit-btn');
+      submitBtn.disabled = true;
+      try {
+        await fetchJSON('/cloud-api/v1/admin/users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: byId<HTMLInputElement>('cu-username').value.trim(),
+            displayName: byId<HTMLInputElement>('cu-display-name').value.trim(),
+            email: byId<HTMLInputElement>('cu-email').value.trim(),
+            password: byId<HTMLInputElement>('cu-password').value,
+            mustChangePassword: byId<HTMLInputElement>('cu-must-change').checked,
+          }),
+        });
+        createDialog.close();
+        showToast('用户账号已创建', true);
         await loadUsers();
         onUsersMutated?.();
       } catch (err) {
-        showToast(`更新状态失败：${err instanceof Error ? err.message : String(err)}`, false);
+        errEl.textContent = errorMessage(err);
+        errEl.hidden = false;
+      } finally {
+        submitBtn.disabled = false;
       }
-    }
-  });
+    });
+  }
 
-  // Create User Dialog
-  byId<HTMLButtonElement>('cu-gen-pwd').addEventListener('click', () => {
-    const inp = byId<HTMLInputElement>('cu-password');
-    inp.value = genRandomPassword();
-    inp.type = 'text';
-  });
-  byId<HTMLButtonElement>('cu-cancel-btn').addEventListener('click', () => createDialog.close());
-  byId<HTMLFormElement>('create-user-form').addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const errEl = byId<HTMLDivElement>('cu-error');
-    errEl.hidden = true;
-    const submitBtn = byId<HTMLButtonElement>('cu-submit-btn');
-    submitBtn.disabled = true;
-    try {
-      await fetchJSON('/cloud-api/v1/admin/users', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: byId<HTMLInputElement>('cu-username').value.trim(),
-          displayName: byId<HTMLInputElement>('cu-display-name').value.trim(),
-          email: byId<HTMLInputElement>('cu-email').value.trim(),
-          password: byId<HTMLInputElement>('cu-password').value,
-          mustChangePassword: byId<HTMLInputElement>('cu-must-change').checked,
-        }),
-      });
-      createDialog.close();
-      showToast('用户账号已创建', true);
-      await loadUsers();
-      onUsersMutated?.();
-    } catch (err) {
-      errEl.textContent = err instanceof Error ? err.message : String(err);
-      errEl.hidden = false;
-    } finally {
-      submitBtn.disabled = false;
-    }
-  });
+  function bindResetDialog(): void {
+    byId<HTMLButtonElement>('rp-gen-pwd').addEventListener('click', () => {
+      const inp = byId<HTMLInputElement>('rp-password');
+      inp.value = genRandomPassword();
+      inp.type = 'text';
+    });
+    byId<HTMLButtonElement>('rp-cancel-btn').addEventListener('click', () => resetDialog.close());
+    byId<HTMLFormElement>('reset-password-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const errEl = byId<HTMLDivElement>('rp-error');
+      errEl.hidden = true;
+      const submitBtn = byId<HTMLButtonElement>('rp-submit-btn');
+      submitBtn.disabled = true;
+      try {
+        await fetchJSON(`/cloud-api/v1/admin/users/${encodeURIComponent(resetTargetUsername)}/reset-password`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            newPassword: byId<HTMLInputElement>('rp-password').value,
+            mustChangePassword: byId<HTMLInputElement>('rp-must-change').checked,
+          }),
+        });
+        resetDialog.close();
+        showToast(`已重置 ${resetTargetUsername} 的密码并下线全部旧会话`, true);
+        await loadUsers();
+      } catch (err) {
+        errEl.textContent = errorMessage(err);
+        errEl.hidden = false;
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+  }
 
-  // Reset Password Dialog
-  byId<HTMLButtonElement>('rp-gen-pwd').addEventListener('click', () => {
-    const inp = byId<HTMLInputElement>('rp-password');
-    inp.value = genRandomPassword();
-    inp.type = 'text';
-  });
-  byId<HTMLButtonElement>('rp-cancel-btn').addEventListener('click', () => resetDialog.close());
-  byId<HTMLFormElement>('reset-password-form').addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const errEl = byId<HTMLDivElement>('rp-error');
-    errEl.hidden = true;
-    const submitBtn = byId<HTMLButtonElement>('rp-submit-btn');
-    submitBtn.disabled = true;
-    try {
-      await fetchJSON(`/cloud-api/v1/admin/users/${encodeURIComponent(resetTargetUsername)}/reset-password`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          newPassword: byId<HTMLInputElement>('rp-password').value,
-          mustChangePassword: byId<HTMLInputElement>('rp-must-change').checked,
-        }),
-      });
-      resetDialog.close();
-      showToast(`已重置 ${resetTargetUsername} 的密码并下线全部旧会话`, true);
-      await loadUsers();
-    } catch (err) {
-      errEl.textContent = err instanceof Error ? err.message : String(err);
-      errEl.hidden = false;
-    } finally {
-      submitBtn.disabled = false;
-    }
-  });
+  function bindDeleteDialog(): void {
+    const duTenantCheck = byId<HTMLInputElement>('du-delete-tenant');
+    const duVolumeCheck = byId<HTMLInputElement>('du-delete-volume');
+    const duConfirmWrap = byId<HTMLDivElement>('du-confirm-wrap');
+    duVolumeCheck.addEventListener('change', () => {
+      if (duVolumeCheck.checked) duTenantCheck.checked = true;
+      duConfirmWrap.hidden = !duVolumeCheck.checked;
+    });
+    duTenantCheck.addEventListener('change', () => {
+      if (!duTenantCheck.checked) {
+        duVolumeCheck.checked = false;
+        duConfirmWrap.hidden = true;
+      }
+    });
+    byId<HTMLButtonElement>('du-cancel-btn').addEventListener('click', () => deleteDialog.close());
+    byId<HTMLFormElement>('delete-user-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const errEl = byId<HTMLDivElement>('du-error');
+      errEl.hidden = true;
+      const submitBtn = byId<HTMLButtonElement>('du-submit-btn');
+      submitBtn.disabled = true;
+      try {
+        await fetchJSON(`/cloud-api/v1/admin/users/${encodeURIComponent(deleteTargetUsername)}`, {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deleteTenant: duTenantCheck.checked,
+            deleteVolume: duVolumeCheck.checked,
+            force: byId<HTMLInputElement>('du-force').checked,
+            confirmUsername: byId<HTMLInputElement>('du-confirm-input').value.trim(),
+          }),
+        });
+        deleteDialog.close();
+        showToast(`已删除用户 ${deleteTargetUsername}`, true);
+        await loadUsers();
+        onUsersMutated?.();
+      } catch (err) {
+        errEl.textContent = errorMessage(err);
+        errEl.hidden = false;
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+  }
 
-  // Delete User Dialog
-  const duTenantCheck = byId<HTMLInputElement>('du-delete-tenant');
-  const duVolumeCheck = byId<HTMLInputElement>('du-delete-volume');
-  const duConfirmWrap = byId<HTMLDivElement>('du-confirm-wrap');
-  duVolumeCheck.addEventListener('change', () => {
-    if (duVolumeCheck.checked) duTenantCheck.checked = true;
-    duConfirmWrap.hidden = !duVolumeCheck.checked;
-  });
-  duTenantCheck.addEventListener('change', () => {
-    if (!duTenantCheck.checked) {
-      duVolumeCheck.checked = false;
-      duConfirmWrap.hidden = true;
-    }
-  });
-  byId<HTMLButtonElement>('du-cancel-btn').addEventListener('click', () => deleteDialog.close());
-  byId<HTMLFormElement>('delete-user-form').addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const errEl = byId<HTMLDivElement>('du-error');
-    errEl.hidden = true;
-    const submitBtn = byId<HTMLButtonElement>('du-submit-btn');
-    submitBtn.disabled = true;
-    try {
-      await fetchJSON(`/cloud-api/v1/admin/users/${encodeURIComponent(deleteTargetUsername)}`, {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          deleteTenant: duTenantCheck.checked,
-          deleteVolume: duVolumeCheck.checked,
-          force: byId<HTMLInputElement>('du-force').checked,
-          confirmUsername: byId<HTMLInputElement>('du-confirm-input').value.trim(),
-        }),
-      });
-      deleteDialog.close();
-      showToast(`已删除用户 ${deleteTargetUsername}`, true);
-      await loadUsers();
-      onUsersMutated?.();
-    } catch (err) {
-      errEl.textContent = err instanceof Error ? err.message : String(err);
-      errEl.hidden = false;
-    } finally {
-      submitBtn.disabled = false;
-    }
-  });
+  bindToolbarAndTableEvents();
+  bindCreateDialog();
+  bindResetDialog();
+  bindDeleteDialog();
 
   return {
     loadUsers,

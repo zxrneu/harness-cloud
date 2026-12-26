@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1501,4 +1502,146 @@ func TestAdminRoutingMethodAuthCSRFAndPreconditions(t *testing.T) {
 func jsonNumber(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func TestAdminStaticAssets(t *testing.T) {
+	authenticator := auth.New(auth.Options{
+		AdminUsername: "admin",
+		AdminPassword: "secret-admin-password",
+		AdminToken:    "adm-secret-token",
+		SigningSecret: "test-signing-secret-0123456789",
+	})
+	h := NewHandler(authenticator, nil, nil, nil)
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	jsAssets := []string{
+		"app.js",
+		"format.js",
+		"dom.js",
+		"config_schema.js",
+		"config_view.js",
+		"llm_model.js",
+		"llm_view.js",
+		"instances_model.js",
+		"instance_drawer.js",
+		"instance_modals.js",
+		"instances.js",
+		"users.js",
+	}
+	cssAssets := []string{
+		"css/tokens.css",
+		"css/layout.css",
+		"css/config.css",
+		"css/llm.css",
+		"css/instances.css",
+	}
+
+	assertAsset := func(name, wantCT string) {
+		t.Helper()
+		urlPath := "/admin/assets/" + name
+
+		recGet := httptest.NewRecorder()
+		mux.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, urlPath, nil))
+		if recGet.Code != http.StatusOK {
+			t.Fatalf("GET %s: got %d, want 200", urlPath, recGet.Code)
+		}
+		if got := recGet.Header().Get("Content-Type"); got != wantCT {
+			t.Fatalf("GET %s Content-Type: got %q, want %q", urlPath, got, wantCT)
+		}
+		if got := recGet.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Fatalf("GET %s Cache-Control: got %q, want no-cache", urlPath, got)
+		}
+		if got := recGet.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("GET %s X-Content-Type-Options: got %q, want nosniff", urlPath, got)
+		}
+		if recGet.Body.Len() == 0 {
+			t.Fatalf("GET %s: expected non-empty body", urlPath)
+		}
+
+		recHead := httptest.NewRecorder()
+		mux.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, urlPath, nil))
+		if recHead.Code != http.StatusOK {
+			t.Fatalf("HEAD %s: got %d, want 200", urlPath, recHead.Code)
+		}
+		if got := recHead.Header().Get("Content-Type"); got != wantCT {
+			t.Fatalf("HEAD %s Content-Type: got %q, want %q", urlPath, got, wantCT)
+		}
+		if got := recHead.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Fatalf("HEAD %s Cache-Control: got %q, want no-cache", urlPath, got)
+		}
+		if got := recHead.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("HEAD %s X-Content-Type-Options: got %q, want nosniff", urlPath, got)
+		}
+		if recHead.Body.Len() != 0 {
+			t.Fatalf("HEAD %s: expected empty body, got %d bytes", urlPath, recHead.Body.Len())
+		}
+	}
+
+	for _, name := range jsAssets {
+		assertAsset(name, "text/javascript; charset=utf-8")
+	}
+	for _, name := range cssAssets {
+		assertAsset(name, "text/css; charset=utf-8")
+	}
+
+	// Verify 1-to-1 completeness between embedded JS/CSS files and adminAssetContentTypes allowlist.
+	embeddedCount := 0
+	if err := fs.WalkDir(adminAssets, "assets", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(path, ".js") && !strings.HasSuffix(path, ".css") {
+			return nil
+		}
+		rel := strings.TrimPrefix(path, "assets/")
+		embeddedCount++
+		if _, ok := adminAssetContentTypes[rel]; !ok {
+			t.Errorf("embedded asset %q is missing from adminAssetContentTypes allowlist", rel)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("fs.WalkDir(adminAssets): %v", err)
+	}
+	if embeddedCount != len(adminAssetContentTypes) {
+		t.Fatalf("embedded JS/CSS count=%d does not match allowlist size=%d", embeddedCount, len(adminAssetContentTypes))
+	}
+	for name := range adminAssetContentTypes {
+		if _, err := adminAssets.ReadFile("assets/" + name); err != nil {
+			t.Errorf("allowlisted asset %q cannot be read from adminAssets: %v", name, err)
+		}
+	}
+
+	// Verify 404 rejections for unknown, non-allowlisted HTML, and encoded traversal paths.
+	for _, badPath := range []string{
+		"/admin/assets/",
+		"/admin/assets/secret.txt",
+		"/admin/assets/index.html",
+		"/admin/assets/login.html",
+		"/admin/assets/foo.js",
+		"/admin/assets/%2e%2e/ui.go",
+		"/admin/assets/%2e%2e/index.html",
+		"/admin/assets/css/%2e%2e/app.js",
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, badPath, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s via mux: got %d, want 404", badPath, rec.Code)
+		}
+	}
+
+	// Unencoded .. triggers Go ServeMux clean-path 301 redirect, while direct handler invocation rejects with 404.
+	recMuxTraversal := httptest.NewRecorder()
+	mux.ServeHTTP(recMuxTraversal, httptest.NewRequest(http.MethodGet, "/admin/assets/../ui.go", nil))
+	if recMuxTraversal.Code != http.StatusMovedPermanently {
+		t.Fatalf("GET /admin/assets/../ui.go via mux: got %d, want 301", recMuxTraversal.Code)
+	}
+	recDirectTraversal := httptest.NewRecorder()
+	h.handleAdminAsset(recDirectTraversal, httptest.NewRequest(http.MethodGet, "/admin/assets/../ui.go", nil))
+	if recDirectTraversal.Code != http.StatusNotFound {
+		t.Fatalf("direct handleAdminAsset(/admin/assets/../ui.go): got %d, want 404", recDirectTraversal.Code)
+	}
 }

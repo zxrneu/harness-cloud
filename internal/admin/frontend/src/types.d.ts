@@ -332,19 +332,3 @@ export interface AdminUsersListResponse {
   totalSessions: number;
   selfRegistrationOn: boolean;
 }
-
-export interface AppState {
-  activeView: ViewId;
-  activeCategory: CategoryFilter;
-  searchQuery: string;
-  configData: AdminConfigResponse | null;
-  draftValues: Partial<Record<NonSecretFieldKey, string | number | boolean>>;
-  pendingResets: Partial<Record<DynamicFieldKey, boolean>>;
-  secretAction: SecretAction;
-  secretDraft: string;
-  fieldErrors: Partial<Record<DynamicFieldKey, string>>;
-  savingConfig: boolean;
-  providers: ProviderView[];
-  draftModels: DraftModel[];
-  discovered: LLMModelSpec[];
-}

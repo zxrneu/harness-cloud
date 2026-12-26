@@ -1,31 +1,25 @@
-import type {
-  AdminInstanceView,
-  ByteUnit,
-  ConfirmOptions,
-  ConfirmResult,
-  DiskUsageView,
-  DrawerTab,
-  InstanceFilter,
-  InstanceLogsView,
-  InstanceState,
-  InstancesListResponse,
-} from './types';
-
-const MIB = 1024 * 1024;
-const GIB = 1024 * 1024 * 1024;
-const POLL_INTERVAL_MS = 5000;
-const TENANT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
-
-const rtf =
-  typeof Intl !== 'undefined' && typeof Intl.RelativeTimeFormat === 'function'
-    ? new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' })
-    : null;
+import { askConfirm, byId, fetchJSON, showToast } from './dom.js';
+import type { HttpError } from './dom.js';
+import {
+  errorMessage,
+  esc,
+  formatAbsoluteTime,
+  formatRelativeTime,
+  formatTokensCompact,
+  formatUptime,
+} from './format.js';
+import { createInstanceDrawer } from './instance_drawer.js';
+import { createInstanceModals } from './instance_modals.js';
+import {
+  POLL_INTERVAL_MS,
+  computeQuotaBar,
+  matchesInstanceFilter,
+  stateBadgeClass,
+  stateLabel,
+} from './instances_model.js';
+import type { AdminInstanceView, InstanceFilter, InstancesListResponse } from './types';
 
 export interface InstancesDeps {
-  byId: <T extends HTMLElement>(id: string) => T;
-  esc: (value: unknown) => string;
-  showToast: (msg: string, ok: boolean) => void;
-  askConfirm: (opts: ConfirmOptions) => Promise<ConfirmResult>;
   isViewActive: () => boolean;
   onCountsUpdated: (running: number, total: number, driver: string) => void;
 }
@@ -36,110 +30,37 @@ export interface InstancesController {
   syncDefaults: (defaultTokenQuota: number, defaultDiskQuotaBytes: number) => void;
 }
 
-interface HttpError extends Error {
-  status?: number;
+function buildActivityChip(inst: AdminInstanceView): string {
+  if (!inst.activeTasks) return '';
+  const a = inst.activity;
+  const total = a ? a.runningAgents + a.queuedAgents + a.activeJobs + a.runningTerminals : 0;
+  const title = a
+    ? `Agent ${a.runningAgents} 运行 / ${a.queuedAgents} 排队 · Job ${a.activeJobs} · 终端 ${a.runningTerminals}`
+    : '实例存在活跃任务';
+  return `<span class="chip chip-nextboot" title="${esc(title)}">活跃${total > 0 ? ` ${total}` : ''}</span>`;
 }
 
-async function fetchJSONWithStatus<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, init);
-  if (!resp.ok) {
-    const text = (await resp.text()).trim();
-    const err: HttpError = new Error(text || `HTTP ${resp.status}`);
-    err.status = resp.status;
-    throw err;
-  }
-  return (await resp.json()) as T;
-}
+function renderTokenQuotaCell(inst: AdminInstanceView): string {
+  const used = inst.llmTokensUsed || 0;
+  const quota = inst.llmTokenQuota || 0;
+  const usedText = formatTokensCompact(used);
+  const limitText = quota > 0 ? `/ ${formatTokensCompact(quota)}` : '/ 不限';
+  const title = `已用 ${used.toLocaleString('en-US')} / 配额 ${quota > 0 ? quota.toLocaleString('en-US') : '不限制'}`;
 
-function formatBytesCompact(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes >= GIB) return `${(bytes / GIB).toFixed(bytes % GIB === 0 ? 0 : 2)} GiB`;
-  if (bytes >= MIB) return `${(bytes / MIB).toFixed(bytes % MIB === 0 ? 0 : 1)} MiB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${Math.round(bytes)} B`;
-}
-
-function formatTokensCompact(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return '0';
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
-  return Math.round(n).toLocaleString('en-US');
-}
-
-function splitBytesForInput(bytes: number): { num: number; unit: ByteUnit } {
-  if (!bytes || bytes <= 0) return { num: 0, unit: 'GiB' };
-  if (bytes >= GIB && bytes % GIB === 0) return { num: bytes / GIB, unit: 'GiB' };
-  if (bytes >= MIB && bytes % MIB === 0) return { num: bytes / MIB, unit: 'MiB' };
-  if (bytes >= GIB) return { num: Number((bytes / GIB).toFixed(2)), unit: 'GiB' };
-  return { num: Number((bytes / MIB).toFixed(1)), unit: 'MiB' };
-}
-
-function formatAbsoluteTime(iso?: string): string {
-  if (!iso) return '—';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime()) || dt.getUTCFullYear() <= 1970) return '—';
-  return dt.toLocaleString('zh-CN', { hour12: false });
-}
-
-function formatRelativeTime(iso?: string): string {
-  if (!iso) return '—';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime()) || dt.getUTCFullYear() <= 1970) return '—';
-  const diffSec = Math.round((dt.getTime() - Date.now()) / 1000);
-  const abs = Math.abs(diffSec);
-  if (abs < 15) return diffSec <= 0 ? '刚刚' : '即将';
-  if (rtf) {
-    if (abs < 60) return rtf.format(diffSec, 'second');
-    if (abs < 3600) return rtf.format(Math.round(diffSec / 60), 'minute');
-    if (abs < 86400) return rtf.format(Math.round(diffSec / 3600), 'hour');
-    return rtf.format(Math.round(diffSec / 86400), 'day');
-  }
-  return formatAbsoluteTime(iso);
-}
-
-function formatUptime(startedAt?: string): string {
-  if (!startedAt) return '';
-  const dt = new Date(startedAt);
-  if (Number.isNaN(dt.getTime())) return '';
-  const sec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
-  if (sec < 60) return `${sec}s`;
-  const mins = Math.floor(sec / 60);
-  if (mins < 60) return `${mins}m`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h ${mins % 60}m`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ${hours % 24}h`;
-}
-
-function stateLabel(st: InstanceState): string {
-  switch (st) {
-    case 'running':
-      return '运行中';
-    case 'starting':
-      return '启动中';
-    case 'stopping':
-      return '停止中';
-    default:
-      return '已停止';
-  }
-}
-
-function stateBadgeClass(st: InstanceState): string {
-  switch (st) {
-    case 'running':
-      return 'state-badge state-running';
-    case 'starting':
-      return 'state-badge state-starting';
-    case 'stopping':
-      return 'state-badge state-stopping';
-    default:
-      return 'state-badge state-stopped';
-  }
+  const bar = computeQuotaBar(used, quota, 80);
+  const barHTML = bar
+    ? `<div class="quota-bar"><div class="${bar.fillClass}" style="width:${bar.pct}%"></div></div>`
+    : '';
+  return (
+    `<div class="quota-cell" title="${esc(title)}">` +
+      `<div class="quota-numbers"><span class="quota-used">${esc(usedText)}</span><span class="quota-limit">${esc(limitText)}</span></div>` +
+      barHTML +
+    `</div>`
+  );
 }
 
 export function initInstancesModule(deps: InstancesDeps): InstancesController {
-  const { byId, esc, showToast, askConfirm, isViewActive, onCountsUpdated } = deps;
+  const { isViewActive, onCountsUpdated } = deps;
 
   let data: InstancesListResponse | null = null;
   let activeFilter: InstanceFilter = 'all';
@@ -149,17 +70,9 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
   let loadingList = false;
   const busyTenants = new Set<string>();
 
-  let selectedTenantId: string | null = null;
-  let drawerTab: DrawerTab = 'overview';
-  let quotaDirty = false;
-  let drawerFeedbackTimer: number | null = null;
-  const diskCache = new Map<string, DiskUsageView>();
-  let deleteTarget: AdminInstanceView | null = null;
-
   let defaultTokenQuota = 0;
   let defaultDiskQuotaBytes = 0;
 
-  // DOM references
   const tbodyEl = byId<HTMLTableSectionElement>('instances-tbody');
   const emptyEl = byId<HTMLDivElement>('instances-empty');
   const emptyTitleEl = byId<HTMLElement>('instances-empty-title');
@@ -170,58 +83,15 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
   const pollDot = byId<HTMLSpanElement>('poll-dot');
   const pollLabel = byId<HTMLSpanElement>('poll-label');
 
-  const drawerDialog = byId<HTMLDialogElement>('instance-drawer');
-  const drawerFeedbackEl = byId<HTMLDivElement>('drawer-feedback');
-  const drawerOverviewPanel = byId<HTMLDivElement>('drawer-panel-overview');
-  const drawerLogsPanel = byId<HTMLDivElement>('drawer-panel-logs');
-  const drawerQuotaForm = byId<HTMLFormElement>('drawer-quota-form');
-  const dqTokenInput = byId<HTMLInputElement>('dq-token-quota');
-  const dqDiskNumInput = byId<HTMLInputElement>('dq-disk-num');
-  const dqDiskUnitSelect = byId<HTMLSelectElement>('dq-disk-unit');
-
-  const logsTailSelect = byId<HTMLSelectElement>('logs-tail-select');
-  const logsViewerEl = byId<HTMLPreElement>('logs-viewer');
-  const logsNoticeEl = byId<HTMLDivElement>('logs-notice');
-  const logsNoticeTextEl = byId<HTMLSpanElement>('logs-notice-text');
-
-  const createDialog = byId<HTMLDialogElement>('create-tenant-dialog');
-  const createForm = byId<HTMLFormElement>('create-tenant-form');
-  const ctIdInput = byId<HTMLInputElement>('ct-id');
-  const ctTokenInput = byId<HTMLInputElement>('ct-token-quota');
-  const ctDiskNumInput = byId<HTMLInputElement>('ct-disk-num');
-  const ctDiskUnitSelect = byId<HTMLSelectElement>('ct-disk-unit');
-  const ctStartNowCheck = byId<HTMLInputElement>('ct-start-now');
-  const ctErrorEl = byId<HTMLDivElement>('ct-error');
-  const ctSubmitBtn = byId<HTMLButtonElement>('ct-submit-btn');
-
-  const deleteDialog = byId<HTMLDialogElement>('delete-tenant-dialog');
-  const deleteForm = byId<HTMLFormElement>('delete-tenant-form');
-  const delErrorEl = byId<HTMLDivElement>('del-error');
-  const delForceWrap = byId<HTMLLabelElement>('del-force-wrap');
-  const delForceCheck = byId<HTMLInputElement>('del-force-check');
-  const delVolumeCheck = byId<HTMLInputElement>('del-volume-check');
-  const delConfirmWrap = byId<HTMLDivElement>('del-confirm-wrap');
-  const delConfirmInput = byId<HTMLInputElement>('del-confirm-input');
-  const delSubmitBtn = byId<HTMLButtonElement>('del-submit-btn');
-
-  function notify(msg: string, ok: boolean): void {
-    showToast(msg, ok);
-    if (drawerDialog.open) {
-      drawerFeedbackEl.textContent = msg;
-      drawerFeedbackEl.className = `drawer-feedback ${ok ? 'is-ok' : 'is-err'}`;
-      drawerFeedbackEl.hidden = false;
-      if (drawerFeedbackTimer !== null) {
-        window.clearTimeout(drawerFeedbackTimer);
-      }
-      drawerFeedbackTimer = window.setTimeout(() => {
-        drawerFeedbackEl.hidden = true;
-      }, ok ? 4500 : 7500);
-    }
+  function getInstance(tenantId: string): AdminInstanceView | null {
+    if (!data) return null;
+    return data.instances.find((it) => it.tenantId === tenantId) ?? null;
   }
 
-  function getSelectedInstance(): AdminInstanceView | null {
-    if (!selectedTenantId || !data) return null;
-    return data.instances.find((it) => it.tenantId === selectedTenantId) ?? null;
+  function replaceInstance(inst: AdminInstanceView): void {
+    if (!data) return;
+    const idx = data.instances.findIndex((it) => it.tenantId === inst.tenantId);
+    if (idx >= 0) data.instances[idx] = inst;
   }
 
   function clearPollTimer(): void {
@@ -235,7 +105,7 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
     if (pollPaused) return false;
     if (!isViewActive()) return false;
     if (document.visibilityState !== 'visible') return false;
-    if (createDialog.open || deleteDialog.open) return false;
+    if (modals.isAnyOpen()) return false;
     return true;
   }
 
@@ -255,20 +125,6 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
     pollBtn.setAttribute('aria-pressed', String(!pollPaused));
     pollDot.classList.toggle('is-paused', pollPaused);
     pollLabel.textContent = pollPaused ? '轮询已暂停' : '自动刷新 5s';
-  }
-
-  function matchesFilter(inst: AdminInstanceView): boolean {
-    if (activeFilter === 'running' && inst.state !== 'running') return false;
-    if (activeFilter === 'stopped' && inst.state !== 'stopped') return false;
-    if (activeFilter === 'transitioning' && inst.state !== 'starting' && inst.state !== 'stopping') return false;
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      inst.tenantId.toLowerCase().includes(q) ||
-      (inst.runtimeId ?? '').toLowerCase().includes(q) ||
-      inst.nodeId.toLowerCase().includes(q) ||
-      inst.driver.toLowerCase().includes(q)
-    );
   }
 
   function renderSummary(): void {
@@ -295,7 +151,7 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
 
   function renderTable(): void {
     if (!data) return;
-    const filtered = data.instances.filter(matchesFilter);
+    const filtered = data.instances.filter((inst) => matchesInstanceFilter(inst, activeFilter, searchQuery));
 
     byId<HTMLSpanElement>('inst-footer-meta').textContent =
       `显示 ${filtered.length} / ${data.total} 个租户 · 节点 ${data.nodeId || '—'} · 驱动 ${data.driver || '—'}`;
@@ -317,7 +173,7 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
     tbodyEl.innerHTML = filtered
       .map((inst) => {
         const busy = busyTenants.has(inst.tenantId) || Boolean(inst.quiesced);
-        const selected = drawerDialog.open && selectedTenantId === inst.tenantId;
+        const selected = drawer.isOpenFor(inst.tenantId);
 
         const actSummary = buildActivityChip(inst);
         const probeWarn =
@@ -402,260 +258,11 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
       .join('');
   }
 
-  function buildActivityChip(inst: AdminInstanceView): string {
-    if (!inst.activeTasks) return '';
-    const a = inst.activity;
-    const total = a ? a.runningAgents + a.queuedAgents + a.activeJobs + a.runningTerminals : 0;
-    const title = a
-      ? `Agent ${a.runningAgents} 运行 / ${a.queuedAgents} 排队 · Job ${a.activeJobs} · 终端 ${a.runningTerminals}`
-      : '实例存在活跃任务';
-    return `<span class="chip chip-nextboot" title="${esc(title)}">活跃${total > 0 ? ` ${total}` : ''}</span>`;
-  }
-
-  function renderTokenQuotaCell(inst: AdminInstanceView): string {
-    const used = inst.llmTokensUsed || 0;
-    const quota = inst.llmTokenQuota || 0;
-    const usedText = formatTokensCompact(used);
-    const limitText = quota > 0 ? `/ ${formatTokensCompact(quota)}` : '/ 不限';
-    const title = `已用 ${used.toLocaleString('en-US')} / 配额 ${quota > 0 ? quota.toLocaleString('en-US') : '不限制'}`;
-
-    if (quota <= 0) {
-      return (
-        `<div class="quota-cell" title="${esc(title)}">` +
-          `<div class="quota-numbers"><span class="quota-used">${esc(usedText)}</span><span class="quota-limit">${esc(limitText)}</span></div>` +
-        `</div>`
-      );
-    }
-    const pct = Math.min(100, Math.round((used / quota) * 100));
-    const fillCls = pct >= 100 ? 'quota-bar-fill is-danger' : pct >= 80 ? 'quota-bar-fill is-warn' : 'quota-bar-fill';
-    return (
-      `<div class="quota-cell" title="${esc(title)}">` +
-        `<div class="quota-numbers"><span class="quota-used">${esc(usedText)}</span><span class="quota-limit">${esc(limitText)}</span></div>` +
-        `<div class="quota-bar"><div class="${fillCls}" style="width:${pct}%"></div></div>` +
-      `</div>`
-    );
-  }
-
-  function renderDrawer(inst: AdminInstanceView, hydrateQuotaInputs: boolean): void {
-    byId<HTMLHeadingElement>('drawer-tenant-id').textContent = inst.tenantId;
-    const badge = byId<HTMLSpanElement>('drawer-state-badge');
-    badge.className = stateBadgeClass(inst.state);
-    badge.textContent = stateLabel(inst.state);
-
-    const activeBadge = byId<HTMLSpanElement>('drawer-active-badge');
-    activeBadge.hidden = !inst.activeTasks;
-
-    byId<HTMLSpanElement>('drawer-subtitle').textContent = `${inst.driver} · 节点 ${inst.nodeId}`;
-
-    const busy = busyTenants.has(inst.tenantId) || Boolean(inst.quiesced);
-    const btnStart = byId<HTMLButtonElement>('drawer-btn-start');
-    const btnStop = byId<HTMLButtonElement>('drawer-btn-stop');
-    const btnRestart = byId<HTMLButtonElement>('drawer-btn-restart');
-    btnStart.hidden = inst.state !== 'stopped';
-    btnStop.hidden = inst.state !== 'running';
-    btnRestart.hidden = inst.state !== 'running';
-    btnStart.disabled = busy;
-    btnStop.disabled = busy;
-    btnRestart.disabled = busy;
-
-    const errCallout = byId<HTMLDivElement>('drawer-error-callout');
-    if (inst.lastError) {
-      errCallout.hidden = false;
-      byId<HTMLSpanElement>('drawer-error-text').textContent = inst.lastError;
-    } else {
-      errCallout.hidden = true;
-    }
-
-    const actSection = byId<HTMLElement>('drawer-activity-section');
-    if (inst.state === 'running') {
-      actSection.hidden = false;
-      const probeChip = byId<HTMLSpanElement>('drawer-probe-status');
-      if (inst.probeOk === false) {
-        probeChip.className = 'chip chip-override';
-        probeChip.textContent = '探针未响应';
-      } else {
-        probeChip.className = 'chip chip-immediate';
-        probeChip.textContent = '探针正常';
-      }
-      const a = inst.activity ?? { runningAgents: 0, queuedAgents: 0, activeJobs: 0, runningTerminals: 0 };
-      const tile = (label: string, val: number): string =>
-        `<div class="activity-tile">` +
-          `<span class="activity-tile-val${val > 0 ? ' is-active' : ''}">${val}</span>` +
-          `<span class="activity-tile-lbl">${label}</span>` +
-        `</div>`;
-      byId<HTMLDivElement>('drawer-activity-grid').innerHTML =
-        tile('运行中 Agent', a.runningAgents) +
-        tile('排队 Agent', a.queuedAgents) +
-        tile('活跃 Job', a.activeJobs) +
-        tile('运行中终端', a.runningTerminals);
-    } else {
-      actSection.hidden = true;
-    }
-
-    const kvRow = (k: string, v: string): string =>
-      `<div class="kv-row"><span class="kv-key">${esc(k)}</span><span class="kv-val">${esc(v)}</span></div>`;
-
-    const publicUrl = data?.publicBaseUrl ? `${data.publicBaseUrl.replace(/\/$/, '')}/u/${inst.tenantId}/` : `/u/${inst.tenantId}/`;
-    byId<HTMLDivElement>('drawer-meta-kv').innerHTML =
-      kvRow('访问入口', publicUrl) +
-      kvRow('Runtime ID', inst.runtimeId || '—') +
-      kvRow('内部 Endpoint', inst.endpoint || '—') +
-      kvRow('数据卷路径', inst.volumePath || '—') +
-      kvRow('启动时间', inst.startedAt ? `${formatAbsoluteTime(inst.startedAt)} (${formatUptime(inst.startedAt)})` : '—') +
-      kvRow('最近流量', formatAbsoluteTime(inst.lastTrafficAt)) +
-      kvRow('最短保活截止', inst.minAwakeUntil ? formatAbsoluteTime(inst.minAwakeUntil) : '—') +
-      kvRow('下次定时唤醒', inst.nextScheduledAt ? formatAbsoluteTime(inst.nextScheduledAt) : '—') +
-      kvRow('创建时间', formatAbsoluteTime(inst.createdAt));
-
-    renderDiskUsageSection(inst);
-
-    byId<HTMLSpanElement>('dq-used-hint').textContent =
-      `已消耗 ${(inst.llmTokensUsed || 0).toLocaleString('en-US')} tokens`;
-    byId<HTMLButtonElement>('drawer-btn-reset-tokens').disabled = (inst.llmTokensUsed || 0) === 0;
-
-    if (hydrateQuotaInputs && !quotaDirty) {
-      dqTokenInput.value = String(inst.llmTokenQuota || 0);
-      const split = splitBytesForInput(inst.diskQuotaBytes || 0);
-      dqDiskNumInput.value = String(split.num);
-      dqDiskUnitSelect.value = split.unit;
-    }
-  }
-
-  function renderDiskUsageSection(inst: AdminInstanceView): void {
-    const body = byId<HTMLDivElement>('drawer-disk-body');
-    const cached = diskCache.get(inst.tenantId);
-    const quotaLabel = inst.diskQuotaBytes > 0 ? formatBytesCompact(inst.diskQuotaBytes) : '不限制';
-
-    if (!cached) {
-      body.innerHTML =
-        `<div class="disk-stat-row"><span>已配置磁盘配额</span><strong>${esc(quotaLabel)}</strong></div>` +
-        `<span class="muted-text">点击右上角「计算当前占用」按需扫描数据卷大小。</span>`;
-      return;
-    }
-    if (!cached.exists) {
-      body.innerHTML =
-        `<div class="disk-stat-row"><span>数据卷目录尚未创建</span><strong>0 B / ${esc(quotaLabel)}</strong></div>`;
-      return;
-    }
-
-    const usedText = formatBytesCompact(cached.usedBytes);
-    let barHTML = '';
-    if (inst.diskQuotaBytes > 0) {
-      const pct = Math.min(100, Math.round((cached.usedBytes / inst.diskQuotaBytes) * 100));
-      const fillCls = pct >= 100 ? 'quota-bar-fill is-danger' : pct >= 85 ? 'quota-bar-fill is-warn' : 'quota-bar-fill';
-      barHTML = `<div class="quota-bar"><div class="${fillCls}" style="width:${pct}%"></div></div>`;
-    }
-    body.innerHTML =
-      `<div class="disk-stat-row">` +
-        `<span>已使用 <strong>${esc(usedText)}</strong>（${cached.fileCount.toLocaleString('en-US')} 个文件）</span>` +
-        `<span class="muted-text">配额 ${esc(quotaLabel)}</span>` +
-      `</div>` +
-      barHTML +
-      `<span class="muted-text">统计时间：${esc(formatAbsoluteTime(cached.computedAt))}</span>`;
-  }
-
-  function switchDrawerTab(tab: DrawerTab): void {
-    drawerTab = tab;
-    drawerDialog.querySelectorAll<HTMLButtonElement>('[data-drawer-tab]').forEach((btn) => {
-      const active = btn.dataset.drawerTab === tab;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
-    drawerOverviewPanel.hidden = tab !== 'overview';
-    drawerLogsPanel.hidden = tab !== 'logs';
-    if (tab === 'logs' && selectedTenantId) {
-      void loadLogs(selectedTenantId);
-    }
-  }
-
-  async function openDrawer(tenantId: string): Promise<void> {
-    selectedTenantId = tenantId;
-    quotaDirty = false;
-    drawerFeedbackEl.hidden = true;
-    switchDrawerTab('overview');
-    const existing = getSelectedInstance();
-    if (existing) {
-      renderDrawer(existing, true);
-    }
-    if (!drawerDialog.open) {
-      drawerDialog.showModal();
-    }
-    renderTable();
-    await refreshSingleDetail(tenantId, true);
-  }
-
-  async function refreshSingleDetail(tenantId: string, hydrateQuotaInputs: boolean): Promise<void> {
-    try {
-      const res = await fetchJSONWithStatus<{ instance: AdminInstanceView }>(
-        `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}`,
-      );
-      if (data) {
-        const idx = data.instances.findIndex((it) => it.tenantId === tenantId);
-        if (idx >= 0) data.instances[idx] = res.instance;
-      }
-      if (selectedTenantId === tenantId && drawerDialog.open) {
-        renderDrawer(res.instance, hydrateQuotaInputs);
-      }
-      renderTable();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      notify(`加载实例详情失败：${msg}`, false);
-    }
-  }
-
-  async function loadLogs(tenantId: string): Promise<void> {
-    const tail = Number(logsTailSelect.value) || 200;
-    logsNoticeEl.hidden = true;
-    logsViewerEl.textContent = '正在加载日志…';
-    try {
-      const res = await fetchJSONWithStatus<InstanceLogsView>(
-        `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/logs?tail=${tail}`,
-      );
-      if (selectedTenantId !== tenantId) return;
-      if (!res.supported || res.message) {
-        logsNoticeEl.hidden = false;
-        logsNoticeTextEl.textContent = res.message || '当前驱动暂不支持在线日志查看。';
-      } else {
-        logsNoticeEl.hidden = true;
-      }
-      logsViewerEl.textContent = res.logs || (res.supported ? '（暂无日志输出）' : '（当前驱动不支持在线日志）');
-      logsViewerEl.scrollTop = logsViewerEl.scrollHeight;
-    } catch (err) {
-      if (selectedTenantId !== tenantId) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      logsNoticeEl.hidden = false;
-      logsNoticeTextEl.textContent = `日志加载失败：${msg}`;
-      logsViewerEl.textContent = '';
-    }
-  }
-
-  async function loadDiskUsage(tenantId: string): Promise<void> {
-    const btn = byId<HTMLButtonElement>('drawer-btn-disk');
-    btn.disabled = true;
-    btn.textContent = '统计中…';
-    try {
-      const usage = await fetchJSONWithStatus<DiskUsageView>(
-        `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/disk-usage`,
-      );
-      diskCache.set(tenantId, usage);
-      const inst = getSelectedInstance();
-      if (inst && inst.tenantId === tenantId) {
-        renderDiskUsageSection(inst);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      notify(`统计磁盘占用失败：${msg}`, false);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '计算当前占用';
-    }
-  }
-
   async function loadInstances(opts?: { silent?: boolean }): Promise<void> {
     if (loadingList) return;
     loadingList = true;
     try {
-      const resp = await fetchJSONWithStatus<InstancesListResponse>('/cloud-api/v1/admin/instances');
+      const resp = await fetchJSON<InstancesListResponse>('/cloud-api/v1/admin/instances');
       data = resp;
       defaultTokenQuota = resp.defaultLlmTokenQuota;
       defaultDiskQuotaBytes = resp.defaultDiskQuotaBytes;
@@ -663,43 +270,34 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
       renderTable();
       byId<HTMLSpanElement>('inst-last-sync').textContent =
         `同步于 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
-
-      if (drawerDialog.open && selectedTenantId) {
-        const inst = getSelectedInstance();
-        if (inst) {
-          renderDrawer(inst, !quotaDirty);
-        } else {
-          drawerDialog.close();
-          selectedTenantId = null;
-        }
-      }
+      drawer.syncFromList();
     } catch (err) {
       if (!opts?.silent) {
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast(`加载实例列表失败：${msg}`, false);
+        showToast(`加载实例列表失败：${errorMessage(err)}`, false);
       }
     } finally {
       loadingList = false;
     }
   }
 
-  async function runLifecycleAction(tenantId: string, action: 'start' | 'stop' | 'restart', force = false): Promise<void> {
+  async function runLifecycleAction(
+    tenantId: string,
+    action: 'start' | 'stop' | 'restart',
+    force = false,
+  ): Promise<void> {
     if (busyTenants.has(tenantId)) return;
     busyTenants.add(tenantId);
     renderTable();
-    const sel = getSelectedInstance();
-    if (sel && sel.tenantId === tenantId && drawerDialog.open) {
-      renderDrawer(sel, false);
-    }
+    drawer.refreshRendering(tenantId);
 
     const label = action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启';
     try {
       const qs = force ? '?force=1' : '';
-      await fetchJSONWithStatus<{ instance: AdminInstanceView }>(
+      await fetchJSON<{ instance: AdminInstanceView }>(
         `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/${action}${qs}`,
         { method: 'POST' },
       );
-      notify(`已${label}实例 ${tenantId}`, true);
+      drawer.notify(`已${label}实例 ${tenantId}`, true);
       await loadInstances({ silent: true });
     } catch (err) {
       const httpErr = err as HttpError;
@@ -717,66 +315,39 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
         }
         return;
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      notify(`${label}实例 ${tenantId} 失败：${msg}`, false);
+      drawer.notify(`${label}实例 ${tenantId} 失败：${errorMessage(err)}`, false);
       await loadInstances({ silent: true });
     } finally {
       busyTenants.delete(tenantId);
       renderTable();
-      const cur = getSelectedInstance();
-      if (cur && cur.tenantId === tenantId && drawerDialog.open) {
-        renderDrawer(cur, false);
-      }
+      drawer.refreshRendering(tenantId);
     }
   }
 
-  function openCreateDialog(): void {
-    createForm.reset();
-    ctErrorEl.hidden = true;
-    ctTokenInput.placeholder =
-      defaultTokenQuota > 0 ? `默认：${defaultTokenQuota.toLocaleString('en-US')}` : '默认：0（不限）';
-    ctDiskNumInput.placeholder =
-      defaultDiskQuotaBytes > 0 ? `默认：${formatBytesCompact(defaultDiskQuotaBytes)}` : '默认：0（不限）';
-    ctSubmitBtn.disabled = false;
-    ctSubmitBtn.textContent = '创建租户';
-    createDialog.showModal();
-    ctIdInput.focus();
-  }
+  const drawer = createInstanceDrawer({
+    getInstance,
+    getPublicBaseUrl: () => data?.publicBaseUrl ?? '',
+    isBusy: (tenantId) => busyTenants.has(tenantId),
+    onInstanceUpdated: (inst) => {
+      replaceInstance(inst);
+      renderTable();
+    },
+    onLifecycleAction: (tenantId, action) => runLifecycleAction(tenantId, action, false),
+    onRequestDelete: (inst) => modals.openDeleteDialog(inst),
+    onReloadList: loadInstances,
+    onClosed: schedulePoll,
+    onSelectionChanged: renderTable,
+  });
 
-  function openDeleteDialog(inst: AdminInstanceView): void {
-    deleteTarget = inst;
-    delErrorEl.hidden = true;
-    byId<HTMLHeadingElement>('del-title').textContent = `删除租户 ${inst.tenantId}`;
-    byId<HTMLParagraphElement>('del-desc').textContent =
-      '将停止该租户实例并移除数据库记录与临时密钥。默认保留宿主机数据卷以便误删恢复。';
-
-    const isActive = inst.state !== 'stopped';
-    delForceWrap.hidden = !isActive;
-    delForceCheck.checked = false;
-    delVolumeCheck.checked = false;
-    delConfirmWrap.hidden = true;
-    delConfirmInput.value = '';
-    byId<HTMLElement>('del-confirm-target').textContent = inst.tenantId;
-    byId<HTMLElement>('del-volume-path').textContent = inst.volumePath;
-    syncDeleteSubmitEnabled();
-    deleteDialog.showModal();
-  }
-
-  function syncDeleteSubmitEnabled(): void {
-    if (!deleteTarget) {
-      delSubmitBtn.disabled = true;
-      return;
-    }
-    if (delVolumeCheck.checked) {
-      delConfirmWrap.hidden = false;
-      delSubmitBtn.disabled = delConfirmInput.value.trim() !== deleteTarget.tenantId;
-      delSubmitBtn.textContent = '永久删除租户与数据卷';
-    } else {
-      delConfirmWrap.hidden = true;
-      delSubmitBtn.disabled = false;
-      delSubmitBtn.textContent = '确认删除租户';
-    }
-  }
+  const modals = createInstanceModals({
+    getDefaults: () => ({ tokenQuota: defaultTokenQuota, diskQuotaBytes: defaultDiskQuotaBytes }),
+    onMutated: () => loadInstances({ silent: true }),
+    onTenantDeleted: (tenantId) => {
+      drawer.invalidateDiskCache(tenantId);
+      drawer.closeIfShowing(tenantId);
+    },
+    onDialogClosed: schedulePoll,
+  });
 
   function bindEvents(): void {
     // Filter tabs (scoped strictly to #view-instances)
@@ -797,7 +368,7 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
       renderTable();
     });
 
-    byId<HTMLButtonElement>('btn-new-tenant').addEventListener('click', openCreateDialog);
+    byId<HTMLButtonElement>('btn-new-tenant').addEventListener('click', () => modals.openCreateDialog());
     byId<HTMLButtonElement>('btn-reload-instances').addEventListener('click', () => {
       void loadInstances();
     });
@@ -822,7 +393,7 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
         const action = btn.dataset.instAction ?? '';
         if (!tenantId) return;
         if (action === 'detail') {
-          void openDrawer(tenantId);
+          void drawer.open(tenantId);
         } else if (action === 'start' || action === 'stop' || action === 'restart') {
           void runLifecycleAction(tenantId, action, false);
         }
@@ -831,315 +402,7 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
       const row = ev.target.closest<HTMLTableRowElement>('tr[data-row-tenant]');
       const tenantId = row?.dataset.rowTenant;
       if (tenantId) {
-        void openDrawer(tenantId);
-      }
-    });
-
-    // Drawer events & standards-compliant light-dismiss fallback for browsers without closedby="any"
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      drawerDialog.addEventListener('click', (ev: MouseEvent) => {
-        if (ev.target !== drawerDialog) return;
-        const rect = drawerDialog.getBoundingClientRect();
-        const inside =
-          rect.top <= ev.clientY &&
-          ev.clientY <= rect.top + rect.height &&
-          rect.left <= ev.clientX &&
-          ev.clientX <= rect.left + rect.width;
-        if (!inside) {
-          drawerDialog.close();
-        }
-      });
-    }
-    drawerDialog.addEventListener('close', () => {
-      selectedTenantId = null;
-      quotaDirty = false;
-      renderTable();
-      schedulePoll();
-    });
-    byId<HTMLButtonElement>('drawer-btn-close').addEventListener('click', () => drawerDialog.close());
-
-    drawerDialog.querySelectorAll<HTMLButtonElement>('[data-drawer-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const next = (btn.dataset.drawerTab ?? 'overview') as DrawerTab;
-        switchDrawerTab(next);
-      });
-    });
-
-    byId<HTMLButtonElement>('drawer-btn-refresh').addEventListener('click', () => {
-      if (!selectedTenantId) return;
-      if (drawerTab === 'logs') {
-        void loadLogs(selectedTenantId);
-      } else {
-        quotaDirty = false;
-        void refreshSingleDetail(selectedTenantId, true);
-      }
-    });
-
-    byId<HTMLButtonElement>('drawer-btn-start').addEventListener('click', () => {
-      if (selectedTenantId) void runLifecycleAction(selectedTenantId, 'start', false);
-    });
-    byId<HTMLButtonElement>('drawer-btn-stop').addEventListener('click', () => {
-      if (selectedTenantId) void runLifecycleAction(selectedTenantId, 'stop', false);
-    });
-    byId<HTMLButtonElement>('drawer-btn-restart').addEventListener('click', () => {
-      if (selectedTenantId) void runLifecycleAction(selectedTenantId, 'restart', false);
-    });
-
-    byId<HTMLButtonElement>('drawer-btn-disk').addEventListener('click', () => {
-      if (selectedTenantId) void loadDiskUsage(selectedTenantId);
-    });
-
-    // Quota editor dirty tracking
-    [dqTokenInput, dqDiskNumInput, dqDiskUnitSelect].forEach((el) => {
-      el.addEventListener('input', () => {
-        quotaDirty = true;
-      });
-      el.addEventListener('change', () => {
-        quotaDirty = true;
-      });
-    });
-
-    drawerQuotaForm.addEventListener('submit', async (ev: SubmitEvent) => {
-      ev.preventDefault();
-      if (!selectedTenantId) return;
-      const tokenVal = Number(dqTokenInput.value);
-      const diskNum = Number(dqDiskNumInput.value);
-      if (!Number.isFinite(tokenVal) || tokenVal < 0 || !Number.isInteger(tokenVal)) {
-        notify('LLM Token 配额必须为非负整数', false);
-        return;
-      }
-      if (!Number.isFinite(diskNum) || diskNum < 0) {
-        notify('磁盘配额必须为非负数值', false);
-        return;
-      }
-      const mult = dqDiskUnitSelect.value === 'GiB' ? GIB : MIB;
-      const diskBytes = Math.round(diskNum * mult);
-
-      const saveBtn = byId<HTMLButtonElement>('drawer-btn-save-quotas');
-      saveBtn.disabled = true;
-      try {
-        const res = await fetchJSONWithStatus<{ instance: AdminInstanceView }>(
-          `/cloud-api/v1/admin/instances/${encodeURIComponent(selectedTenantId)}/quotas`,
-          {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              llmTokenQuota: tokenVal,
-              diskQuotaBytes: diskBytes,
-            }),
-          },
-        );
-        quotaDirty = false;
-        notify(`已更新租户 ${selectedTenantId} 配额`, true);
-        if (data) {
-          const idx = data.instances.findIndex((it) => it.tenantId === selectedTenantId);
-          if (idx >= 0) data.instances[idx] = res.instance;
-        }
-        renderDrawer(res.instance, true);
-        renderTable();
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        notify(`保存配额失败：${msg}`, false);
-      } finally {
-        saveBtn.disabled = false;
-      }
-    });
-
-    byId<HTMLButtonElement>('drawer-btn-reset-tokens').addEventListener('click', async () => {
-      if (!selectedTenantId) return;
-      const tenantId = selectedTenantId;
-      const res = await askConfirm({
-        title: `重置租户 ${tenantId} 的已用 Token？`,
-        message: '将累计已消耗的 LLM Token 计数归零，对运行中实例立即生效。',
-        confirmText: '确认归零',
-      });
-      if (!res.confirmed) return;
-      try {
-        const updated = await fetchJSONWithStatus<{ instance: AdminInstanceView }>(
-          `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/quotas`,
-          {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ resetUsedTokens: true }),
-          },
-        );
-        notify(`已将租户 ${tenantId} 的 Token 计数归零`, true);
-        if (data) {
-          const idx = data.instances.findIndex((it) => it.tenantId === tenantId);
-          if (idx >= 0) data.instances[idx] = updated.instance;
-        }
-        renderDrawer(updated.instance, !quotaDirty);
-        await loadInstances({ silent: true });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        notify(`重置 Token 失败：${msg}`, false);
-      }
-    });
-
-    byId<HTMLButtonElement>('drawer-btn-delete').addEventListener('click', () => {
-      const inst = getSelectedInstance();
-      if (inst) openDeleteDialog(inst);
-    });
-
-    // Logs controls
-    logsTailSelect.addEventListener('change', () => {
-      if (selectedTenantId && drawerTab === 'logs') {
-        void loadLogs(selectedTenantId);
-      }
-    });
-    byId<HTMLButtonElement>('logs-btn-refresh').addEventListener('click', () => {
-      if (selectedTenantId) void loadLogs(selectedTenantId);
-    });
-    byId<HTMLButtonElement>('logs-btn-copy').addEventListener('click', async () => {
-      const txt = logsViewerEl.textContent ?? '';
-      if (!txt) return;
-      try {
-        await navigator.clipboard.writeText(txt);
-        notify('已复制日志内容', true);
-      } catch {
-        notify('复制失败，请手动选中复制', false);
-      }
-    });
-    byId<HTMLButtonElement>('logs-btn-bottom').addEventListener('click', () => {
-      logsViewerEl.scrollTop = logsViewerEl.scrollHeight;
-    });
-
-    // Create Tenant Modal
-    byId<HTMLButtonElement>('ct-cancel-btn').addEventListener('click', () => createDialog.close());
-    createDialog.addEventListener('close', () => schedulePoll());
-
-    createForm.addEventListener('submit', async (ev: SubmitEvent) => {
-      ev.preventDefault();
-      ctErrorEl.hidden = true;
-      const tenantId = ctIdInput.value.trim();
-      if (!TENANT_ID_RE.test(tenantId)) {
-        ctErrorEl.textContent = '租户 ID 必须以小写字母或数字开头，仅包含小写字母、数字、- 和 _（最多 63 字符）';
-        ctErrorEl.hidden = false;
-        ctIdInput.focus();
-        return;
-      }
-
-      const payload: {
-        tenantId: string;
-        llmTokenQuota?: number;
-        diskQuotaBytes?: number;
-        startNow?: boolean;
-      } = {
-        tenantId,
-        startNow: ctStartNowCheck.checked,
-      };
-
-      if (ctTokenInput.value.trim() !== '') {
-        const v = Number(ctTokenInput.value);
-        if (!Number.isFinite(v) || v < 0 || !Number.isInteger(v)) {
-          ctErrorEl.textContent = 'LLM Token 配额必须为非负整数';
-          ctErrorEl.hidden = false;
-          return;
-        }
-        payload.llmTokenQuota = v;
-      }
-      if (ctDiskNumInput.value.trim() !== '') {
-        const v = Number(ctDiskNumInput.value);
-        if (!Number.isFinite(v) || v < 0) {
-          ctErrorEl.textContent = '磁盘配额必须为非负数值';
-          ctErrorEl.hidden = false;
-          return;
-        }
-        const mult = ctDiskUnitSelect.value === 'GiB' ? GIB : MIB;
-        payload.diskQuotaBytes = Math.round(v * mult);
-      }
-
-      ctSubmitBtn.disabled = true;
-      ctSubmitBtn.textContent = payload.startNow ? '创建并启动中…' : '创建中…';
-      try {
-        await fetchJSONWithStatus<{ instance: AdminInstanceView }>('/cloud-api/v1/admin/instances', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        createDialog.close();
-        showToast(payload.startNow ? `已创建并启动租户 ${tenantId}` : `已创建租户 ${tenantId}`, true);
-        await loadInstances({ silent: true });
-      } catch (err) {
-        const httpErr = err as HttpError;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (payload.startNow && httpErr.status === 503) {
-          createDialog.close();
-          showToast(`租户 ${tenantId} 已创建，但启动失败：${msg}`, false);
-          await loadInstances({ silent: true });
-          return;
-        }
-        ctErrorEl.textContent = msg;
-        ctErrorEl.hidden = false;
-        await loadInstances({ silent: true });
-      } finally {
-        ctSubmitBtn.disabled = false;
-        ctSubmitBtn.textContent = '创建租户';
-      }
-    });
-
-    // Delete Tenant Modal
-    byId<HTMLButtonElement>('del-cancel-btn').addEventListener('click', () => deleteDialog.close());
-    deleteDialog.addEventListener('close', () => {
-      deleteTarget = null;
-      schedulePoll();
-    });
-    delVolumeCheck.addEventListener('change', () => {
-      syncDeleteSubmitEnabled();
-      if (delVolumeCheck.checked) delConfirmInput.focus();
-    });
-    delConfirmInput.addEventListener('input', syncDeleteSubmitEnabled);
-
-    deleteForm.addEventListener('submit', async (ev: SubmitEvent) => {
-      ev.preventDefault();
-      if (!deleteTarget) return;
-      const targetId = deleteTarget.tenantId;
-      const deleteVolume = delVolumeCheck.checked;
-      const force = delForceCheck.checked;
-      if (deleteVolume && delConfirmInput.value.trim() !== targetId) {
-        syncDeleteSubmitEnabled();
-        return;
-      }
-
-      delErrorEl.hidden = true;
-      delSubmitBtn.disabled = true;
-      delSubmitBtn.textContent = '删除中…';
-      try {
-        await fetchJSONWithStatus<{ deleted: boolean }>(
-          `/cloud-api/v1/admin/instances/${encodeURIComponent(targetId)}`,
-          {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              force,
-              deleteVolume,
-              confirmTenantId: deleteVolume ? delConfirmInput.value.trim() : '',
-            }),
-          },
-        );
-        diskCache.delete(targetId);
-        deleteDialog.close();
-        if (selectedTenantId === targetId && drawerDialog.open) {
-          drawerDialog.close();
-        }
-        showToast(
-          deleteVolume ? `已删除租户 ${targetId} 并清理宿主机数据卷` : `已删除租户 ${targetId}（宿主机数据卷已保留）`,
-          true,
-        );
-        await loadInstances({ silent: true });
-      } catch (err) {
-        const httpErr = err as HttpError;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (httpErr.status === 409 && !force) {
-          delForceWrap.hidden = false;
-          delForceCheck.checked = true;
-          delErrorEl.textContent = `实例 ${targetId} 存在活跃任务，已自动勾选“强制中断”，请再次确认删除。`;
-          delErrorEl.hidden = false;
-        } else {
-          delErrorEl.textContent = `删除租户失败：${msg}`;
-          delErrorEl.hidden = false;
-        }
-        syncDeleteSubmitEnabled();
+        void drawer.open(tenantId);
       }
     });
 

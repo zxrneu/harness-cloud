@@ -7,9 +7,31 @@ import (
 	"strings"
 )
 
-//go:generate tsc -p frontend/tsconfig.json
+//go:generate npm --prefix frontend run build
 //go:embed assets/index.html assets/login.html assets/*.js assets/css/*.css
 var adminAssets embed.FS
+
+// adminAssetContentTypes is the explicit allowlist of static assets served under /admin/assets/.
+var adminAssetContentTypes = map[string]string{
+	"css/tokens.css":    "text/css; charset=utf-8",
+	"css/layout.css":    "text/css; charset=utf-8",
+	"css/config.css":    "text/css; charset=utf-8",
+	"css/llm.css":       "text/css; charset=utf-8",
+	"css/instances.css": "text/css; charset=utf-8",
+
+	"app.js":             "text/javascript; charset=utf-8",
+	"format.js":          "text/javascript; charset=utf-8",
+	"dom.js":             "text/javascript; charset=utf-8",
+	"config_schema.js":   "text/javascript; charset=utf-8",
+	"config_view.js":     "text/javascript; charset=utf-8",
+	"llm_model.js":       "text/javascript; charset=utf-8",
+	"llm_view.js":        "text/javascript; charset=utf-8",
+	"instances_model.js": "text/javascript; charset=utf-8",
+	"instance_drawer.js": "text/javascript; charset=utf-8",
+	"instance_modals.js": "text/javascript; charset=utf-8",
+	"instances.js":       "text/javascript; charset=utf-8",
+	"users.js":           "text/javascript; charset=utf-8",
+}
 
 func serveAdminPage(w http.ResponseWriter, adminUser string) {
 	raw, err := adminAssets.ReadFile("assets/index.html")
@@ -46,19 +68,12 @@ func (h *Handler) handleAdminAsset(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = strings.TrimPrefix(r.URL.Path, "/admin/assets/")
 	}
-	var assetPath, contentType string
-	switch name {
-	case "css/tokens.css", "css/layout.css", "css/config.css", "css/llm.css", "css/instances.css":
-		assetPath = "assets/" + name
-		contentType = "text/css; charset=utf-8"
-	case "app.js", "instances.js", "users.js":
-		assetPath = "assets/" + name
-		contentType = "text/javascript; charset=utf-8"
-	default:
+	contentType, ok := adminAssetContentTypes[name]
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := adminAssets.ReadFile(assetPath)
+	data, err := adminAssets.ReadFile("assets/" + name)
 	if err != nil {
 		http.NotFound(w, r)
 		return
