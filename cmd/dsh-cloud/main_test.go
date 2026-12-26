@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/admin"
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
@@ -67,6 +72,319 @@ func TestResolveDefaultRepoRoot(t *testing.T) {
 	})
 }
 
+func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
+	clearFlagEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"DSH_CLOUD_LISTEN",
+			"DSH_CLOUD_LLM_PROXY_LISTEN",
+			"DSH_CLOUD_PUBLIC_URL",
+			"DSH_CLOUD_DATA_DIR",
+			"DSH_CLOUD_HOST_DATA_DIR",
+			"DSH_CLOUD_CONTAINER_NETWORK",
+			"DSH_CLOUD_DRIVER",
+			"DSH_CLOUD_IMAGE",
+			"DSH_CLOUD_CUBE_API_URL",
+			"DSH_CLOUD_CUBE_PROXY_URL",
+			"DSH_CLOUD_CUBE_TEMPLATE_ID",
+			"DSH_CLOUD_MAX_RUNNING_INSTANCES",
+			"DSH_CLOUD_ROOT",
+			"DSH_CLOUD_DEV_REPO_MOUNT",
+			"DSH_CLOUD_IDLE_TIMEOUT",
+			"DSH_CLOUD_ALLOW_SELF_REGISTRATION",
+			"DSH_CLOUD_WORKSPACE_SHELL_ENABLED",
+			"DSH_CLOUD_ALLOW_USER_LOGS",
+			"DSH_CLOUD_ADMIN_USERNAME",
+			"DSH_CLOUD_ADMIN_PASSWORD",
+			"DSH_CLOUD_ADMIN_TOKEN",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("registers all 21 flags with expected defaults when env unset", func(t *testing.T) {
+		clearFlagEnv(t)
+		wantDefault := config.Default()
+		cfg := config.Default()
+		fs := flag.NewFlagSet("dsh-cloud", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		if err := parseFlags(fs, &cfg, nil); err != nil {
+			t.Fatalf("parseFlags(nil): %v", err)
+		}
+
+		expectedNames := []string{
+			"listen", "llm-proxy-listen", "public-url", "data-dir", "host-data-dir",
+			"container-network", "driver", "image", "cube-api-url", "cube-proxy-url",
+			"cube-template-id", "max-running-instances", "cloud-root", "dev-repo-mount",
+			"idle-timeout", "allow-self-registration", "workspace-shell", "allow-user-logs",
+			"admin-username", "admin-password", "admin-token",
+		}
+		seen := make(map[string]bool)
+		fs.VisitAll(func(f *flag.Flag) {
+			seen[f.Name] = true
+		})
+		if len(seen) != 21 {
+			t.Fatalf("expected 21 registered CLI flags, got %d", len(seen))
+		}
+		for _, name := range expectedNames {
+			if !seen[name] {
+				t.Fatalf("missing expected CLI flag %q", name)
+			}
+		}
+
+		if cfg.ListenAddr != wantDefault.ListenAddr ||
+			cfg.LLMProxyListenAddr != wantDefault.LLMProxyListenAddr ||
+			cfg.PublicBaseURL != wantDefault.PublicBaseURL ||
+			cfg.DataDir != wantDefault.DataDir ||
+			cfg.Driver != wantDefault.Driver ||
+			cfg.ContainerImage != wantDefault.ContainerImage ||
+			cfg.IdleTimeout != wantDefault.IdleTimeout ||
+			cfg.AllowSelfRegistration != wantDefault.AllowSelfRegistration ||
+			cfg.WorkspaceShellEnabled != wantDefault.WorkspaceShellEnabled ||
+			cfg.AllowUserLogs != wantDefault.AllowUserLogs ||
+			cfg.AdminUsername != wantDefault.AdminUsername {
+			t.Fatalf("defaults mismatch: got %+v, want %+v", cfg, wantDefault)
+		}
+	})
+
+	t.Run("inherits env defaults and applies explicit CLI overrides for all 21 flags", func(t *testing.T) {
+		clearFlagEnv(t)
+		t.Setenv("DSH_CLOUD_DRIVER", "local")
+		t.Setenv("DSH_CLOUD_IDLE_TIMEOUT", "20m")
+		t.Setenv("DSH_CLOUD_MAX_RUNNING_INSTANCES", "7")
+		t.Setenv("DSH_CLOUD_ALLOW_USER_LOGS", "false")
+
+		envCfg := config.Default()
+		fsEnv := flag.NewFlagSet("dsh-cloud", flag.ContinueOnError)
+		fsEnv.SetOutput(io.Discard)
+		if err := parseFlags(fsEnv, &envCfg, nil); err != nil {
+			t.Fatalf("parseFlags env: %v", err)
+		}
+		if envCfg.Driver != "local" || envCfg.IdleTimeout != 20*time.Minute || envCfg.MaxRunningInstances != 7 || envCfg.AllowUserLogs {
+			t.Fatalf("env defaults not inherited: %+v", envCfg)
+		}
+
+		cliCfg := config.Default()
+		fsCLI := flag.NewFlagSet("dsh-cloud", flag.ContinueOnError)
+		fsCLI.SetOutput(io.Discard)
+		args := []string{
+			"-listen=:19080",
+			"-llm-proxy-listen=127.0.0.1:19091",
+			"-public-url=https://cloud.example.com",
+			"-data-dir=/tmp/cloud-data",
+			"-host-data-dir=/host/cloud-data",
+			"-container-network=dsh-net",
+			"-driver=cubesandbox",
+			"-image=custom/dsh:v2",
+			"-cube-api-url=http://10.0.0.2:13000",
+			"-cube-proxy-url=http://10.0.0.2:18080",
+			"-cube-template-id=tpl-prod",
+			"-max-running-instances=42",
+			"-cloud-root=/opt/dsh-cloud",
+			"-dev-repo-mount=/opt/dsh-src",
+			"-idle-timeout=15m",
+			"-allow-self-registration=false",
+			"-workspace-shell=false",
+			"-allow-user-logs=true",
+			"-admin-username=rootadmin",
+			"-admin-password=super-secret",
+			"-admin-token=tok-12345",
+		}
+		if err := parseFlags(fsCLI, &cliCfg, args); err != nil {
+			t.Fatalf("parseFlags CLI overrides: %v", err)
+		}
+		if cliCfg.ListenAddr != ":19080" ||
+			cliCfg.LLMProxyListenAddr != "127.0.0.1:19091" ||
+			cliCfg.PublicBaseURL != "https://cloud.example.com" ||
+			cliCfg.DataDir != "/tmp/cloud-data" ||
+			cliCfg.HostDataDir != "/host/cloud-data" ||
+			cliCfg.ContainerNetwork != "dsh-net" ||
+			cliCfg.Driver != "cubesandbox" ||
+			cliCfg.ContainerImage != "custom/dsh:v2" ||
+			cliCfg.CubeSandboxAPIURL != "http://10.0.0.2:13000" ||
+			cliCfg.CubeSandboxProxyURL != "http://10.0.0.2:18080" ||
+			cliCfg.CubeSandboxTemplateID != "tpl-prod" ||
+			cliCfg.MaxRunningInstances != 42 ||
+			cliCfg.CloudRoot != "/opt/dsh-cloud" ||
+			cliCfg.DevRepoMount != "/opt/dsh-src" ||
+			cliCfg.IdleTimeout != 15*time.Minute ||
+			cliCfg.AllowSelfRegistration != false ||
+			cliCfg.WorkspaceShellEnabled != false ||
+			cliCfg.AllowUserLogs != true ||
+			cliCfg.AdminUsername != "rootadmin" ||
+			cliCfg.AdminPassword != "super-secret" ||
+			cliCfg.AdminToken != "tok-12345" {
+			t.Fatalf("CLI override mismatch: %+v", cliCfg)
+		}
+	})
+
+	t.Run("invalid flags and -h", func(t *testing.T) {
+		clearFlagEnv(t)
+		for _, badArgs := range [][]string{
+			{"-unknown-flag"},
+			{"-idle-timeout=bogus"},
+			{"-max-running-instances=abc"},
+		} {
+			cfg := config.Default()
+			fs := flag.NewFlagSet("dsh-cloud", flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			if err := parseFlags(fs, &cfg, badArgs); err == nil {
+				t.Fatalf("expected error for args %v", badArgs)
+			}
+		}
+
+		cfg := config.Default()
+		fs := flag.NewFlagSet("dsh-cloud", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		if err := parseFlags(fs, &cfg, []string{"-h"}); !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("expected flag.ErrHelp for -h, got %v", err)
+		}
+	})
+}
+
+func TestInitDriver(t *testing.T) {
+	t.Run("podman", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Driver = "podman"
+		cfg.DataDir = t.TempDir()
+		drv, cube, err := initDriver(cfg)
+		if err != nil || drv == nil || drv.Name() != "podman" || cube != nil {
+			t.Fatalf("podman initDriver: drv=%v cube=%v err=%v", drv, cube, err)
+		}
+	})
+
+	t.Run("firecracker", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Driver = "firecracker"
+		cfg.DataDir = t.TempDir()
+		drv, cube, err := initDriver(cfg)
+		if err != nil || drv == nil || drv.Name() != "firecracker" || cube != nil {
+			t.Fatalf("firecracker initDriver: drv=%v cube=%v err=%v", drv, cube, err)
+		}
+	})
+
+	t.Run("local explicit and empty paths", func(t *testing.T) {
+		for _, emptyPaths := range []bool{false, true} {
+			cfg := config.Default()
+			cfg.Driver = "local"
+			cfg.DataDir = t.TempDir()
+			if emptyPaths {
+				cfg.CloudRoot = ""
+				cfg.DevRepoMount = ""
+			} else {
+				cfg.CloudRoot = t.TempDir()
+				cfg.DevRepoMount = t.TempDir()
+			}
+			drv, cube, err := initDriver(cfg)
+			if err != nil || drv == nil || drv.Name() != "local" || cube != nil {
+				t.Fatalf("local (empty=%v) initDriver: drv=%v cube=%v err=%v", emptyPaths, drv, cube, err)
+			}
+		}
+	})
+
+	t.Run("cubesandbox valid", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Driver = "cubesandbox"
+		cfg.DataDir = t.TempDir()
+		cfg.CubeSandboxAPIURL = "http://127.0.0.1:13000"
+		cfg.CubeSandboxProxyURL = "http://127.0.0.1:18080"
+		cfg.CubeSandboxTemplateID = "tpl-1"
+		drv, cube, err := initDriver(cfg)
+		if err != nil || drv == nil || cube == nil || drv != cube || drv.Name() != "cubesandbox" {
+			t.Fatalf("cubesandbox valid initDriver: drv=%v cube=%v err=%v", drv, cube, err)
+		}
+	})
+
+	t.Run("cubesandbox error paths", func(t *testing.T) {
+		// Missing CA cert file.
+		cfgMissingCA := config.Default()
+		cfgMissingCA.Driver = "cubesandbox"
+		cfgMissingCA.DataDir = t.TempDir()
+		cfgMissingCA.CubeSandboxAPIURL = "http://127.0.0.1:13000"
+		cfgMissingCA.CubeSandboxProxyURL = "http://127.0.0.1:18080"
+		cfgMissingCA.CubeSandboxCACertPath = filepath.Join(t.TempDir(), "nonexistent.pem")
+		if drv, cube, err := initDriver(cfgMissingCA); err == nil || drv != nil || cube != nil {
+			t.Fatalf("expected missing CA cert error, got drv=%v cube=%v err=%v", drv, cube, err)
+		}
+
+		// Empty API URL.
+		cfgEmptyAPI := config.Default()
+		cfgEmptyAPI.Driver = "cubesandbox"
+		cfgEmptyAPI.DataDir = t.TempDir()
+		cfgEmptyAPI.CubeSandboxAPIURL = ""
+		cfgEmptyAPI.CubeSandboxProxyURL = "http://127.0.0.1:18080"
+		if drv, cube, err := initDriver(cfgEmptyAPI); err == nil || drv != nil || cube != nil {
+			t.Fatalf("expected empty API URL error, got drv=%v cube=%v err=%v", drv, cube, err)
+		}
+	})
+
+	t.Run("unsupported driver", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Driver = "bogus"
+		if drv, cube, err := initDriver(cfg); err == nil || drv != nil || cube != nil || !strings.Contains(err.Error(), "unsupported driver") {
+			t.Fatalf("expected unsupported driver error, got drv=%v cube=%v err=%v", drv, cube, err)
+		}
+	})
+}
+
+func TestSubscribeRuntimeConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.IdleTimeout = 10 * time.Minute
+	cfg.AllowSelfRegistration = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	runtimeCfg, err := config.NewRuntimeStore(cfg)
+	if err != nil {
+		t.Fatalf("NewRuntimeStore: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "sub.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	effective := runtimeCfg.Current()
+	llmProxy, err := llmproxy.New(effective.UpstreamLLMBaseURL, effective.MasterDeepSeekAPIKey, st)
+	if err != nil {
+		t.Fatalf("llmproxy.New: %v", err)
+	}
+	manager := orchestrator.NewManager(effective, st, nil, llmProxy, nil)
+	authenticator := auth.New(auth.Options{
+		SigningSecret:         effective.AuthSigningSecret,
+		Store:                 st,
+		AllowSelfRegistration: effective.AllowSelfRegistration,
+		SessionTTL:            effective.SessionTTL,
+		RememberSessionTTL:    effective.RememberSessionTTL,
+	})
+	proxy := gateway.NewProxy(authenticator, manager, effective.IsPublicHTTPS(), effective.WakeHoldTimeout)
+	portalHandler := portal.NewHandler(authenticator, manager, effective.MaxImportArchiveBytes)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	subscribeRuntimeConfig(runtimeCfg, manager, nil, proxy, portalHandler, authenticator, llmProxy, logger)
+
+	newIdle := "25m"
+	allowReg := false
+	if _, _, err := runtimeCfg.Update(func(cur config.RuntimeSnapshot) (config.DynamicOverrides, error) {
+		next := cur.Overrides.Clone()
+		next.IdleTimeout = &newIdle
+		next.AllowSelfRegistration = &allowReg
+		return next, nil
+	}); err != nil {
+		t.Fatalf("runtimeCfg.Update: %v", err)
+	}
+
+	if got := manager.ConfigSnapshot().IdleTimeout; got != 25*time.Minute {
+		t.Fatalf("expected manager IdleTimeout=25m, got %v", got)
+	}
+	if authenticator.AllowSelfRegistration() {
+		t.Fatalf("expected authenticator AllowSelfRegistration=false after hot-reload")
+	}
+}
+
 func TestCombinedPublicMuxRoutingAndStatusMatrix(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Default()
@@ -109,18 +427,8 @@ func TestCombinedPublicMuxRoutingAndStatusMatrix(t *testing.T) {
 	adminHandler := admin.NewHandler(authenticator, st, llmProxy, manager)
 	adminHandler.SetRuntimeConfig(runtimeCfg)
 
-	// Mount every surface in exact production registration order — must NOT panic.
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
-	})
-	authenticator.Register(mux)
-	adminHandler.Register(mux)
-	portalHandler.Register(mux)
-	proxy.RegisterAssets(mux)
-	mux.HandleFunc("/u/", proxy.ServeTenant)
-	mux.HandleFunc("/{$}", proxy.ServeRoot)
+	// Mount every surface via production buildPublicMux — must NOT panic.
+	mux := buildPublicMux(authenticator, adminHandler, portalHandler, proxy)
 
 	// Seed a real user and session cookie for authenticated probes.
 	pwHash, err := auth.HashPassword("alice-password-123")
@@ -156,6 +464,9 @@ func TestCombinedPublicMuxRoutingAndStatusMatrix(t *testing.T) {
 	// 1. /healthz, exact root /{$} (unauthed & authed), and unknown paths -> 404.
 	if rec := do(http.MethodGet, "/healthz", nil, nil); rec.Code != http.StatusOK || rec.Body.String() != "ok\n" {
 		t.Fatalf("GET /healthz: got %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodHead, "/healthz", nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("HEAD /healthz: got %d, want 200", rec.Code)
 	}
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		rec := do(method, "/", nil, nil)

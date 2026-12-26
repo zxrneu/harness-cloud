@@ -64,6 +64,65 @@ type LLMImportSummary struct {
 	RunningInstances int      `json:"runningInstances"`
 }
 
+func normalizeLLMModel(m store.LLMModelSpec) (store.LLMModelSpec, error) {
+	mid := strings.TrimSpace(m.ID)
+	if mid == "" {
+		return store.LLMModelSpec{}, errors.New("model id is required")
+	}
+
+	cleanInputs := make([]string, 0, len(m.Input))
+	seenIn := make(map[string]bool, 2)
+	for _, in := range m.Input {
+		norm := strings.ToLower(strings.TrimSpace(in))
+		if allowedInputs[norm] && !seenIn[norm] {
+			seenIn[norm] = true
+			cleanInputs = append(cleanInputs, norm)
+		}
+	}
+	if len(cleanInputs) == 0 {
+		cleanInputs = []string{"text"}
+	}
+
+	var cleanReasoning map[string]string
+	if len(m.ReasoningEfforts) > 0 {
+		cleanReasoning = make(map[string]string, len(m.ReasoningEfforts))
+		hasNonOff := false
+		for rawLvl, rawVal := range m.ReasoningEfforts {
+			lvl := strings.ToLower(strings.TrimSpace(rawLvl))
+			if !allowedReasoningLevels[lvl] {
+				return store.LLMModelSpec{}, fmt.Errorf("unsupported reasoning level %q on model %q", rawLvl, mid)
+			}
+			val := strings.TrimSpace(rawVal)
+			if lvl != "off" {
+				if val == "" {
+					val = lvl
+				}
+				hasNonOff = true
+			}
+			cleanReasoning[lvl] = val
+		}
+		if !hasNonOff {
+			return store.LLMModelSpec{}, fmt.Errorf("model %q reasoningEfforts must include at least one level besides off", mid)
+		}
+	}
+
+	if m.ContextWindow < 0 {
+		return store.LLMModelSpec{}, fmt.Errorf("model %q contextWindow cannot be negative", mid)
+	}
+	if m.MaxTokens < 0 {
+		return store.LLMModelSpec{}, fmt.Errorf("model %q maxTokens cannot be negative", mid)
+	}
+
+	return store.LLMModelSpec{
+		ID:               mid,
+		Name:             strings.TrimSpace(m.Name),
+		ContextWindow:    m.ContextWindow,
+		MaxTokens:        m.MaxTokens,
+		Input:            cleanInputs,
+		ReasoningEfforts: cleanReasoning,
+	}, nil
+}
+
 // validateAndNormalizeProvider validates and normalizes a single provider payload shared by PUT and batch import.
 func validateAndNormalizeProvider(providerID string, req upsertProviderRequest) (store.LLMProviderRecord, error) {
 	id := strings.TrimSpace(providerID)
@@ -91,57 +150,11 @@ func validateAndNormalizeProvider(providerID string, req upsertProviderRequest) 
 		}
 		seen[mid] = struct{}{}
 
-		cleanInputs := make([]string, 0, len(m.Input))
-		seenIn := make(map[string]bool, 2)
-		for _, in := range m.Input {
-			norm := strings.ToLower(strings.TrimSpace(in))
-			if allowedInputs[norm] && !seenIn[norm] {
-				seenIn[norm] = true
-				cleanInputs = append(cleanInputs, norm)
-			}
+		spec, err := normalizeLLMModel(m)
+		if err != nil {
+			return store.LLMProviderRecord{}, err
 		}
-		if len(cleanInputs) == 0 {
-			cleanInputs = []string{"text"}
-		}
-
-		var cleanReasoning map[string]string
-		if len(m.ReasoningEfforts) > 0 {
-			cleanReasoning = make(map[string]string, len(m.ReasoningEfforts))
-			hasNonOff := false
-			for rawLvl, rawVal := range m.ReasoningEfforts {
-				lvl := strings.ToLower(strings.TrimSpace(rawLvl))
-				if !allowedReasoningLevels[lvl] {
-					return store.LLMProviderRecord{}, fmt.Errorf("unsupported reasoning level %q on model %q", rawLvl, mid)
-				}
-				val := strings.TrimSpace(rawVal)
-				if lvl != "off" {
-					if val == "" {
-						val = lvl
-					}
-					hasNonOff = true
-				}
-				cleanReasoning[lvl] = val
-			}
-			if !hasNonOff {
-				return store.LLMProviderRecord{}, fmt.Errorf("model %q reasoningEfforts must include at least one level besides off", mid)
-			}
-		}
-
-		if m.ContextWindow < 0 {
-			return store.LLMProviderRecord{}, fmt.Errorf("model %q contextWindow cannot be negative", mid)
-		}
-		if m.MaxTokens < 0 {
-			return store.LLMProviderRecord{}, fmt.Errorf("model %q maxTokens cannot be negative", mid)
-		}
-
-		cleanModels = append(cleanModels, store.LLMModelSpec{
-			ID:               mid,
-			Name:             strings.TrimSpace(m.Name),
-			ContextWindow:    m.ContextWindow,
-			MaxTokens:        m.MaxTokens,
-			Input:            cleanInputs,
-			ReasoningEfforts: cleanReasoning,
-		})
+		cleanModels = append(cleanModels, spec)
 	}
 	if len(cleanModels) == 0 {
 		return store.LLMProviderRecord{}, errors.New("at least one model id is required")
@@ -169,6 +182,134 @@ func validateAndNormalizeProvider(providerID string, req upsertProviderRequest) 
 		IsDefault:      req.IsDefault,
 		DefaultModelID: defaultModelID,
 	}, nil
+}
+
+func validateImportBatch(
+	req llmImportRequest,
+	mode string,
+	existingByID map[string]store.LLMProviderRecord,
+) (normalized []store.LLMProviderRecord, warnings []string, valErrs []ImportValidationError) {
+	warnings = []string{}
+	if req.SchemaVersion != 0 && req.SchemaVersion != llmExportSchemaVersion {
+		valErrs = append(valErrs, ImportValidationError{
+			Index:   -1,
+			Message: fmt.Sprintf("不支持的 schemaVersion=%d（当前仅支持 %d）", req.SchemaVersion, llmExportSchemaVersion),
+		})
+	}
+	if len(req.Providers) == 0 {
+		valErrs = append(valErrs, ImportValidationError{
+			Index:   -1,
+			Message: "providers 列表不能为空，至少需要包含 1 个提供商",
+		})
+	}
+
+	normalized = make([]store.LLMProviderRecord, 0, len(req.Providers))
+	seenIDs := make(map[string]int, len(req.Providers))
+	defaultCount := 0
+
+	for idx, item := range req.Providers {
+		pid := strings.TrimSpace(item.ProviderID)
+		rec, vErr := validateAndNormalizeProvider(pid, upsertProviderRequest{
+			DisplayName:    item.DisplayName,
+			Protocol:       item.Protocol,
+			BaseURL:        item.BaseURL,
+			APIKey:         item.APIKey,
+			Models:         item.Models,
+			Enabled:        item.Enabled,
+			IsDefault:      item.IsDefault,
+			DefaultModelID: item.DefaultModelID,
+		})
+		if vErr != nil {
+			valErrs = append(valErrs, ImportValidationError{
+				Index:      idx,
+				ProviderID: pid,
+				Message:    vErr.Error(),
+			})
+			continue
+		}
+		if prevIdx, dup := seenIDs[rec.ProviderID]; dup {
+			valErrs = append(valErrs, ImportValidationError{
+				Index:      idx,
+				ProviderID: rec.ProviderID,
+				Message:    fmt.Sprintf("providerId %q 与第 %d 项重复", rec.ProviderID, prevIdx+1),
+			})
+			continue
+		}
+		seenIDs[rec.ProviderID] = idx
+
+		if rec.IsDefault {
+			defaultCount++
+		}
+
+		if rec.APIKey == "" {
+			if mode == "merge" {
+				if prev, existed := existingByID[rec.ProviderID]; existed && prev.APIKey != "" {
+					if !httputil.SameOriginURL(rec.BaseURL, prev.BaseURL) {
+						valErrs = append(valErrs, ImportValidationError{
+							Index:      idx,
+							ProviderID: rec.ProviderID,
+							Message:    "merge 模式下变更 baseUrl 域名时必须重新提供 apiKey",
+						})
+						continue
+					}
+					warnings = append(warnings, fmt.Sprintf("%s：apiKey 为空，合并时将保留当前已存密钥", rec.ProviderID))
+				} else {
+					warnings = append(warnings, fmt.Sprintf("%s：未填写 apiKey（仅适用于无需鉴权的本地/内网网关）", rec.ProviderID))
+				}
+			} else {
+				warnings = append(warnings, fmt.Sprintf("%s：未填写 apiKey（全量替换模式不会继承旧密钥）", rec.ProviderID))
+			}
+		}
+
+		normalized = append(normalized, rec)
+	}
+
+	if defaultCount > 1 {
+		valErrs = append(valErrs, ImportValidationError{
+			Index:   -1,
+			Message: fmt.Sprintf("同一批导入最多只能指定 1 个全局默认提供商（当前有 %d 个 isDefault=true）", defaultCount),
+		})
+	}
+	return normalized, warnings, valErrs
+}
+
+func buildDryRunSummary(
+	normalized []store.LLMProviderRecord,
+	existingByID map[string]store.LLMProviderRecord,
+	existingOrder []string,
+	mode string,
+	warnings []string,
+	runningCount int,
+) LLMImportSummary {
+	created := []string{}
+	updated := []string{}
+	deleted := []string{}
+	if warnings == nil {
+		warnings = []string{}
+	}
+	kept := make(map[string]struct{}, len(normalized))
+	for _, rec := range normalized {
+		kept[rec.ProviderID] = struct{}{}
+		if _, existed := existingByID[rec.ProviderID]; existed {
+			updated = append(updated, rec.ProviderID)
+		} else {
+			created = append(created, rec.ProviderID)
+		}
+	}
+	if mode == "replace" {
+		for _, id := range existingOrder {
+			if _, ok := kept[id]; !ok {
+				deleted = append(deleted, id)
+			}
+		}
+	}
+	return LLMImportSummary{
+		Created:          created,
+		Updated:          updated,
+		Deleted:          deleted,
+		Warnings:         warnings,
+		RunningInstances: runningCount,
+	}
 }
 
 func toExportProvider(rec store.LLMProviderRecord) LLMExportProvider {
@@ -274,20 +415,6 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	var valErrs []ImportValidationError
-	if req.SchemaVersion != 0 && req.SchemaVersion != llmExportSchemaVersion {
-		valErrs = append(valErrs, ImportValidationError{
-			Index:   -1,
-			Message: fmt.Sprintf("不支持的 schemaVersion=%d（当前仅支持 %d）", req.SchemaVersion, llmExportSchemaVersion),
-		})
-	}
-	if len(req.Providers) == 0 {
-		valErrs = append(valErrs, ImportValidationError{
-			Index:   -1,
-			Message: "providers 列表不能为空，至少需要包含 1 个提供商",
-		})
-	}
-
 	existingList, err := h.store.ListLLMProviders(r.Context())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -300,75 +427,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 		existingOrder = append(existingOrder, rec.ProviderID)
 	}
 
-	normalized := make([]store.LLMProviderRecord, 0, len(req.Providers))
-	seenIDs := make(map[string]int, len(req.Providers))
-	defaultCount := 0
-	var warnings []string
-
-	for idx, item := range req.Providers {
-		pid := strings.TrimSpace(item.ProviderID)
-		rec, vErr := validateAndNormalizeProvider(pid, upsertProviderRequest{
-			DisplayName:    item.DisplayName,
-			Protocol:       item.Protocol,
-			BaseURL:        item.BaseURL,
-			APIKey:         item.APIKey,
-			Models:         item.Models,
-			Enabled:        item.Enabled,
-			IsDefault:      item.IsDefault,
-			DefaultModelID: item.DefaultModelID,
-		})
-		if vErr != nil {
-			valErrs = append(valErrs, ImportValidationError{
-				Index:      idx,
-				ProviderID: pid,
-				Message:    vErr.Error(),
-			})
-			continue
-		}
-		if prevIdx, dup := seenIDs[rec.ProviderID]; dup {
-			valErrs = append(valErrs, ImportValidationError{
-				Index:      idx,
-				ProviderID: rec.ProviderID,
-				Message:    fmt.Sprintf("providerId %q 与第 %d 项重复", rec.ProviderID, prevIdx+1),
-			})
-			continue
-		}
-		seenIDs[rec.ProviderID] = idx
-
-		if rec.IsDefault {
-			defaultCount++
-		}
-
-		if rec.APIKey == "" {
-			if mode == "merge" {
-				if prev, existed := existingByID[rec.ProviderID]; existed && prev.APIKey != "" {
-					if !httputil.SameOriginURL(rec.BaseURL, prev.BaseURL) {
-						valErrs = append(valErrs, ImportValidationError{
-							Index:      idx,
-							ProviderID: rec.ProviderID,
-							Message:    "merge 模式下变更 baseUrl 域名时必须重新提供 apiKey",
-						})
-						continue
-					}
-					warnings = append(warnings, fmt.Sprintf("%s：apiKey 为空，合并时将保留当前已存密钥", rec.ProviderID))
-				} else {
-					warnings = append(warnings, fmt.Sprintf("%s：未填写 apiKey（仅适用于无需鉴权的本地/内网网关）", rec.ProviderID))
-				}
-			} else {
-				warnings = append(warnings, fmt.Sprintf("%s：未填写 apiKey（全量替换模式不会继承旧密钥）", rec.ProviderID))
-			}
-		}
-
-		normalized = append(normalized, rec)
-	}
-
-	if defaultCount > 1 {
-		valErrs = append(valErrs, ImportValidationError{
-			Index:   -1,
-			Message: fmt.Sprintf("同一批导入最多只能指定 1 个全局默认提供商（当前有 %d 个 isDefault=true）", defaultCount),
-		})
-	}
-
+	normalized, warnings, valErrs := validateImportBatch(req, mode, existingByID)
 	if len(valErrs) > 0 {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
 			"error":  fmt.Sprintf("导入校验失败，共 %d 处错误", len(valErrs)),
@@ -377,42 +436,16 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if warnings == nil {
-		warnings = []string{}
-	}
 	runningCount := 0
 	if h.manager != nil {
 		runningCount = h.manager.RunningCount()
 	}
 
 	if req.DryRun {
-		created := []string{}
-		updated := []string{}
-		deleted := []string{}
-		for _, rec := range normalized {
-			if _, existed := existingByID[rec.ProviderID]; existed {
-				updated = append(updated, rec.ProviderID)
-			} else {
-				created = append(created, rec.ProviderID)
-			}
-		}
-		if mode == "replace" {
-			for _, id := range existingOrder {
-				if _, kept := seenIDs[id]; !kept {
-					deleted = append(deleted, id)
-				}
-			}
-		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
-			"mode":   mode,
-			"dryRun": true,
-			"summary": LLMImportSummary{
-				Created:          created,
-				Updated:          updated,
-				Deleted:          deleted,
-				Warnings:         warnings,
-				RunningInstances: runningCount,
-			},
+			"mode":    mode,
+			"dryRun":  true,
+			"summary": buildDryRunSummary(normalized, existingByID, existingOrder, mode, warnings, runningCount),
 		})
 		return
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -26,28 +27,10 @@ import (
 
 func main() {
 	cfg := config.Default()
-	flag.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "Public gateway HTTP listen address")
-	flag.StringVar(&cfg.LLMProxyListenAddr, "llm-proxy-listen", cfg.LLMProxyListenAddr, "Internal host LLM proxy listen address")
-	flag.StringVar(&cfg.PublicBaseURL, "public-url", cfg.PublicBaseURL, "Public origin URL advertised to browsers and DSH instances")
-	flag.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Persistent directory for SQLite control-plane DB and tenant /home/dsh volumes")
-	flag.StringVar(&cfg.HostDataDir, "host-data-dir", cfg.HostDataDir, "Optional host path mapped to --data-dir when dsh-cloud runs inside a container via host socket")
-	flag.StringVar(&cfg.ContainerNetwork, "container-network", cfg.ContainerNetwork, "Optional shared container network for sibling tenant containers (direct container DNS instead of loopback -p)")
-	flag.StringVar(&cfg.Driver, "driver", cfg.Driver, "Runtime driver: podman, firecracker, cubesandbox, or local")
-	flag.StringVar(&cfg.ContainerImage, "image", cfg.ContainerImage, "OCI container image running standard dsh --profile web")
-	flag.StringVar(&cfg.CubeSandboxAPIURL, "cube-api-url", cfg.CubeSandboxAPIURL, "CubeSandbox CubeAPI base URL (e.g. http://192.168.110.20:13000)")
-	flag.StringVar(&cfg.CubeSandboxProxyURL, "cube-proxy-url", cfg.CubeSandboxProxyURL, "CubeSandbox CubeProxy base URL (e.g. http://192.168.110.20:18080)")
-	flag.StringVar(&cfg.CubeSandboxTemplateID, "cube-template-id", cfg.CubeSandboxTemplateID, "CubeSandbox template ID for tenant dsh MicroVMs")
-	flag.IntVar(&cfg.MaxRunningInstances, "max-running-instances", cfg.MaxRunningInstances, "Optional global cap on concurrent running/booting tenant instances (0 = unlimited)")
-	flag.StringVar(&cfg.CloudRoot, "cloud-root", cfg.CloudRoot, "Standalone dsh-cloud root containing images/ and guest-plugin/")
-	flag.StringVar(&cfg.DevRepoMount, "dev-repo-mount", cfg.DevRepoMount, "Optional read-only host deepseek-harness repository mount for local development")
-	flag.DurationVar(&cfg.IdleTimeout, "idle-timeout", cfg.IdleTimeout, "Idle duration before scale-to-zero")
-	flag.BoolVar(&cfg.AllowSelfRegistration, "allow-self-registration", cfg.AllowSelfRegistration, "Allow public user self-registration at /auth/register")
-	flag.BoolVar(&cfg.WorkspaceShellEnabled, "workspace-shell", cfg.WorkspaceShellEnabled, "Inject unobtrusive cloud workspace shell into /u/<tenant>/ HTML pages")
-	flag.BoolVar(&cfg.AllowUserLogs, "allow-user-logs", cfg.AllowUserLogs, "Allow end users to inspect their own redacted instance logs")
-	flag.StringVar(&cfg.AdminUsername, "admin-username", cfg.AdminUsername, "Administrator username for /admin/login")
-	flag.StringVar(&cfg.AdminPassword, "admin-password", cfg.AdminPassword, "Administrator password for /admin/login")
-	flag.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "Optional bearer token for headless admin API automation")
-	flag.Parse()
+	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	if err := parseFlags(fs, &cfg, os.Args[1:]); err != nil {
+		os.Exit(2)
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	ephemeralAuthSecret := cfg.AuthSigningSecret == ""
@@ -86,60 +69,10 @@ func main() {
 		logger.Warn("failed to preload managed LLM providers", "error", err)
 	}
 
-	var driver runtime.RuntimeDriver
-	var cubeDriver *cubesandbox.Driver
-	switch effective.Driver {
-	case "podman":
-		driver = runtime.NewPodmanDriver(runtime.PodmanConfig{
-			Binary:           effective.PodmanBinary,
-			Image:            effective.ContainerImage,
-			DataDir:          effective.DataDir,
-			HostDataDir:      effective.HostDataDir,
-			ContainerNetwork: effective.ContainerNetwork,
-			DevRepoMount:     effective.DevRepoMount,
-		})
-	case "firecracker":
-		driver = runtime.NewFirecrackerDriver(runtime.FirecrackerConfig{
-			DataDir:             effective.DataDir,
-			KernelImagePath:     effective.FirecrackerKernelPath,
-			RootfsImagePath:     effective.FirecrackerRootfsPath,
-			JailerBinary:        effective.FirecrackerJailerPath,
-			EnableSnapshotState: effective.FirecrackerEnableSnap,
-		})
-	case "cubesandbox":
-		var cubeErr error
-		cubeDriver, cubeErr = cubesandbox.NewDriver(cubesandbox.Config{
-			APIURL:     effective.CubeSandboxAPIURL,
-			ProxyURL:   effective.CubeSandboxProxyURL,
-			APIKey:     effective.CubeSandboxAPIKey,
-			TemplateID: effective.CubeSandboxTemplateID,
-			Domain:     effective.CubeSandboxDomain,
-			CACertPath: effective.CubeSandboxCACertPath,
-			Timeout:    effective.CubeSandboxTimeout,
-			DataDir:    effective.DataDir,
-			NodeID:     effective.NodeID,
-		})
-		if cubeErr != nil {
-			logger.Error("failed to initialize cubesandbox driver", "error", cubeErr)
-			os.Exit(1)
-		}
-		driver = cubeDriver
-	case "local":
-		cloudRoot := effective.CloudRoot
-		if cloudRoot == "" {
-			if wd, wdErr := os.Getwd(); wdErr == nil {
-				cloudRoot = wd
-			}
-		}
-		repoRoot := effective.DevRepoMount
-		if repoRoot == "" {
-			repoRoot = resolveDefaultRepoRoot(cloudRoot)
-		}
-		driver = runtime.NewLocalProcessDriver(runtime.LocalConfig{
-			DataDir:   effective.DataDir,
-			RepoRoot:  repoRoot,
-			CloudRoot: cloudRoot,
-		})
+	driver, cubeDriver, err := initDriver(effective)
+	if err != nil {
+		logger.Error("failed to initialize runtime driver", "driver", effective.Driver, "error", err)
+		os.Exit(1)
 	}
 
 	manager := orchestrator.NewManager(effective, st, driver, llmProxy, logger)
@@ -177,6 +110,103 @@ func main() {
 	adminHandler := admin.NewHandler(authenticator, st, llmProxy, manager)
 	adminHandler.SetRuntimeConfig(runtimeCfg)
 
+	subscribeRuntimeConfig(runtimeCfg, manager, cubeDriver, proxy, portalHandler, authenticator, llmProxy, logger)
+
+	mux := buildPublicMux(authenticator, adminHandler, portalHandler, proxy)
+	serveAndShutdown(rootCtx, stopSignals, effective, driver.Name(), mux, llmProxy, manager, logger)
+}
+
+func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
+	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "Public gateway HTTP listen address")
+	fs.StringVar(&cfg.LLMProxyListenAddr, "llm-proxy-listen", cfg.LLMProxyListenAddr, "Internal host LLM proxy listen address")
+	fs.StringVar(&cfg.PublicBaseURL, "public-url", cfg.PublicBaseURL, "Public origin URL advertised to browsers and DSH instances")
+	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Persistent directory for SQLite control-plane DB and tenant /home/dsh volumes")
+	fs.StringVar(&cfg.HostDataDir, "host-data-dir", cfg.HostDataDir, "Optional host path mapped to --data-dir when dsh-cloud runs inside a container via host socket")
+	fs.StringVar(&cfg.ContainerNetwork, "container-network", cfg.ContainerNetwork, "Optional shared container network for sibling tenant containers (direct container DNS instead of loopback -p)")
+	fs.StringVar(&cfg.Driver, "driver", cfg.Driver, "Runtime driver: podman, firecracker, cubesandbox, or local")
+	fs.StringVar(&cfg.ContainerImage, "image", cfg.ContainerImage, "OCI container image running standard dsh --profile web")
+	fs.StringVar(&cfg.CubeSandboxAPIURL, "cube-api-url", cfg.CubeSandboxAPIURL, "CubeSandbox CubeAPI base URL (e.g. http://192.168.110.20:13000)")
+	fs.StringVar(&cfg.CubeSandboxProxyURL, "cube-proxy-url", cfg.CubeSandboxProxyURL, "CubeSandbox CubeProxy base URL (e.g. http://192.168.110.20:18080)")
+	fs.StringVar(&cfg.CubeSandboxTemplateID, "cube-template-id", cfg.CubeSandboxTemplateID, "CubeSandbox template ID for tenant dsh MicroVMs")
+	fs.IntVar(&cfg.MaxRunningInstances, "max-running-instances", cfg.MaxRunningInstances, "Optional global cap on concurrent running/booting tenant instances (0 = unlimited)")
+	fs.StringVar(&cfg.CloudRoot, "cloud-root", cfg.CloudRoot, "Standalone dsh-cloud root containing images/ and guest-plugin/")
+	fs.StringVar(&cfg.DevRepoMount, "dev-repo-mount", cfg.DevRepoMount, "Optional read-only host deepseek-harness repository mount for local development")
+	fs.DurationVar(&cfg.IdleTimeout, "idle-timeout", cfg.IdleTimeout, "Idle duration before scale-to-zero")
+	fs.BoolVar(&cfg.AllowSelfRegistration, "allow-self-registration", cfg.AllowSelfRegistration, "Allow public user self-registration at /auth/register")
+	fs.BoolVar(&cfg.WorkspaceShellEnabled, "workspace-shell", cfg.WorkspaceShellEnabled, "Inject unobtrusive cloud workspace shell into /u/<tenant>/ HTML pages")
+	fs.BoolVar(&cfg.AllowUserLogs, "allow-user-logs", cfg.AllowUserLogs, "Allow end users to inspect their own redacted instance logs")
+	fs.StringVar(&cfg.AdminUsername, "admin-username", cfg.AdminUsername, "Administrator username for /admin/login")
+	fs.StringVar(&cfg.AdminPassword, "admin-password", cfg.AdminPassword, "Administrator password for /admin/login")
+	fs.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "Optional bearer token for headless admin API automation")
+	return fs.Parse(args)
+}
+
+func initDriver(cfg config.Config) (runtime.RuntimeDriver, *cubesandbox.Driver, error) {
+	switch cfg.Driver {
+	case "podman":
+		return runtime.NewPodmanDriver(runtime.PodmanConfig{
+			Binary:           cfg.PodmanBinary,
+			Image:            cfg.ContainerImage,
+			DataDir:          cfg.DataDir,
+			HostDataDir:      cfg.HostDataDir,
+			ContainerNetwork: cfg.ContainerNetwork,
+			DevRepoMount:     cfg.DevRepoMount,
+		}), nil, nil
+	case "firecracker":
+		return runtime.NewFirecrackerDriver(runtime.FirecrackerConfig{
+			DataDir:             cfg.DataDir,
+			KernelImagePath:     cfg.FirecrackerKernelPath,
+			RootfsImagePath:     cfg.FirecrackerRootfsPath,
+			JailerBinary:        cfg.FirecrackerJailerPath,
+			EnableSnapshotState: cfg.FirecrackerEnableSnap,
+		}), nil, nil
+	case "cubesandbox":
+		cubeDriver, err := cubesandbox.NewDriver(cubesandbox.Config{
+			APIURL:     cfg.CubeSandboxAPIURL,
+			ProxyURL:   cfg.CubeSandboxProxyURL,
+			APIKey:     cfg.CubeSandboxAPIKey,
+			TemplateID: cfg.CubeSandboxTemplateID,
+			Domain:     cfg.CubeSandboxDomain,
+			CACertPath: cfg.CubeSandboxCACertPath,
+			Timeout:    cfg.CubeSandboxTimeout,
+			DataDir:    cfg.DataDir,
+			NodeID:     cfg.NodeID,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to initialize cubesandbox driver: %w", err)
+		}
+		return cubeDriver, cubeDriver, nil
+	case "local":
+		cloudRoot := cfg.CloudRoot
+		if cloudRoot == "" {
+			if wd, wdErr := os.Getwd(); wdErr == nil {
+				cloudRoot = wd
+			}
+		}
+		repoRoot := cfg.DevRepoMount
+		if repoRoot == "" {
+			repoRoot = resolveDefaultRepoRoot(cloudRoot)
+		}
+		return runtime.NewLocalProcessDriver(runtime.LocalConfig{
+			DataDir:   cfg.DataDir,
+			RepoRoot:  repoRoot,
+			CloudRoot: cloudRoot,
+		}), nil, nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported driver %q", cfg.Driver)
+	}
+}
+
+func subscribeRuntimeConfig(
+	runtimeCfg *config.RuntimeStore,
+	manager *orchestrator.Manager,
+	cubeDriver *cubesandbox.Driver,
+	proxy *gateway.Proxy,
+	portalHandler *portal.Handler,
+	authenticator *auth.Authenticator,
+	llmProxy *llmproxy.Proxy,
+	logger *slog.Logger,
+) {
 	runtimeCfg.Subscribe(func(oldCfg, newCfg config.Config) {
 		manager.UpdateConfig(newCfg)
 		if cubeDriver != nil && oldCfg.CubeSandboxTemplateID != newCfg.CubeSandboxTemplateID {
@@ -194,7 +224,14 @@ func main() {
 		}
 		logger.Info("runtime configuration updated", "file", runtimeCfg.FilePath())
 	})
+}
 
+func buildPublicMux(
+	authenticator *auth.Authenticator,
+	adminHandler *admin.Handler,
+	portalHandler *portal.Handler,
+	proxy *gateway.Proxy,
+) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -206,7 +243,19 @@ func main() {
 	proxy.RegisterAssets(mux)
 	mux.HandleFunc("/u/", proxy.ServeTenant)
 	mux.HandleFunc("/{$}", proxy.ServeRoot)
+	return mux
+}
 
+func serveAndShutdown(
+	rootCtx context.Context,
+	stopSignals context.CancelFunc,
+	cfg config.Config,
+	driverName string,
+	mux http.Handler,
+	llmProxy http.Handler,
+	manager *orchestrator.Manager,
+	logger *slog.Logger,
+) {
 	publicSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           mux,
@@ -219,7 +268,7 @@ func main() {
 	}
 
 	go func() {
-		logger.Info("dsh-cloud LLM egress proxy listening", "addr", effective.LLMProxyListenAddr, "upstream", effective.UpstreamLLMBaseURL)
+		logger.Info("dsh-cloud LLM egress proxy listening", "addr", cfg.LLMProxyListenAddr, "upstream", cfg.UpstreamLLMBaseURL)
 		if err := llmSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("LLM proxy server failed", "error", err)
 			stopSignals()
@@ -227,7 +276,7 @@ func main() {
 	}()
 
 	go func() {
-		logger.Info("dsh-cloud gateway listening", "addr", cfg.ListenAddr, "publicUrl", cfg.PublicBaseURL, "driver", driver.Name(), "dataDir", cfg.DataDir)
+		logger.Info("dsh-cloud gateway listening", "addr", cfg.ListenAddr, "publicUrl", cfg.PublicBaseURL, "driver", driverName, "dataDir", cfg.DataDir)
 		if err := publicSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("public gateway server failed", "error", err)
 			stopSignals()
