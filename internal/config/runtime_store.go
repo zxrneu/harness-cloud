@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +49,105 @@ type DynamicOverrides struct {
 	OIDCJWKSURL           *string `json:"oidcJwksUrl,omitempty"`
 	UpstreamLLMBaseURL    *string `json:"upstreamLlmBaseUrl,omitempty"`
 	MasterDeepSeekAPIKey  *string `json:"masterDeepSeekApiKey,omitempty"`
+}
+
+type overrideFieldKind uint8
+
+const (
+	overrideString overrideFieldKind = iota + 1
+	overrideDuration
+	overrideInt
+	overrideInt64
+	overrideBool
+)
+
+type overrideFieldMeta struct {
+	key       string
+	index     int
+	kind      overrideFieldKind
+	typeLabel string
+}
+
+var (
+	stringPtrType = reflect.TypeOf((*string)(nil))
+	intPtrType    = reflect.TypeOf((*int)(nil))
+	int64PtrType  = reflect.TypeOf((*int64)(nil))
+	boolPtrType   = reflect.TypeOf((*bool)(nil))
+
+	durationOverrideKeys = map[string]bool{
+		"idleTimeout":        true,
+		"idleCheckInterval":  true,
+		"scheduleWakeLead":   true,
+		"scheduleMinAwake":   true,
+		"bootTimeout":        true,
+		"wakeHoldTimeout":    true,
+		"stopGracePeriod":    true,
+		"sessionTtl":         true,
+		"rememberSessionTtl": true,
+	}
+
+	overrideFields     []overrideFieldMeta
+	overrideFieldByKey map[string]overrideFieldMeta
+)
+
+func init() {
+	t := reflect.TypeOf(DynamicOverrides{})
+	overrideFields = make([]overrideFieldMeta, 0, t.NumField())
+	overrideFieldByKey = make(map[string]overrideFieldMeta, t.NumField())
+
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
+			panic(fmt.Sprintf("config: DynamicOverrides field %q must be exported", f.Name))
+		}
+		key, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if key == "" || key == "-" {
+			panic(fmt.Sprintf("config: DynamicOverrides field %q missing json tag", f.Name))
+		}
+		if _, dup := overrideFieldByKey[key]; dup {
+			panic(fmt.Sprintf("config: duplicate DynamicOverrides json key %q", key))
+		}
+
+		var kind overrideFieldKind
+		var label string
+		switch f.Type {
+		case stringPtrType:
+			if durationOverrideKeys[key] {
+				kind = overrideDuration
+				label = "a duration string"
+			} else {
+				kind = overrideString
+				label = "a string"
+			}
+		case intPtrType:
+			kind = overrideInt
+			label = "an integer"
+		case int64PtrType:
+			kind = overrideInt64
+			label = "an integer"
+		case boolPtrType:
+			kind = overrideBool
+			label = "a boolean"
+		default:
+			panic(fmt.Sprintf("config: DynamicOverrides field %q has unsupported type %s", f.Name, f.Type))
+		}
+
+		meta := overrideFieldMeta{
+			key:       key,
+			index:     i,
+			kind:      kind,
+			typeLabel: label,
+		}
+		overrideFields = append(overrideFields, meta)
+		overrideFieldByKey[key] = meta
+	}
+
+	for key := range durationOverrideKeys {
+		meta, ok := overrideFieldByKey[key]
+		if !ok || meta.kind != overrideDuration {
+			panic(fmt.Sprintf("config: durationOverrideKeys entry %q does not match a *string field on DynamicOverrides", key))
+		}
+	}
 }
 
 // RuntimeSnapshot captures the immutable startup baseline, active overrides, effective config, and file metadata.
@@ -263,75 +364,42 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 	norm := overrides.Clone()
 	merged := base
 
-	if norm.IdleTimeout != nil {
-		d, s, err := parsePositiveDuration("idleTimeout", *norm.IdleTimeout, time.Second)
-		if err != nil {
-			return DynamicOverrides{}, Config{}, err
-		}
-		*norm.IdleTimeout = s
-		merged.IdleTimeout = d
+	durationSpecs := []struct {
+		name string
+		min  time.Duration
+		src  *string
+		dst  *time.Duration
+	}{
+		{"idleTimeout", time.Second, norm.IdleTimeout, &merged.IdleTimeout},
+		{"idleCheckInterval", time.Second, norm.IdleCheckInterval, &merged.IdleCheckInterval},
+		{"scheduleWakeLead", time.Second, norm.ScheduleWakeLead, &merged.ScheduleWakeLead},
+		{"scheduleMinAwake", time.Second, norm.ScheduleMinAwake, &merged.ScheduleMinAwake},
+		{"bootTimeout", time.Second, norm.BootTimeout, &merged.BootTimeout},
+		{"wakeHoldTimeout", time.Second, norm.WakeHoldTimeout, &merged.WakeHoldTimeout},
+		{"stopGracePeriod", time.Second, norm.StopGracePeriod, &merged.StopGracePeriod},
+		{"sessionTtl", 5 * time.Minute, norm.SessionTTL, &merged.SessionTTL},
+		{"rememberSessionTtl", 5 * time.Minute, norm.RememberSessionTTL, &merged.RememberSessionTTL},
 	}
-	if norm.IdleCheckInterval != nil {
-		d, s, err := parsePositiveDuration("idleCheckInterval", *norm.IdleCheckInterval, time.Second)
+	for _, spec := range durationSpecs {
+		if spec.src == nil {
+			continue
+		}
+		d, canonical, err := parsePositiveDuration(spec.name, *spec.src, spec.min)
 		if err != nil {
 			return DynamicOverrides{}, Config{}, err
 		}
-		*norm.IdleCheckInterval = s
-		merged.IdleCheckInterval = d
+		*spec.src = canonical
+		*spec.dst = d
 	}
-	if norm.ScheduleWakeLead != nil {
-		d, s, err := parsePositiveDuration("scheduleWakeLead", *norm.ScheduleWakeLead, time.Second)
-		if err != nil {
-			return DynamicOverrides{}, Config{}, err
-		}
-		*norm.ScheduleWakeLead = s
-		merged.ScheduleWakeLead = d
-	}
-	if norm.ScheduleMinAwake != nil {
-		d, s, err := parsePositiveDuration("scheduleMinAwake", *norm.ScheduleMinAwake, time.Second)
-		if err != nil {
-			return DynamicOverrides{}, Config{}, err
-		}
-		*norm.ScheduleMinAwake = s
-		merged.ScheduleMinAwake = d
-	}
-	if norm.BootTimeout != nil {
-		d, s, err := parsePositiveDuration("bootTimeout", *norm.BootTimeout, time.Second)
-		if err != nil {
-			return DynamicOverrides{}, Config{}, err
-		}
-		*norm.BootTimeout = s
-		merged.BootTimeout = d
-	}
-	if norm.WakeHoldTimeout != nil {
-		d, s, err := parsePositiveDuration("wakeHoldTimeout", *norm.WakeHoldTimeout, time.Second)
-		if err != nil {
-			return DynamicOverrides{}, Config{}, err
-		}
-		*norm.WakeHoldTimeout = s
-		merged.WakeHoldTimeout = d
-	}
-	if norm.StopGracePeriod != nil {
-		d, s, err := parsePositiveDuration("stopGracePeriod", *norm.StopGracePeriod, time.Second)
-		if err != nil {
-			return DynamicOverrides{}, Config{}, err
-		}
-		*norm.StopGracePeriod = s
-		merged.StopGracePeriod = d
+	if merged.RememberSessionTTL < merged.SessionTTL {
+		return DynamicOverrides{}, Config{}, errors.New("rememberSessionTtl must be >= sessionTtl")
 	}
 
-	if norm.DefaultCPUMilli != nil {
-		if *norm.DefaultCPUMilli < 100 || *norm.DefaultCPUMilli > 256000 {
-			return DynamicOverrides{}, Config{}, errors.New("defaultCpuMilli must be between 100 and 256000 (0.1–256 vCPU)")
-		}
-		merged.DefaultCPUMilli = *norm.DefaultCPUMilli
+	if err := applyRange(norm.DefaultCPUMilli, &merged.DefaultCPUMilli, 100, 256000, "defaultCpuMilli must be between 100 and 256000 (0.1–256 vCPU)"); err != nil {
+		return DynamicOverrides{}, Config{}, err
 	}
-	if norm.DefaultMemoryBytes != nil {
-		const minMem = 64 * 1024 * 1024
-		if *norm.DefaultMemoryBytes < minMem {
-			return DynamicOverrides{}, Config{}, errors.New("defaultMemoryBytes must be at least 64 MiB")
-		}
-		merged.DefaultMemoryBytes = *norm.DefaultMemoryBytes
+	if err := applyMin(norm.DefaultMemoryBytes, &merged.DefaultMemoryBytes, 64*1024*1024, "defaultMemoryBytes must be at least 64 MiB"); err != nil {
+		return DynamicOverrides{}, Config{}, err
 	}
 	if norm.NodeMaxOldSpacePercent != nil {
 		pct := *norm.NodeMaxOldSpacePercent
@@ -340,42 +408,21 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		}
 		merged.NodeMaxOldSpacePercent = pct
 	}
-	if norm.DefaultDiskQuotaBytes != nil {
-		if *norm.DefaultDiskQuotaBytes < 0 {
-			return DynamicOverrides{}, Config{}, errors.New("defaultDiskQuotaBytes must be >= 0")
-		}
-		merged.DefaultDiskQuotaBytes = *norm.DefaultDiskQuotaBytes
+	if err := applyMin(norm.DefaultDiskQuotaBytes, &merged.DefaultDiskQuotaBytes, 0, "defaultDiskQuotaBytes must be >= 0"); err != nil {
+		return DynamicOverrides{}, Config{}, err
 	}
-	if norm.DefaultLLMTokenQuota != nil {
-		if *norm.DefaultLLMTokenQuota < 0 {
-			return DynamicOverrides{}, Config{}, errors.New("defaultLlmTokenQuota must be >= 0")
-		}
-		merged.DefaultLLMTokenQuota = *norm.DefaultLLMTokenQuota
+	if err := applyMin(norm.DefaultLLMTokenQuota, &merged.DefaultLLMTokenQuota, 0, "defaultLlmTokenQuota must be >= 0"); err != nil {
+		return DynamicOverrides{}, Config{}, err
 	}
-	if norm.MaxRunningInstances != nil {
-		if *norm.MaxRunningInstances < 0 || *norm.MaxRunningInstances > 10000 {
-			return DynamicOverrides{}, Config{}, errors.New("maxRunningInstances must be between 0 (unlimited) and 10000")
-		}
-		merged.MaxRunningInstances = *norm.MaxRunningInstances
+	if err := applyRange(norm.MaxRunningInstances, &merged.MaxRunningInstances, 0, 10000, "maxRunningInstances must be between 0 (unlimited) and 10000"); err != nil {
+		return DynamicOverrides{}, Config{}, err
 	}
-	if norm.MaxImportArchiveBytes != nil {
-		const minImport = 1 * 1024 * 1024
-		if *norm.MaxImportArchiveBytes < minImport {
-			return DynamicOverrides{}, Config{}, errors.New("maxImportArchiveBytes must be at least 1 MiB")
-		}
-		merged.MaxImportArchiveBytes = *norm.MaxImportArchiveBytes
+	if err := applyMin(norm.MaxImportArchiveBytes, &merged.MaxImportArchiveBytes, 1*1024*1024, "maxImportArchiveBytes must be at least 1 MiB"); err != nil {
+		return DynamicOverrides{}, Config{}, err
 	}
 
-	if norm.OutboundHTTPProxy != nil {
-		v := strings.TrimSpace(*norm.OutboundHTTPProxy)
-		if v != "" {
-			u, err := url.Parse(v)
-			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") {
-				return DynamicOverrides{}, Config{}, fmt.Errorf("outboundHttpProxy must be empty or a valid http/https/socks5 URL")
-			}
-		}
-		*norm.OutboundHTTPProxy = v
-		merged.OutboundHTTPProxy = v
+	if err := applyURL(norm.OutboundHTTPProxy, &merged.OutboundHTTPProxy, true, false, []string{"http", "https", "socks5", "socks5h"}, "outboundHttpProxy must be empty or a valid http/https/socks5 URL"); err != nil {
+		return DynamicOverrides{}, Config{}, err
 	}
 	if norm.ContainerImage != nil {
 		v := strings.TrimSpace(*norm.ContainerImage)
@@ -405,34 +452,10 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		merged.LLMProxyContainerHost = v
 	}
 
-	if norm.AllowSelfRegistration != nil {
-		merged.AllowSelfRegistration = *norm.AllowSelfRegistration
-	}
-	if norm.WorkspaceShellEnabled != nil {
-		merged.WorkspaceShellEnabled = *norm.WorkspaceShellEnabled
-	}
-	if norm.AllowUserLogs != nil {
-		merged.AllowUserLogs = *norm.AllowUserLogs
-	}
-	if norm.SessionTTL != nil {
-		d, s, err := parsePositiveDuration("sessionTtl", *norm.SessionTTL, 5*time.Minute)
-		if err != nil {
-			return DynamicOverrides{}, Config{}, err
-		}
-		*norm.SessionTTL = s
-		merged.SessionTTL = d
-	}
-	if norm.RememberSessionTTL != nil {
-		d, s, err := parsePositiveDuration("rememberSessionTtl", *norm.RememberSessionTTL, 5*time.Minute)
-		if err != nil {
-			return DynamicOverrides{}, Config{}, err
-		}
-		*norm.RememberSessionTTL = s
-		merged.RememberSessionTTL = d
-	}
-	if merged.RememberSessionTTL < merged.SessionTTL {
-		return DynamicOverrides{}, Config{}, errors.New("rememberSessionTtl must be >= sessionTtl")
-	}
+	applyBool(norm.AllowSelfRegistration, &merged.AllowSelfRegistration)
+	applyBool(norm.WorkspaceShellEnabled, &merged.WorkspaceShellEnabled)
+	applyBool(norm.AllowUserLogs, &merged.AllowUserLogs)
+
 	if norm.OIDCIssuer != nil {
 		v := strings.TrimSpace(*norm.OIDCIssuer)
 		if strings.ContainsAny(v, " \t\r\n") {
@@ -441,25 +464,11 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		*norm.OIDCIssuer = v
 		merged.OIDCIssuer = v
 	}
-	if norm.OIDCJWKSURL != nil {
-		v := strings.TrimSpace(*norm.OIDCJWKSURL)
-		if v != "" {
-			u, err := url.Parse(v)
-			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-				return DynamicOverrides{}, Config{}, errors.New("oidcJwksUrl must be empty or a valid http:// or https:// URL")
-			}
-		}
-		*norm.OIDCJWKSURL = v
-		merged.OIDCJWKSURL = v
+	if err := applyURL(norm.OIDCJWKSURL, &merged.OIDCJWKSURL, true, false, []string{"http", "https"}, "oidcJwksUrl must be empty or a valid http:// or https:// URL"); err != nil {
+		return DynamicOverrides{}, Config{}, err
 	}
-	if norm.UpstreamLLMBaseURL != nil {
-		v := strings.TrimRight(strings.TrimSpace(*norm.UpstreamLLMBaseURL), "/")
-		u, err := url.Parse(v)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-			return DynamicOverrides{}, Config{}, errors.New("upstreamLlmBaseUrl must be a valid http:// or https:// URL")
-		}
-		*norm.UpstreamLLMBaseURL = v
-		merged.UpstreamLLMBaseURL = v
+	if err := applyURL(norm.UpstreamLLMBaseURL, &merged.UpstreamLLMBaseURL, false, true, []string{"http", "https"}, "upstreamLlmBaseUrl must be a valid http:// or https:// URL"); err != nil {
+		return DynamicOverrides{}, Config{}, err
 	}
 	if norm.MasterDeepSeekAPIKey != nil {
 		v := strings.TrimSpace(*norm.MasterDeepSeekAPIKey)
@@ -470,44 +479,69 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 	return norm, merged, nil
 }
 
+func applyRange[T ~int | ~int64](src *T, dst *T, min, max T, errMsg string) error {
+	if src == nil {
+		return nil
+	}
+	if *src < min || *src > max {
+		return errors.New(errMsg)
+	}
+	*dst = *src
+	return nil
+}
+
+func applyMin[T ~int | ~int64](src *T, dst *T, min T, errMsg string) error {
+	if src == nil {
+		return nil
+	}
+	if *src < min {
+		return errors.New(errMsg)
+	}
+	*dst = *src
+	return nil
+}
+
+func applyURL(src *string, dst *string, allowEmpty, trimTrailingSlash bool, schemes []string, errMsg string) error {
+	if src == nil {
+		return nil
+	}
+	v := strings.TrimSpace(*src)
+	if trimTrailingSlash {
+		v = strings.TrimRight(v, "/")
+	}
+	if v != "" || !allowEmpty {
+		u, err := url.Parse(v)
+		if err != nil || u.Host == "" || !slices.Contains(schemes, u.Scheme) {
+			return errors.New(errMsg)
+		}
+	}
+	*src = v
+	*dst = v
+	return nil
+}
+
+func applyBool(src *bool, dst *bool) {
+	if src != nil {
+		*dst = *src
+	}
+}
+
 // OverriddenMap reports which dynamic config keys are currently overridden.
 func (o DynamicOverrides) OverriddenMap() map[string]bool {
-	return map[string]bool{
-		"idleTimeout":           o.IdleTimeout != nil,
-		"idleCheckInterval":     o.IdleCheckInterval != nil,
-		"scheduleWakeLead":      o.ScheduleWakeLead != nil,
-		"scheduleMinAwake":      o.ScheduleMinAwake != nil,
-		"bootTimeout":           o.BootTimeout != nil,
-		"wakeHoldTimeout":       o.WakeHoldTimeout != nil,
-		"stopGracePeriod":       o.StopGracePeriod != nil,
-		"defaultCpuMilli":        o.DefaultCPUMilli != nil,
-		"defaultMemoryBytes":     o.DefaultMemoryBytes != nil,
-		"nodeMaxOldSpacePercent": o.NodeMaxOldSpacePercent != nil,
-		"defaultDiskQuotaBytes":  o.DefaultDiskQuotaBytes != nil,
-		"defaultLlmTokenQuota":   o.DefaultLLMTokenQuota != nil,
-		"maxRunningInstances":    o.MaxRunningInstances != nil,
-		"maxImportArchiveBytes":  o.MaxImportArchiveBytes != nil,
-		"outboundHttpProxy":      o.OutboundHTTPProxy != nil,
-		"containerImage":         o.ContainerImage != nil,
-		"cubeSandboxTemplateId":  o.CubeSandboxTemplateID != nil,
-		"llmProxyContainerHost":  o.LLMProxyContainerHost != nil,
-		"allowSelfRegistration": o.AllowSelfRegistration != nil,
-		"workspaceShellEnabled": o.WorkspaceShellEnabled != nil,
-		"allowUserLogs":         o.AllowUserLogs != nil,
-		"sessionTtl":            o.SessionTTL != nil,
-		"rememberSessionTtl":    o.RememberSessionTTL != nil,
-		"oidcIssuer":            o.OIDCIssuer != nil,
-		"oidcJwksUrl":           o.OIDCJWKSURL != nil,
-		"upstreamLlmBaseUrl":    o.UpstreamLLMBaseURL != nil,
-		"masterDeepSeekApiKey":  o.MasterDeepSeekAPIKey != nil,
+	v := reflect.ValueOf(o)
+	out := make(map[string]bool, len(overrideFields))
+	for _, f := range overrideFields {
+		out[f.key] = !v.Field(f.index).IsNil()
 	}
+	return out
 }
 
 // Count returns how many dynamic fields are currently overridden.
 func (o DynamicOverrides) Count() int {
+	v := reflect.ValueOf(o)
 	n := 0
-	for _, v := range o.OverriddenMap() {
-		if v {
+	for _, f := range overrideFields {
+		if !v.Field(f.index).IsNil() {
 			n++
 		}
 	}
@@ -516,99 +550,86 @@ func (o DynamicOverrides) Count() int {
 
 // Clone returns a deep copy of DynamicOverrides so callers cannot mutate internal pointers.
 func (o DynamicOverrides) Clone() DynamicOverrides {
-	return DynamicOverrides{
-		IdleTimeout:           cloneStrPtr(o.IdleTimeout),
-		IdleCheckInterval:     cloneStrPtr(o.IdleCheckInterval),
-		ScheduleWakeLead:      cloneStrPtr(o.ScheduleWakeLead),
-		ScheduleMinAwake:      cloneStrPtr(o.ScheduleMinAwake),
-		BootTimeout:           cloneStrPtr(o.BootTimeout),
-		WakeHoldTimeout:       cloneStrPtr(o.WakeHoldTimeout),
-		StopGracePeriod:       cloneStrPtr(o.StopGracePeriod),
-		DefaultCPUMilli:        cloneIntPtr(o.DefaultCPUMilli),
-		DefaultMemoryBytes:     cloneInt64Ptr(o.DefaultMemoryBytes),
-		NodeMaxOldSpacePercent: cloneIntPtr(o.NodeMaxOldSpacePercent),
-		DefaultDiskQuotaBytes:  cloneInt64Ptr(o.DefaultDiskQuotaBytes),
-		DefaultLLMTokenQuota:   cloneInt64Ptr(o.DefaultLLMTokenQuota),
-		MaxRunningInstances:    cloneIntPtr(o.MaxRunningInstances),
-		MaxImportArchiveBytes:  cloneInt64Ptr(o.MaxImportArchiveBytes),
-		OutboundHTTPProxy:      cloneStrPtr(o.OutboundHTTPProxy),
-		ContainerImage:         cloneStrPtr(o.ContainerImage),
-		CubeSandboxTemplateID:  cloneStrPtr(o.CubeSandboxTemplateID),
-		LLMProxyContainerHost:  cloneStrPtr(o.LLMProxyContainerHost),
-		AllowSelfRegistration: cloneBoolPtr(o.AllowSelfRegistration),
-		WorkspaceShellEnabled: cloneBoolPtr(o.WorkspaceShellEnabled),
-		AllowUserLogs:         cloneBoolPtr(o.AllowUserLogs),
-		SessionTTL:            cloneStrPtr(o.SessionTTL),
-		RememberSessionTTL:    cloneStrPtr(o.RememberSessionTTL),
-		OIDCIssuer:            cloneStrPtr(o.OIDCIssuer),
-		OIDCJWKSURL:           cloneStrPtr(o.OIDCJWKSURL),
-		UpstreamLLMBaseURL:    cloneStrPtr(o.UpstreamLLMBaseURL),
-		MasterDeepSeekAPIKey:  cloneStrPtr(o.MasterDeepSeekAPIKey),
+	src := reflect.ValueOf(o)
+	var out DynamicOverrides
+	dst := reflect.ValueOf(&out).Elem()
+	for _, f := range overrideFields {
+		sf := src.Field(f.index)
+		if sf.IsNil() {
+			continue
+		}
+		df := dst.Field(f.index)
+		switch f.kind {
+		case overrideString, overrideDuration:
+			df.Set(reflect.ValueOf(clonePtr(sf.Interface().(*string))))
+		case overrideInt:
+			df.Set(reflect.ValueOf(clonePtr(sf.Interface().(*int))))
+		case overrideInt64:
+			df.Set(reflect.ValueOf(clonePtr(sf.Interface().(*int64))))
+		case overrideBool:
+			df.Set(reflect.ValueOf(clonePtr(sf.Interface().(*bool))))
+		}
 	}
+	return out
 }
 
 // ClearField clears one named override field back to nil (inherit startup default).
 // Returns false if the field name is unknown.
 func (o *DynamicOverrides) ClearField(name string) bool {
-	switch name {
-	case "idleTimeout":
-		o.IdleTimeout = nil
-	case "idleCheckInterval":
-		o.IdleCheckInterval = nil
-	case "scheduleWakeLead":
-		o.ScheduleWakeLead = nil
-	case "scheduleMinAwake":
-		o.ScheduleMinAwake = nil
-	case "bootTimeout":
-		o.BootTimeout = nil
-	case "wakeHoldTimeout":
-		o.WakeHoldTimeout = nil
-	case "stopGracePeriod":
-		o.StopGracePeriod = nil
-	case "defaultCpuMilli":
-		o.DefaultCPUMilli = nil
-	case "defaultMemoryBytes":
-		o.DefaultMemoryBytes = nil
-	case "nodeMaxOldSpacePercent":
-		o.NodeMaxOldSpacePercent = nil
-	case "defaultDiskQuotaBytes":
-		o.DefaultDiskQuotaBytes = nil
-	case "defaultLlmTokenQuota":
-		o.DefaultLLMTokenQuota = nil
-	case "maxRunningInstances":
-		o.MaxRunningInstances = nil
-	case "maxImportArchiveBytes":
-		o.MaxImportArchiveBytes = nil
-	case "outboundHttpProxy":
-		o.OutboundHTTPProxy = nil
-	case "containerImage":
-		o.ContainerImage = nil
-	case "cubeSandboxTemplateId":
-		o.CubeSandboxTemplateID = nil
-	case "llmProxyContainerHost":
-		o.LLMProxyContainerHost = nil
-	case "allowSelfRegistration":
-		o.AllowSelfRegistration = nil
-	case "workspaceShellEnabled":
-		o.WorkspaceShellEnabled = nil
-	case "allowUserLogs":
-		o.AllowUserLogs = nil
-	case "sessionTtl":
-		o.SessionTTL = nil
-	case "rememberSessionTtl":
-		o.RememberSessionTTL = nil
-	case "oidcIssuer":
-		o.OIDCIssuer = nil
-	case "oidcJwksUrl":
-		o.OIDCJWKSURL = nil
-	case "upstreamLlmBaseUrl":
-		o.UpstreamLLMBaseURL = nil
-	case "masterDeepSeekApiKey":
-		o.MasterDeepSeekAPIKey = nil
-	default:
+	if o == nil {
 		return false
 	}
+	meta, ok := overrideFieldByKey[name]
+	if !ok {
+		return false
+	}
+	field := reflect.ValueOf(o).Elem().Field(meta.index)
+	field.Set(reflect.Zero(field.Type()))
 	return true
+}
+
+// SetFieldJSON decodes a single JSON value into the named dynamic override field.
+// A JSON null value clears the override back to nil (inheriting the startup baseline).
+func (o *DynamicOverrides) SetFieldJSON(name string, raw []byte) error {
+	if o == nil {
+		return errors.New("dynamic overrides target is nil")
+	}
+	meta, ok := overrideFieldByKey[name]
+	if !ok {
+		return fmt.Errorf("unknown dynamic config field %q", name)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	field := reflect.ValueOf(o).Elem().Field(meta.index)
+	if bytes.Equal(trimmed, []byte("null")) {
+		field.Set(reflect.Zero(field.Type()))
+		return nil
+	}
+
+	var ptr any
+	var err error
+	switch meta.kind {
+	case overrideString, overrideDuration:
+		ptr, err = unmarshalOverridePtr[string](trimmed, meta.key, meta.typeLabel)
+	case overrideInt:
+		ptr, err = unmarshalOverridePtr[int](trimmed, meta.key, meta.typeLabel)
+	case overrideInt64:
+		ptr, err = unmarshalOverridePtr[int64](trimmed, meta.key, meta.typeLabel)
+	case overrideBool:
+		ptr, err = unmarshalOverridePtr[bool](trimmed, meta.key, meta.typeLabel)
+	}
+	if err != nil {
+		return err
+	}
+	field.Set(reflect.ValueOf(ptr))
+	return nil
+}
+
+func unmarshalOverridePtr[T any](raw []byte, field, label string) (*T, error) {
+	var v T
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, fmt.Errorf("%s must be %s", field, label)
+	}
+	return &v, nil
 }
 
 // FormatDuration returns a compact Go duration string (e.g. "20m", "1h", "15s") for display and JSON output.
@@ -689,31 +710,7 @@ func writeOverridesAtomic(path string, overrides DynamicOverrides) error {
 	return nil
 }
 
-func cloneStrPtr(p *string) *string {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneIntPtr(p *int) *int {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneInt64Ptr(p *int64) *int64 {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneBoolPtr(p *bool) *bool {
+func clonePtr[T any](p *T) *T {
 	if p == nil {
 		return nil
 	}

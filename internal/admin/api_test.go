@@ -1055,3 +1055,123 @@ func TestLLMExportImportRoundTripAndValidation(t *testing.T) {
 		t.Fatalf("unexpected replace response: %+v", repResp)
 	}
 }
+
+func TestAdminConfigPUTNullClearEmptyStringAndTypeErrors(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.AdminUsername = "admin"
+	cfg.AdminPassword = "secret-admin-password"
+	cfg.AdminToken = "adm-secret-token"
+	cfg.OutboundHTTPProxy = "http://baseline-proxy.internal:3128"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	rs, err := config.NewRuntimeStore(cfg)
+	if err != nil {
+		t.Fatalf("NewRuntimeStore: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "admin-cfg.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	lp, _ := llmproxy.New(cfg.UpstreamLLMBaseURL, "", st)
+	mgr := orchestrator.NewManager(cfg, st, nil, lp, nil)
+	authenticator := auth.New(auth.Options{
+		SigningSecret: cfg.AuthSigningSecret,
+		AdminUsername: cfg.AdminUsername,
+		AdminPassword: cfg.AdminPassword,
+		AdminToken:    cfg.AdminToken,
+	})
+
+	mux := http.NewServeMux()
+	h := NewHandler(authenticator, st, lp, mgr)
+	h.SetRuntimeConfig(rs)
+	h.Register(mux)
+
+	doPut := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/cloud-api/v1/admin/config", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer adm-secret-token")
+		req.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Set idleTimeout override, then clear it via JSON null.
+	rec := doPut(`{"overrides":{"idleTimeout":"45m"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("set idleTimeout expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp AdminConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.OverriddenFields["idleTimeout"] || resp.Dynamic.IdleTimeout != "45m" {
+		t.Fatalf("expected idleTimeout overridden to 45m, got overridden=%v val=%q", resp.OverriddenFields["idleTimeout"], resp.Dynamic.IdleTimeout)
+	}
+
+	rec = doPut(`{"overrides":{"idleTimeout":null}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("null-clear idleTimeout expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp = AdminConfigResponse{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode null-clear response: %v", err)
+	}
+	if resp.OverriddenFields["idleTimeout"] || resp.Dynamic.IdleTimeout != resp.Defaults.IdleTimeout {
+		t.Fatalf("expected idleTimeout cleared to default %q, got overridden=%v val=%q", resp.Defaults.IdleTimeout, resp.OverriddenFields["idleTimeout"], resp.Dynamic.IdleTimeout)
+	}
+
+	// 2. Empty string "" overrides baseline (overridden=true), while null reverts to baseline (overridden=false).
+	rec = doPut(`{"overrides":{"outboundHttpProxy":""}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty outboundHttpProxy expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp = AdminConfigResponse{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode empty-string response: %v", err)
+	}
+	if !resp.OverriddenFields["outboundHttpProxy"] || resp.Dynamic.OutboundHTTPProxy != "" {
+		t.Fatalf("expected outboundHttpProxy overridden to empty string, got overridden=%v val=%q", resp.OverriddenFields["outboundHttpProxy"], resp.Dynamic.OutboundHTTPProxy)
+	}
+
+	rec = doPut(`{"overrides":{"outboundHttpProxy":null}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("null-clear outboundHttpProxy expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp = AdminConfigResponse{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode null-clear proxy response: %v", err)
+	}
+	if resp.OverriddenFields["outboundHttpProxy"] || resp.Dynamic.OutboundHTTPProxy != cfg.OutboundHTTPProxy {
+		t.Fatalf("expected outboundHttpProxy reverted to baseline %q, got overridden=%v val=%q", cfg.OutboundHTTPProxy, resp.OverriddenFields["outboundHttpProxy"], resp.Dynamic.OutboundHTTPProxy)
+	}
+
+	// 3. Unknown field with null and with value both return 400.
+	rec = doPut(`{"overrides":{"unknownField":null}}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `unknown dynamic config field "unknownField"`) {
+		t.Fatalf("unknownField null expected 400, got %d: %q", rec.Code, rec.Body.String())
+	}
+
+	// 4. Type mismatch payloads return exact error strings.
+	typeCases := []struct {
+		payload string
+		wantErr string
+	}{
+		{`{"overrides":{"idleTimeout":123}}`, "idleTimeout must be a duration string"},
+		{`{"overrides":{"defaultCpuMilli":1.5}}`, "defaultCpuMilli must be an integer"},
+		{`{"overrides":{"allowUserLogs":"true"}}`, "allowUserLogs must be a boolean"},
+		{`{"overrides":{"containerImage":123}}`, "containerImage must be a string"},
+	}
+	for _, tc := range typeCases {
+		rec = doPut(tc.payload)
+		if rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != tc.wantErr {
+			t.Fatalf("PUT %s: got status=%d body=%q, want 400 %q", tc.payload, rec.Code, strings.TrimSpace(rec.Body.String()), tc.wantErr)
+		}
+	}
+}
+

@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -147,14 +146,7 @@ func (h *Handler) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request
 		next := cur.Overrides.Clone()
 		newKeySupplied := false
 		for key, raw := range req.Overrides {
-			trimmed := bytes.TrimSpace(raw)
-			if bytes.Equal(trimmed, []byte("null")) {
-				if !next.ClearField(key) {
-					return config.DynamicOverrides{}, fmt.Errorf("unknown dynamic config field %q", key)
-				}
-				continue
-			}
-			if err := applyRawOverride(&next, key, trimmed); err != nil {
+			if err := next.SetFieldJSON(key, raw); err != nil {
 				return config.DynamicOverrides{}, err
 			}
 			if key == "masterDeepSeekApiKey" && next.MasterDeepSeekAPIKey != nil && strings.TrimSpace(*next.MasterDeepSeekAPIKey) != "" {
@@ -404,174 +396,4 @@ func diffContainerFields(oldCfg, newCfg config.Config) []string {
 		affected = append(affected, "llmProxyContainerHost")
 	}
 	return affected
-}
-
-func applyRawOverride(dst *config.DynamicOverrides, key string, raw []byte) error {
-	switch key {
-	case "idleTimeout":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("idleTimeout must be a duration string")
-		}
-		dst.IdleTimeout = &v
-	case "idleCheckInterval":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("idleCheckInterval must be a duration string")
-		}
-		dst.IdleCheckInterval = &v
-	case "scheduleWakeLead":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("scheduleWakeLead must be a duration string")
-		}
-		dst.ScheduleWakeLead = &v
-	case "scheduleMinAwake":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("scheduleMinAwake must be a duration string")
-		}
-		dst.ScheduleMinAwake = &v
-	case "bootTimeout":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("bootTimeout must be a duration string")
-		}
-		dst.BootTimeout = &v
-	case "wakeHoldTimeout":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("wakeHoldTimeout must be a duration string")
-		}
-		dst.WakeHoldTimeout = &v
-	case "stopGracePeriod":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("stopGracePeriod must be a duration string")
-		}
-		dst.StopGracePeriod = &v
-	case "defaultCpuMilli":
-		var v int
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("defaultCpuMilli must be an integer")
-		}
-		dst.DefaultCPUMilli = &v
-	case "defaultMemoryBytes":
-		var v int64
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("defaultMemoryBytes must be an integer")
-		}
-		dst.DefaultMemoryBytes = &v
-	case "nodeMaxOldSpacePercent":
-		var v int
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("nodeMaxOldSpacePercent must be an integer")
-		}
-		dst.NodeMaxOldSpacePercent = &v
-	case "defaultDiskQuotaBytes":
-		var v int64
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("defaultDiskQuotaBytes must be an integer")
-		}
-		dst.DefaultDiskQuotaBytes = &v
-	case "defaultLlmTokenQuota":
-		var v int64
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("defaultLlmTokenQuota must be an integer")
-		}
-		dst.DefaultLLMTokenQuota = &v
-	case "maxRunningInstances":
-		var v int
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("maxRunningInstances must be an integer")
-		}
-		dst.MaxRunningInstances = &v
-	case "maxImportArchiveBytes":
-		var v int64
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("maxImportArchiveBytes must be an integer")
-		}
-		dst.MaxImportArchiveBytes = &v
-	case "outboundHttpProxy":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("outboundHttpProxy must be a string")
-		}
-		dst.OutboundHTTPProxy = &v
-	case "containerImage":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("containerImage must be a string")
-		}
-		dst.ContainerImage = &v
-	case "cubeSandboxTemplateId":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("cubeSandboxTemplateId must be a string")
-		}
-		dst.CubeSandboxTemplateID = &v
-	case "llmProxyContainerHost":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("llmProxyContainerHost must be a string")
-		}
-		dst.LLMProxyContainerHost = &v
-	case "allowSelfRegistration":
-		var v bool
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("allowSelfRegistration must be a boolean")
-		}
-		dst.AllowSelfRegistration = &v
-	case "workspaceShellEnabled":
-		var v bool
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("workspaceShellEnabled must be a boolean")
-		}
-		dst.WorkspaceShellEnabled = &v
-	case "allowUserLogs":
-		var v bool
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("allowUserLogs must be a boolean")
-		}
-		dst.AllowUserLogs = &v
-	case "sessionTtl":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("sessionTtl must be a duration string")
-		}
-		dst.SessionTTL = &v
-	case "rememberSessionTtl":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("rememberSessionTtl must be a duration string")
-		}
-		dst.RememberSessionTTL = &v
-	case "oidcIssuer":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("oidcIssuer must be a string")
-		}
-		dst.OIDCIssuer = &v
-	case "oidcJwksUrl":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("oidcJwksUrl must be a string")
-		}
-		dst.OIDCJWKSURL = &v
-	case "upstreamLlmBaseUrl":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("upstreamLlmBaseUrl must be a string")
-		}
-		dst.UpstreamLLMBaseURL = &v
-	case "masterDeepSeekApiKey":
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("masterDeepSeekApiKey must be a string")
-		}
-		dst.MasterDeepSeekAPIKey = &v
-	default:
-		return fmt.Errorf("unknown dynamic config field %q", key)
-	}
-	return nil
 }
