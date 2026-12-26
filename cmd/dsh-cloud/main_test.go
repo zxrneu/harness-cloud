@@ -494,6 +494,7 @@ func TestCombinedPublicMuxRoutingAndStatusMatrix(t *testing.T) {
 		{http.MethodGet, "/cloud-api/v1/admin/config/reload"},
 		{http.MethodDelete, "/auth/login"},
 		{http.MethodPost, "/account"},
+		{http.MethodPost, "/account/assets/account.js"},
 		{http.MethodPost, "/admin"},
 		{http.MethodPost, "/admin/"},
 		{http.MethodDelete, "/admin/logout"},
@@ -508,10 +509,22 @@ func TestCombinedPublicMuxRoutingAndStatusMatrix(t *testing.T) {
 	}
 
 	// 3. Cross-package assets & trap invariants on the combined mux.
-	for _, assetPath := range []string{"/cloud-assets/workspace-shell.js", "/auth/assets/auth.css", "/admin/assets/app.js"} {
+	for _, assetPath := range []string{
+		"/cloud-assets/workspace-shell.js",
+		"/auth/assets/auth.css",
+		"/admin/assets/app.js",
+		"/admin/assets/css/tokens.css",
+		"/account/assets/account.css",
+		"/account/assets/cloud-common.js",
+		"/account/assets/account.js",
+		"/account/assets/account-backup.js",
+	} {
 		if rec := do(http.MethodGet, assetPath, nil, nil); rec.Code != http.StatusOK || rec.Body.Len() == 0 {
 			t.Fatalf("GET %s: got %d len=%d", assetPath, rec.Code, rec.Body.Len())
 		}
+	}
+	if rec := do(http.MethodGet, "/account/assets/secret.txt", nil, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /account/assets/secret.txt: got %d, want 404", rec.Code)
 	}
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		rec := do(method, "/admin/logout", nil, nil)

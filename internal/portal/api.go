@@ -104,10 +104,12 @@ func methodNotAllowed(allow string) http.HandlerFunc {
 	}
 }
 
-// Register mounts /account and all /cloud-api/v1/me/* routes on mux.
+// Register mounts /account, /account/assets/*, and all /cloud-api/v1/me/* routes on mux.
 func (h *Handler) Register(mux *http.ServeMux) {
 	// Account workbench UI (redirects to /auth/login on missing/expired session; GET also matches HEAD).
 	mux.HandleFunc("GET /account", h.handleAccountPage)
+	// Public static CSS/JS assets for the /account UI (no session cookie required, matching /auth/assets/ and /admin/assets/).
+	mux.HandleFunc("GET /account/assets/{name}", h.handleAccountAsset)
 
 	// Self-service account & session management (sliding renewal; permitted while MustChangePassword=true).
 	mux.HandleFunc("GET /cloud-api/v1/me/profile", h.withUser(authOpts{renew: true}, h.handleGetProfile))

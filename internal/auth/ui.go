@@ -6,10 +6,22 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/webassets"
 )
 
 //go:embed assets/login.html assets/register.html assets/logout.html assets/auth.css
 var authAssets embed.FS
+
+var authStylesheet []byte
+
+func init() {
+	raw, err := authAssets.ReadFile("assets/auth.css")
+	if err != nil {
+		panic("auth: missing embedded assets/auth.css: " + err.Error())
+	}
+	authStylesheet = webassets.ComposeCSS(webassets.TokensCSS, raw)
+}
 
 func (a *Authenticator) serveLoginPage(w http.ResponseWriter, status int, errMsg, username, nextURL string) {
 	raw, err := authAssets.ReadFile("assets/login.html")
@@ -101,17 +113,15 @@ func (a *Authenticator) HandleAsset(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = strings.TrimPrefix(r.URL.Path, "/auth/assets/")
 	}
-	var assetPath, contentType string
+	var (
+		data        []byte
+		contentType string
+	)
 	switch name {
 	case "auth.css":
-		assetPath = "assets/auth.css"
+		data = authStylesheet
 		contentType = "text/css; charset=utf-8"
 	default:
-		http.NotFound(w, r)
-		return
-	}
-	data, err := authAssets.ReadFile(assetPath)
-	if err != nil {
 		http.NotFound(w, r)
 		return
 	}

@@ -1,10 +1,13 @@
-(function () {
+// Composed into /cloud-assets/workspace-shell.js by internal/gateway/shell_assets.go.
+// Receives private (Common, STYLES, TEMPLATE_HTML) inside an outer IIFE so zero globals
+// leak onto the upstream host page's window/globalThis.
+function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
   'use strict';
 
   if (window.__dshCloudShellMounted) return;
   window.__dshCloudShellMounted = true;
 
-  const THEME_KEY = 'dsh-cloud-color-scheme';
+  const THEME_KEY = Common.THEME_KEY;
   const POS_KEY = 'dsh-cloud-shell-pos-v1';
 
   const currentScript =
@@ -20,885 +23,8 @@
 
   const TENANT_ID = resolveTenantId();
 
-  function safeStorageGet(key) {
-    try { return window.localStorage.getItem(key); } catch (_) { return null; }
-  }
-
-  function safeStorageSet(key, val) {
-    try { window.localStorage.setItem(key, val); } catch (_) {}
-  }
-
-  function safeStorageRemove(key) {
-    try { window.localStorage.removeItem(key); } catch (_) {}
-  }
-
-  function getStoredTheme() {
-    const v = safeStorageGet(THEME_KEY);
-    return v === 'light' || v === 'dark' ? v : 'system';
-  }
-
-  function setStoredTheme(val) {
-    if (val === 'light' || val === 'dark') {
-      safeStorageSet(THEME_KEY, val);
-    } else {
-      safeStorageRemove(THEME_KEY);
-    }
-  }
-
-  function formatBytes(bytes) {
-    const n = Number(bytes || 0);
-    if (!Number.isFinite(n) || n <= 0) return '0 B';
-    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-    let idx = 0;
-    let val = n;
-    while (val >= 1024 && idx < units.length - 1) {
-      val /= 1024;
-      idx++;
-    }
-    return (idx === 0 ? Math.round(val) : val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)) + ' ' + units[idx];
-  }
-
-  function formatDurationSec(totalSec) {
-    const s = Math.max(0, Math.floor(Number(totalSec || 0)));
-    if (s < 60) return s + ' 秒';
-    const mins = Math.floor(s / 60);
-    const remSec = s % 60;
-    if (mins < 60) return remSec > 0 ? mins + ' 分 ' + remSec + ' 秒' : mins + ' 分钟';
-    const hrs = Math.floor(mins / 60);
-    const remMin = mins % 60;
-    if (hrs < 24) return remMin > 0 ? hrs + ' 小时 ' + remMin + ' 分' : hrs + ' 小时';
-    const days = Math.floor(hrs / 24);
-    const remHr = hrs % 24;
-    return remHr > 0 ? days + ' 天 ' + remHr + ' 小时' : days + ' 天';
-  }
-
-  function formatTime(iso) {
-    if (!iso) return '—';
-    try {
-      const d = new Date(iso);
-      if (Number.isNaN(d.getTime())) return iso;
-      return d.toLocaleString();
-    } catch (_) {
-      return iso;
-    }
-  }
-
-  function stateLabel(state) {
-    switch (state) {
-      case 'running': return '运行中';
-      case 'starting': return '启动中';
-      case 'stopping': return '停止中';
-      case 'stopped': return '已休眠';
-      default: return state || '未知';
-    }
-  }
-
-  function driverLabel(driver) {
-    switch (driver) {
-      case 'podman': return 'Podman 容器';
-      case 'cubesandbox': return 'CubeSandbox MicroVM';
-      case 'firecracker': return 'Firecracker MicroVM';
-      case 'local': return '本地进程';
-      default: return driver || '—';
-    }
-  }
-
-  function copyToClipboard(text) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      return navigator.clipboard.writeText(text).catch(function () {
-        return legacyCopy(text);
-      });
-    }
-    return Promise.resolve(legacyCopy(text));
-  }
-
-  function legacyCopy(text) {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.top = '-9999px';
-    document.body.appendChild(ta);
-    ta.select();
-    try { document.execCommand('copy'); } catch (_) {}
-    ta.remove();
-  }
-
-  const STYLES = `
-:host {
-  all: initial;
-  color-scheme: light dark;
-  --bg: light-dark(#ffffff, #14161c);
-  --bg-subtle: light-dark(#f4f5f7, #191c24);
-  --bg-hover: light-dark(#eceef2, #222633);
-  --bg-code: light-dark(#f8f9fb, #0c0e13);
-  --border: light-dark(rgba(15, 23, 42, 0.11), rgba(255, 255, 255, 0.1));
-  --border-strong: light-dark(rgba(15, 23, 42, 0.18), rgba(255, 255, 255, 0.18));
-  --text: light-dark(#111827, #f3f4f6);
-  --text-sec: light-dark(#52525b, #9ca3af);
-  --text-muted: light-dark(#71717a, #6b7280);
-  --accent: light-dark(#2563eb, #5b8af5);
-  --accent-hover: light-dark(#1d4ed8, #7aa2ff);
-  --accent-soft: light-dark(rgba(37, 99, 235, 0.1), rgba(91, 138, 245, 0.16));
-  --ok: light-dark(#16a34a, #34d399);
-  --ok-bg: light-dark(rgba(22, 163, 74, 0.12), rgba(52, 211, 153, 0.14));
-  --warn: light-dark(#d97706, #fbbf24);
-  --warn-bg: light-dark(rgba(217, 119, 6, 0.12), rgba(251, 191, 36, 0.14));
-  --danger: light-dark(#dc2626, #f87171);
-  --danger-bg: light-dark(rgba(220, 38, 38, 0.1), rgba(248, 113, 113, 0.14));
-  --shadow: light-dark(0 10px 30px rgba(15, 23, 42, 0.14), 0 14px 36px rgba(0, 0, 0, 0.55));
-  --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-family: var(--font);
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--text);
-}
-:host([data-theme="dark"]) { color-scheme: dark; }
-:host([data-theme="light"]) { color-scheme: light; }
-
-*, *::before, *::after { box-sizing: border-box; }
-[hidden] { display: none !important; }
-
-.pill-wrap {
-  position: fixed;
-  z-index: 2147483000;
-  user-select: none;
-  touch-action: none;
-  display: flex;
-  align-items: center;
-  transition: left 0.2s cubic-bezier(.2,.8,.2,1), top 0.15s ease;
-}
-.pill-wrap.dragging {
-  transition: none;
-}
-
-.pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 36px;
-  padding: 0 8px 0 11px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--bg) 90%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow);
-  color: var(--text);
-  cursor: grab;
-}
-.pill:active { cursor: grabbing; }
-.pill-main {
-  all: unset;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  cursor: pointer;
-  padding: 3px 2px;
-  border-radius: 999px;
-}
-.pill-main:focus-visible,
-.pill-collapse:focus-visible,
-.btn:focus-visible,
-.tab-btn:focus-visible,
-.icon-btn:focus-visible,
-.theme-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--text-muted);
-  flex-shrink: 0;
-}
-.dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
-.dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-bg); }
-.dot.danger { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-bg); }
-
-.pill-tenant {
-  font-weight: 600;
-  font-size: 12.5px;
-  max-width: 112px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.pill-tag {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  color: var(--text-sec);
-  white-space: nowrap;
-}
-.pill-tag.warn { background: var(--warn-bg); color: var(--warn); }
-.pill-tag.danger { background: var(--danger-bg); color: var(--danger); }
-
-.pill-collapse {
-  all: unset;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  color: var(--text-muted);
-  cursor: pointer;
-  font-size: 13px;
-}
-.pill-collapse:hover { background: var(--bg-hover); color: var(--text); }
-
-.edge-tab {
-  all: unset;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  width: 26px;
-  height: 54px;
-  background: color-mix(in srgb, var(--bg) 92%, transparent);
-  backdrop-filter: blur(10px);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow);
-  cursor: pointer;
-  color: var(--text-sec);
-  transition: width 0.15s ease, color 0.15s ease;
-}
-.edge-tab.right {
-  border-radius: 10px 0 0 10px;
-  border-right: 0;
-}
-.edge-tab.left {
-  border-radius: 0 10px 10px 0;
-  border-left: 0;
-}
-.edge-tab:hover {
-  width: 32px;
-  color: var(--text);
-}
-
-/* Toast Stack */
-.toast-stack {
-  position: fixed;
-  top: 16px;
-  right: 16px;
-  z-index: 2147483050;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-width: min(360px, calc(100vw - 32px));
-  pointer-events: none;
-}
-.toast {
-  pointer-events: auto;
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 11px 13px;
-  border-radius: 10px;
-  background: var(--bg);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow);
-  font-size: 12.5px;
-}
-.toast.warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
-.toast.danger { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
-.toast.ok { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
-.toast-body { flex: 1; min-width: 0; }
-.toast-title { font-weight: 600; margin-bottom: 2px; }
-.toast-desc { color: var(--text-sec); font-size: 12px; }
-.toast-actions { display: flex; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
-.toast-close {
-  all: unset;
-  cursor: pointer;
-  color: var(--text-muted);
-  font-size: 15px;
-  line-height: 1;
-  padding: 2px 4px;
-  border-radius: 4px;
-}
-.toast-close:hover { background: var(--bg-hover); color: var(--text); }
-
-/* Native Modal Dialogs */
-dialog.drawer {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  width: 100vw;
-  max-width: none;
-  height: 100dvh;
-  max-height: none;
-  overflow: hidden;
-  color: var(--text);
-}
-dialog.drawer:modal,
-dialog.wake-dialog:modal {
-  overscroll-behavior: contain;
-}
-dialog.drawer::backdrop,
-dialog.wake-dialog::backdrop {
-  background: rgba(9, 11, 16, 0.52);
-  backdrop-filter: blur(3px);
-  overflow: hidden;
-  overscroll-behavior: contain;
-}
-dialog.drawer[open] {
-  display: flex;
-  justify-content: flex-end;
-}
-.drawer-sheet {
-  width: min(420px, 94vw);
-  height: 100dvh;
-  background: var(--bg);
-  border-left: 1px solid var(--border-strong);
-  box-shadow: var(--shadow);
-  display: flex;
-  flex-direction: column;
-  animation: slideIn 0.18s cubic-bezier(.16, 1, .3, 1);
-}
-@keyframes slideIn {
-  from { transform: translateX(28px); opacity: 0.5; }
-  to { transform: translateX(0); opacity: 1; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .drawer-sheet { animation: none; }
-  .pill-wrap { transition: none; }
-}
-
-.drawer-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--border);
-}
-.drawer-title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-.brand-badge {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-.drawer-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.drawer-sub {
-  font-size: 11.5px;
-  color: var(--text-sec);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.icon-btn {
-  all: unset;
-  width: 28px;
-  height: 28px;
-  border-radius: 6px;
-  display: grid;
-  place-items: center;
-  color: var(--text-sec);
-  cursor: pointer;
-}
-.icon-btn:hover { background: var(--bg-hover); color: var(--text); }
-
-.drawer-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-subtle);
-}
-.tabs {
-  display: inline-flex;
-  gap: 4px;
-  background: var(--bg);
-  padding: 3px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-}
-.tab-btn {
-  all: unset;
-  padding: 4px 10px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-sec);
-  cursor: pointer;
-}
-.tab-btn[aria-selected="true"] {
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.theme-group {
-  display: inline-flex;
-  gap: 2px;
-  background: var(--bg);
-  padding: 2px;
-  border-radius: 7px;
-  border: 1px solid var(--border);
-}
-.theme-btn {
-  all: unset;
-  padding: 3px 7px;
-  border-radius: 5px;
-  font-size: 11px;
-  color: var(--text-sec);
-  cursor: pointer;
-}
-.theme-btn[aria-pressed="true"] {
-  background: var(--bg-hover);
-  color: var(--text);
-  font-weight: 600;
-}
-
-.drawer-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.section {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 12px;
-  background: var(--bg-subtle);
-}
-.section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-.section-title {
-  margin: 0;
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.kv {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  padding: 4.5px 0;
-  font-size: 12.5px;
-  border-bottom: 1px solid var(--border);
-}
-.kv:last-child { border-bottom: 0; }
-.kv-k { color: var(--text-sec); }
-.kv-v { font-weight: 500; text-align: right; word-break: break-word; }
-
-.badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  background: var(--bg);
-  border: 1px solid var(--border-strong);
-  color: var(--text-sec);
-}
-.badge.ok { background: var(--ok-bg); border-color: color-mix(in srgb, var(--ok) 35%, transparent); color: var(--ok); }
-.badge.warn { background: var(--warn-bg); border-color: color-mix(in srgb, var(--warn) 35%, transparent); color: var(--warn); }
-.badge.danger { background: var(--danger-bg); border-color: color-mix(in srgb, var(--danger) 35%, transparent); color: var(--danger); }
-
-.chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
-.chip {
-  font-size: 11.5px;
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  color: var(--text-sec);
-}
-.chip.active {
-  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.meter-row {
-  margin-top: 6px;
-}
-.meter-head {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-  margin-bottom: 4px;
-}
-.progress {
-  height: 6px;
-  border-radius: 999px;
-  background: var(--bg-hover);
-  overflow: hidden;
-}
-.progress-bar {
-  height: 100%;
-  background: var(--accent);
-  width: 0%;
-  transition: width 0.25s ease;
-}
-.progress-bar.warn { background: var(--warn); }
-.progress-bar.danger { background: var(--danger); }
-
-.note {
-  margin-top: 8px;
-  padding: 8px 10px;
-  border-radius: 7px;
-  font-size: 12px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text-sec);
-}
-.note.warn { background: var(--warn-bg); border-color: color-mix(in srgb, var(--warn) 35%, transparent); color: var(--warn); }
-.note.danger { background: var(--danger-bg); border-color: color-mix(in srgb, var(--danger) 35%, transparent); color: var(--danger); }
-.note.ok { background: var(--ok-bg); border-color: color-mix(in srgb, var(--ok) 35%, transparent); color: var(--ok); }
-
-.btn-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-}
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 6px 11px;
-  border-radius: 7px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg);
-  color: var(--text);
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  text-decoration: none;
-  transition: background 0.14s ease, opacity 0.14s ease;
-}
-.btn:hover { background: var(--bg-hover); }
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-primary {
-  background: var(--accent);
-  border-color: transparent;
-  color: #ffffff;
-}
-.btn-primary:hover { background: var(--accent-hover); }
-.btn-danger {
-  background: var(--danger-bg);
-  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
-  color: var(--danger);
-}
-.btn-sm { padding: 4px 8px; font-size: 11.5px; }
-
-.select {
-  padding: 4px 7px;
-  border-radius: 6px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg);
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-}
-
-.log-box {
-  margin: 8px 0 0;
-  padding: 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--bg-code);
-  font-family: var(--mono);
-  font-size: 11.5px;
-  line-height: 1.45;
-  white-space: pre-wrap;
-  word-break: break-all;
-  max-height: 300px;
-  overflow: auto;
-  color: var(--text);
-}
-
-.drawer-footer {
-  padding: 12px 16px;
-  border-top: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  background: var(--bg-subtle);
-}
-
-.shortcut-hint {
-  font-size: 11px;
-  color: var(--text-muted);
-  text-align: center;
-}
-kbd {
-  font-family: var(--mono);
-  font-size: 10.5px;
-  padding: 1px 4px;
-  border-radius: 4px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg);
-}
-
-/* Sleep / Wake Modal Dialog */
-dialog.wake-dialog {
-  width: min(440px, 92vw);
-  padding: 0;
-  border: 1px solid var(--border-strong);
-  border-radius: 14px;
-  background: var(--bg);
-  color: var(--text);
-  box-shadow: var(--shadow);
-}
-.wake-inner {
-  padding: 22px 22px 18px;
-}
-.wake-icon {
-  width: 42px;
-  height: 42px;
-  border-radius: 11px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  display: grid;
-  place-items: center;
-  margin-bottom: 12px;
-}
-.wake-title {
-  margin: 0 0 6px;
-  font-size: 16px;
-  font-weight: 600;
-}
-.wake-desc {
-  margin: 0 0 14px;
-  color: var(--text-sec);
-  font-size: 13px;
-}
-.wake-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 14px;
-}
-.wake-links {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 12px;
-}
-.wake-links a, .link-btn {
-  color: var(--accent);
-  text-decoration: none;
-  background: none;
-  border: 0;
-  padding: 0;
-  font: inherit;
-  cursor: pointer;
-}
-.wake-links a:hover, .link-btn:hover { text-decoration: underline; }
-`;
-
   const TEMPLATE = document.createElement('template');
-  TEMPLATE.innerHTML = `
-    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
-
-    <div class="pill-wrap" id="pill-wrap">
-      <div class="pill" id="pill" role="region" aria-label="dsh-cloud 云端工作区控制">
-        <button type="button" class="pill-main" id="pill-open" aria-haspopup="dialog" aria-expanded="false" title="打开云端工作区面板 (Alt+Shift+C)">
-          <span class="dot" id="pill-dot"></span>
-          <span class="pill-tenant" id="pill-tenant"></span>
-          <span class="pill-tag" id="pill-tag" hidden></span>
-        </button>
-        <button type="button" class="pill-collapse" id="pill-collapse" title="收起至屏幕边缘" aria-label="收起悬浮胶囊">›</button>
-      </div>
-      <button type="button" class="edge-tab right" id="edge-tab" hidden title="展开云端工作区控制 (Alt+Shift+C)" aria-label="展开云端工作区控制">
-        <span class="dot" id="edge-dot"></span>
-        <span id="edge-arrow" aria-hidden="true">‹</span>
-      </button>
-    </div>
-
-    <dialog class="drawer" id="drawer" aria-labelledby="drawer-title">
-      <div class="drawer-sheet" id="drawer-sheet">
-        <header class="drawer-header">
-          <div class="drawer-title-wrap">
-            <div class="brand-badge" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
-              </svg>
-            </div>
-            <div style="min-width:0;">
-              <h1 class="drawer-title" id="drawer-title">云端工作区</h1>
-              <div class="drawer-sub">
-                <span id="drawer-tenant"></span>
-                <span class="badge" id="drawer-state-badge">加载中</span>
-              </div>
-            </div>
-          </div>
-          <button type="button" class="icon-btn" id="drawer-close" aria-label="关闭面板" autofocus>✕</button>
-        </header>
-
-        <div class="drawer-toolbar">
-          <div class="tabs" role="tablist" aria-label="控制面板视图">
-            <button type="button" class="tab-btn" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview">概览与控制</button>
-            <button type="button" class="tab-btn" id="tab-logs" role="tab" aria-selected="false" aria-controls="panel-logs">日志与诊断</button>
-          </div>
-          <div class="theme-group" role="group" aria-label="主题切换">
-            <button type="button" class="theme-btn" data-theme="light" aria-pressed="false">浅色</button>
-            <button type="button" class="theme-btn" data-theme="dark" aria-pressed="false">深色</button>
-            <button type="button" class="theme-btn" data-theme="system" aria-pressed="true">系统</button>
-          </div>
-        </div>
-
-        <div class="drawer-body">
-          <div id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
-            <section class="section">
-              <div class="section-head">
-                <h2 class="section-title">运行状态</h2>
-                <button type="button" class="btn btn-sm" id="btn-refresh-status">刷新</button>
-              </div>
-              <div class="kv"><span class="kv-k">运行时驱动</span><span class="kv-v" id="ov-driver">—</span></div>
-              <div class="kv"><span class="kv-k">持续运行</span><span class="kv-v" id="ov-uptime">—</span></div>
-              <div class="kv"><span class="kv-k">空闲自动休眠</span><span class="kv-v" id="ov-idle">—</span></div>
-              <div class="kv"><span class="kv-k">下次定时唤醒</span><span class="kv-v" id="ov-sched">—</span></div>
-              <div class="chips" id="ov-activity" hidden></div>
-              <div class="note danger" id="ov-last-error" hidden></div>
-            </section>
-
-            <section class="section">
-              <div class="section-head">
-                <h2 class="section-title">资源与配额</h2>
-                <button type="button" class="btn btn-sm" id="btn-refresh-disk">刷新磁盘</button>
-              </div>
-              <div class="meter-row">
-                <div class="meter-head"><span>LLM Token 用量</span><span id="ov-tokens">—</span></div>
-                <div class="progress"><div class="progress-bar" id="ov-token-bar"></div></div>
-              </div>
-              <div class="note warn" id="ov-token-hint" hidden></div>
-              <div class="meter-row" style="margin-top:12px;">
-                <div class="meter-head"><span>工作区磁盘空间</span><span id="ov-disk">展开自动统计…</span></div>
-                <div class="progress"><div class="progress-bar" id="ov-disk-bar"></div></div>
-              </div>
-              <div class="note warn" id="ov-disk-hint" hidden></div>
-            </section>
-
-            <section class="section">
-              <div class="section-head">
-                <h2 class="section-title">实例生命周期控制</h2>
-              </div>
-              <div class="btn-row">
-                <button type="button" class="btn btn-primary" id="btn-start">启动</button>
-                <button type="button" class="btn" id="btn-restart">重启</button>
-                <button type="button" class="btn btn-danger" id="btn-stop">停止</button>
-              </div>
-              <div class="note warn" id="force-box" hidden>
-                <div id="force-text">检测到活跃任务，是否强制继续？</div>
-                <div class="btn-row" style="margin-top:8px;">
-                  <button type="button" class="btn btn-sm btn-danger" id="btn-force-confirm">强制执行</button>
-                  <button type="button" class="btn btn-sm" id="btn-force-cancel">取消</button>
-                </div>
-              </div>
-              <div class="note" id="action-msg" hidden></div>
-            </section>
-
-            <div class="shortcut-hint">快捷键 <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd> 可随时开关本面板</div>
-          </div>
-
-          <div id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" hidden>
-            <section class="section">
-              <div class="section-head">
-                <h2 class="section-title">一键诊断摘要</h2>
-                <button type="button" class="btn btn-sm btn-primary" id="btn-copy-diag">复制诊断信息</button>
-              </div>
-              <div class="note" style="margin-top:0;">遇到异常时可复制包含状态、配额、驱动与最近错误的诊断包发给管理员（不含敏感密钥）。</div>
-            </section>
-
-            <section class="section">
-              <div class="section-head">
-                <h2 class="section-title">实例运行日志（已脱敏）</h2>
-                <div style="display:flex;gap:5px;align-items:center;">
-                  <select class="select" id="log-tail" aria-label="日志行数">
-                    <option value="100">100 行</option>
-                    <option value="200" selected>200 行</option>
-                    <option value="500">500 行</option>
-                  </select>
-                  <button type="button" class="btn btn-sm" id="btn-refresh-logs">刷新</button>
-                  <button type="button" class="btn btn-sm" id="btn-download-logs">下载</button>
-                </div>
-              </div>
-              <div class="note" id="log-note" hidden></div>
-              <pre class="log-box" id="log-output">切换到此标签页后自动加载最近日志…</pre>
-            </section>
-          </div>
-        </div>
-
-        <footer class="drawer-footer">
-          <a href="/account" class="btn btn-primary" style="flex:1;">个人工作台与备份恢复</a>
-          <button type="button" class="btn" id="btn-logout">退出登录</button>
-        </footer>
-      </div>
-    </dialog>
-
-    <dialog class="wake-dialog" id="wake-dialog" aria-labelledby="wake-title">
-      <div class="wake-inner">
-        <div class="wake-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-          </svg>
-        </div>
-        <h1 class="wake-title" id="wake-title">工作区已进入省电休眠</h1>
-        <p class="wake-desc" id="wake-desc">当前云端实例因空闲已自动暂停释放资源，你的所有文件、配置与历史对话均已安全保存在持久化数据卷中。</p>
-        <div class="note" id="wake-meta" hidden></div>
-        <div class="note danger" id="wake-err" hidden></div>
-        <div class="wake-actions">
-          <button type="button" class="btn btn-primary" id="btn-wake-now" autofocus>立即唤醒工作区</button>
-          <button type="button" class="btn" id="btn-wake-dismiss">暂不唤醒</button>
-        </div>
-        <div class="wake-links">
-          <a href="/account">前往个人工作台 (/account)</a>
-          <button type="button" class="link-btn" id="btn-wake-logout">退出登录</button>
-        </div>
-      </div>
-    </dialog>
-  `;
+  TEMPLATE.innerHTML = TEMPLATE_HTML;
 
   class DshCloudShell extends HTMLElement {
     constructor() {
@@ -918,20 +44,33 @@ dialog.wake-dialog {
       this.authExpired = false;
       this.dragActive = false;
       this.posState = this.loadPosition();
+      this._cleanups = [];
+      this._rendered = false;
     }
 
     connectedCallback() {
-      this.render();
-      this.applyTheme(getStoredTheme());
-      this.bindEvents();
+      if (!this._rendered) {
+        this.render();
+        this.bindShadowEvents();
+        this._rendered = true;
+      }
+      this.bindGlobalEvents();
       this.applyPosition();
       this.pollStatus(true);
       this.startTickLoop();
     }
 
     disconnectedCallback() {
-      if (this.pollTimer) clearTimeout(this.pollTimer);
-      if (this.tickTimer) clearInterval(this.tickTimer);
+      if (this.pollTimer) {
+        clearTimeout(this.pollTimer);
+        this.pollTimer = null;
+      }
+      if (this.tickTimer) {
+        clearInterval(this.tickTimer);
+        this.tickTimer = null;
+      }
+      this._cleanups.forEach((fn) => fn());
+      this._cleanups = [];
     }
 
     $(id) {
@@ -960,20 +99,18 @@ dialog.wake-dialog {
     }
 
     applyTheme(pref) {
-      const val = pref === 'light' || pref === 'dark' ? pref : 'system';
+      const val = Common.normalizeTheme(pref);
       if (val === 'system') {
         this.removeAttribute('data-theme');
       } else {
         this.setAttribute('data-theme', val);
       }
-      this.shadowRoot.querySelectorAll('.theme-btn').forEach((btn) => {
-        btn.setAttribute('aria-pressed', String(btn.dataset.theme === val));
-      });
+      Common.syncThemeButtons(this.shadowRoot, val);
     }
 
     loadPosition() {
       try {
-        const raw = safeStorageGet(POS_KEY);
+        const raw = Common.safeStorageGet(POS_KEY);
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed && (parsed.side === 'left' || parsed.side === 'right')) {
@@ -989,7 +126,7 @@ dialog.wake-dialog {
     }
 
     savePosition() {
-      safeStorageSet(POS_KEY, JSON.stringify(this.posState));
+      Common.safeStorageSet(POS_KEY, JSON.stringify(this.posState));
     }
 
     applyPosition() {
@@ -1021,7 +158,7 @@ dialog.wake-dialog {
       wrap.style.top = top + 'px';
     }
 
-    bindEvents() {
+    bindShadowEvents() {
       const wrap = this.$('pill-wrap');
       const pill = this.$('pill');
       const openBtn = this.$('pill-open');
@@ -1119,15 +256,6 @@ dialog.wake-dialog {
       this.$('tab-overview').addEventListener('click', () => this.switchTab('overview'));
       this.$('tab-logs').addEventListener('click', () => this.switchTab('logs'));
 
-      // Theme buttons
-      this.shadowRoot.querySelectorAll('.theme-btn').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const next = btn.dataset.theme || 'system';
-          setStoredTheme(next);
-          this.applyTheme(next);
-        });
-      });
-
       // Actions
       this.$('btn-refresh-status').addEventListener('click', () => this.pollStatus(true));
       this.$('btn-refresh-disk').addEventListener('click', () => this.loadDiskUsage(true));
@@ -1157,27 +285,46 @@ dialog.wake-dialog {
         this.dismissedStoppedCycle = true;
       });
       this.$('btn-wake-logout').addEventListener('click', () => this.submitLogout());
+    }
 
-      // Global listeners
-      window.addEventListener('resize', () => this.applyPosition());
-      window.addEventListener('storage', (ev) => {
-        if (ev.key === THEME_KEY) this.applyTheme(getStoredTheme());
+    bindGlobalEvents() {
+      const drawer = this.$('drawer');
+
+      const cleanupTheme = Common.bindThemeSwitcher({
+        key: THEME_KEY,
+        root: this.shadowRoot,
+        onApply: (v) => this.applyTheme(v),
       });
-      document.addEventListener('visibilitychange', () => {
+      this._cleanups.push(cleanupTheme);
+
+      const onResize = () => this.applyPosition();
+      const onVisibility = () => {
         if (!document.hidden && !this.authExpired) {
           this.pollStatus(true);
         }
-      });
-      window.addEventListener('online', () => {
+      };
+      const onOnline = () => {
         if (!this.authExpired) this.pollStatus(true);
-      });
-      window.addEventListener('keydown', (e) => {
+      };
+      const onKeydown = (e) => {
         if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key === 'C' || e.key === 'c')) {
           e.preventDefault();
           if (drawer.open) this.closeDrawer();
           else this.openDrawer();
         }
-      });
+      };
+
+      window.addEventListener('resize', onResize);
+      document.addEventListener('visibilitychange', onVisibility);
+      window.addEventListener('online', onOnline);
+      window.addEventListener('keydown', onKeydown);
+
+      this._cleanups.push(
+        () => window.removeEventListener('resize', onResize),
+        () => document.removeEventListener('visibilitychange', onVisibility),
+        () => window.removeEventListener('online', onOnline),
+        () => window.removeEventListener('keydown', onKeydown)
+      );
     }
 
     openDrawer() {
@@ -1319,15 +466,10 @@ dialog.wake-dialog {
         if (wakeDialog.open) wakeDialog.close();
       }
 
-      // Compute token ratio
-      const used = Number(s.llmTokensUsed || 0);
-      const quota = Number(s.llmTokenQuota || 0);
-      const tokenRatio = quota > 0 ? used / quota : 0;
-
-      // Compute disk ratio if loaded
-      const diskRatio = this.diskData && this.diskData.quotaBytes > 0
-        ? this.diskData.usedBytes / this.diskData.quotaBytes
-        : 0;
+      const tokenQ = Common.computeQuotaState(s.llmTokensUsed, s.llmTokenQuota);
+      const diskQ = this.diskData
+        ? Common.computeQuotaState(this.diskData.usedBytes, this.diskData.quotaBytes)
+        : Common.computeQuotaState(0, 0);
 
       // Pill dot + compact tag
       let dotLevel = 'ok';
@@ -1338,12 +480,12 @@ dialog.wake-dialog {
       } else if (state === 'starting' || state === 'stopping') {
         dotLevel = 'warn';
         tagText = state === 'starting' ? '启动中' : '停止中';
-      } else if (tokenRatio >= 1 || diskRatio >= 1) {
+      } else if (tokenQ.ratio >= 1 || diskQ.ratio >= 1) {
         dotLevel = 'danger';
         tagText = '配额已满';
-      } else if (tokenRatio >= 0.8 || diskRatio >= 0.8) {
+      } else if (tokenQ.ratio >= 0.8 || diskQ.ratio >= 0.8) {
         dotLevel = 'warn';
-        tagText = '额度 ' + Math.round(Math.max(tokenRatio, diskRatio) * 100) + '%';
+        tagText = '额度 ' + Math.round(Math.max(tokenQ.ratio, diskQ.ratio) * 100) + '%';
       } else if (s.activeTasks) {
         dotLevel = 'ok';
         tagText = '任务运行中';
@@ -1351,24 +493,24 @@ dialog.wake-dialog {
       this.updatePillIndicator(dotLevel, tagText);
 
       // Quota alert toasts (once per threshold per session)
-      if (tokenRatio >= 1 && this.seenTokenAlertLevel < 2) {
+      if (tokenQ.level === 'danger' && this.seenTokenAlertLevel < 2) {
         this.seenTokenAlertLevel = 2;
         this.showToast('danger', 'LLM Token 配额已用尽', '平台托管额度已达 100%，请联系管理员调整配额或在 DSH Settings → Models 中配置个人 BYOK 密钥。', {
           label: '查看详情',
           onClick: () => this.openDrawer(),
         });
-      } else if (tokenRatio >= 0.8 && this.seenTokenAlertLevel < 1) {
+      } else if (tokenQ.level === 'warn' && this.seenTokenAlertLevel < 1) {
         this.seenTokenAlertLevel = 1;
-        this.showToast('warn', 'LLM Token 配额接近上限', '当前已使用 ' + Math.round(tokenRatio * 100) + '% 平台额度，请注意合理规划或提前联系管理员扩容。');
+        this.showToast('warn', 'LLM Token 配额接近上限', '当前已使用 ' + tokenQ.pct + '% 平台额度，请注意合理规划或提前联系管理员扩容。');
       }
 
       // Drawer state badge & fields
       const badge = this.$('drawer-state-badge');
-      badge.textContent = stateLabel(state);
+      badge.textContent = Common.stateLabel(state);
       badge.className = 'badge ' + (state === 'running' ? 'ok' : (state === 'starting' || state === 'stopping') ? 'warn' : s.lastError ? 'danger' : '');
 
-      this.$('ov-driver').textContent = driverLabel(s.driver);
-      this.$('ov-sched').textContent = s.nextScheduledAt ? formatTime(s.nextScheduledAt) : '无';
+      this.$('ov-driver').textContent = Common.driverLabel(s.driver);
+      this.$('ov-sched').textContent = s.nextScheduledAt ? Common.formatTime(s.nextScheduledAt) : '无';
       this.renderLiveTimers();
 
       // Activity chips
@@ -1403,18 +545,18 @@ dialog.wake-dialog {
       }
 
       // Tokens
-      this.$('ov-tokens').textContent = quota > 0
-        ? used.toLocaleString() + ' / ' + quota.toLocaleString() + ' (' + Math.round(tokenRatio * 100) + '%)'
-        : used.toLocaleString() + '（无上限）';
+      this.$('ov-tokens').textContent = tokenQ.hasQuota
+        ? tokenQ.used.toLocaleString() + ' / ' + tokenQ.quota.toLocaleString() + ' (' + tokenQ.pct + '%)'
+        : tokenQ.used.toLocaleString() + '（无上限）';
       const tokenBar = this.$('ov-token-bar');
-      tokenBar.style.width = quota > 0 ? Math.min(100, tokenRatio * 100) + '%' : '0%';
-      tokenBar.className = 'progress-bar' + (tokenRatio >= 1 ? ' danger' : tokenRatio >= 0.8 ? ' warn' : '');
+      tokenBar.style.width = tokenQ.barPct + '%';
+      tokenBar.className = 'progress-bar' + (tokenQ.level ? ' ' + tokenQ.level : '');
       const tokenHint = this.$('ov-token-hint');
-      if (tokenRatio >= 1) {
+      if (tokenQ.level === 'danger') {
         tokenHint.className = 'note danger';
         tokenHint.textContent = '平台 LLM Token 额度已达上限，托管模型调用将被限流。可联系管理员扩容，或在 DSH 设置 → Models 中配置个人 BYOK 密钥。';
         tokenHint.hidden = false;
-      } else if (tokenRatio >= 0.8) {
+      } else if (tokenQ.level === 'warn') {
         tokenHint.className = 'note warn';
         tokenHint.textContent = '平台 LLM Token 已使用超过 80%，建议提前向管理员申请扩容。';
         tokenHint.hidden = false;
@@ -1439,42 +581,15 @@ dialog.wake-dialog {
     }
 
     startTickLoop() {
+      if (this.tickTimer) clearInterval(this.tickTimer);
       this.tickTimer = setInterval(() => this.renderLiveTimers(), 1000);
     }
 
     renderLiveTimers() {
-      const s = this.statusData;
-      if (!s) return;
-      const uptimeEl = this.$('ov-uptime');
-      const idleEl = this.$('ov-idle');
-      if (s.state !== 'running') {
-        uptimeEl.textContent = '未运行';
-        idleEl.textContent = s.state === 'stopped' ? '已休眠' : stateLabel(s.state);
-        return;
-      }
-      if (s.startedAt) {
-        const upSec = (Date.now() - new Date(s.startedAt).getTime()) / 1000;
-        uptimeEl.textContent = formatDurationSec(upSec);
-      } else {
-        uptimeEl.textContent = '运行中';
-      }
-      if (s.activeTasks) {
-        idleEl.textContent = '存在活跃任务（暂缓休眠）';
-        return;
-      }
-      const timeoutSec = Number(s.idleTimeoutSeconds || 0);
-      if (timeoutSec > 0 && s.lastTrafficAt) {
-        const lastMs = new Date(s.lastTrafficAt).getTime();
-        let targetMs = lastMs + timeoutSec * 1000;
-        if (s.minAwakeUntil) {
-          const minMs = new Date(s.minAwakeUntil).getTime();
-          if (minMs > targetMs) targetMs = minMs;
-        }
-        const remSec = Math.ceil((targetMs - Date.now()) / 1000);
-        idleEl.textContent = remSec > 0 ? '约 ' + formatDurationSec(remSec) + ' 后休眠' : '即将进入休眠';
-      } else {
-        idleEl.textContent = '按策略回收';
-      }
+      const timers = Common.computeLiveTimers(this.statusData);
+      if (!timers) return;
+      this.$('ov-uptime').textContent = timers.uptimeText;
+      this.$('ov-idle').textContent = timers.idleText;
     }
 
     openWakeOverlay(s) {
@@ -1483,7 +598,7 @@ dialog.wake-dialog {
       const meta = this.$('wake-meta');
       const err = this.$('wake-err');
       if (s.nextScheduledAt) {
-        meta.textContent = '下次定时任务自动唤醒时间：' + formatTime(s.nextScheduledAt);
+        meta.textContent = '下次定时任务自动唤醒时间：' + Common.formatTime(s.nextScheduledAt);
         meta.hidden = false;
       } else {
         meta.hidden = true;
@@ -1512,9 +627,11 @@ dialog.wake-dialog {
         });
         if (!res.ok) {
           const msg = (await res.text()).trim();
-          err.textContent = msg.includes('maximum running instances')
-            ? '当前节点并发工作区已达上限，请稍后再试或联系管理员。'
-            : (msg || '唤醒失败，请稍后重试');
+          err.textContent = Common.formatFriendlyWakeError(msg, {
+            emptyMessage: '唤醒失败，请稍后重试',
+            capacityMessage: '当前节点并发工作区已达上限，请稍后再试或联系管理员。',
+            prefix: '',
+          });
           err.hidden = false;
           btn.disabled = false;
           btn.textContent = '重试唤醒';
@@ -1546,17 +663,15 @@ dialog.wake-dialog {
         }
         const d = await res.json();
         this.diskData = d;
-        const used = Number(d.usedBytes || 0);
-        const quota = Number(d.quotaBytes || 0);
-        const ratio = quota > 0 ? used / quota : 0;
-        diskEl.textContent = quota > 0
-          ? formatBytes(used) + ' / ' + formatBytes(quota) + ' (' + (d.fileCount || 0) + ' 文件)'
-          : formatBytes(used) + ' (' + (d.fileCount || 0) + ' 文件)';
+        const diskQ = Common.computeQuotaState(d.usedBytes, d.quotaBytes);
+        diskEl.textContent = diskQ.hasQuota
+          ? Common.formatBytes(diskQ.used) + ' / ' + Common.formatBytes(diskQ.quota) + ' (' + (d.fileCount || 0) + ' 文件)'
+          : Common.formatBytes(diskQ.used) + ' (' + (d.fileCount || 0) + ' 文件)';
         const bar = this.$('ov-disk-bar');
-        bar.style.width = quota > 0 ? Math.min(100, ratio * 100) + '%' : '0%';
-        bar.className = 'progress-bar' + (ratio >= 1 ? ' danger' : ratio >= 0.8 ? ' warn' : '');
+        bar.style.width = diskQ.barPct + '%';
+        bar.className = 'progress-bar' + (diskQ.level ? ' ' + diskQ.level : '');
         const hint = this.$('ov-disk-hint');
-        if (ratio >= 1) {
+        if (diskQ.level === 'danger') {
           hint.className = 'note danger';
           hint.textContent = '工作区磁盘已达配额上限，请清理冗余文件或联系管理员扩容。';
           hint.hidden = false;
@@ -1564,13 +679,13 @@ dialog.wake-dialog {
             this.seenDiskAlertLevel = 2;
             this.showToast('danger', '工作区磁盘空间已满', '请清理工作区冗余文件或联系管理员扩容。');
           }
-        } else if (ratio >= 0.8) {
+        } else if (diskQ.level === 'warn') {
           hint.className = 'note warn';
           hint.textContent = '工作区磁盘占用已超过 80%。';
           hint.hidden = false;
           if (this.seenDiskAlertLevel < 1) {
             this.seenDiskAlertLevel = 1;
-            this.showToast('warn', '工作区磁盘空间接近上限', '当前磁盘使用率已达 ' + Math.round(ratio * 100) + '%。');
+            this.showToast('warn', '工作区磁盘空间接近上限', '当前磁盘使用率已达 ' + diskQ.pct + '%。');
           }
         } else {
           hint.hidden = true;
@@ -1688,32 +803,18 @@ dialog.wake-dialog {
         this.showToast('warn', '暂无可下载日志', '请先刷新加载实例日志。');
         return;
       }
-      const blob = new Blob([this.lastLogsText], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'dsh-cloud-' + TENANT_ID + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.log';
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const filename = 'dsh-cloud-' + TENANT_ID + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.log';
+      Common.downloadTextFile(filename, this.lastLogsText);
     }
 
     async copyDiagnostics() {
-      const s = this.statusData || {};
-      const d = this.diskData;
-      const lines = [
-        '=== dsh-cloud 用户诊断摘要 ===',
-        '时间: ' + new Date().toISOString(),
-        '租户: ' + TENANT_ID,
-        '页面: ' + window.location.href,
-        '节点 / 驱动: ' + (s.nodeId || '—') + ' / ' + (s.driver || '—'),
-        '实例状态: ' + (s.state || '—'),
-        '活跃任务: ' + (s.activeTasks ? JSON.stringify(s.activity || true) : '无'),
-        'Token 用量: ' + (s.llmTokensUsed || 0) + ' / ' + (s.llmTokenQuota || 0),
-        '磁盘用量: ' + (d ? formatBytes(d.usedBytes) + ' / ' + formatBytes(d.quotaBytes) + ' (' + (d.fileCount || 0) + ' 文件)' : '未统计'),
-        '最近错误: ' + (s.lastError || '无'),
-        '浏览器: ' + navigator.userAgent,
-      ];
-      await copyToClipboard(lines.join('\n'));
+      const text = Common.buildDiagnosticsSummary({
+        tenant: TENANT_ID,
+        status: this.statusData,
+        disk: this.diskData,
+        pageUrl: window.location.href,
+      });
+      await Common.copyToClipboard(text);
       const btn = this.$('btn-copy-diag');
       const prev = btn.textContent;
       btn.textContent = '已复制 ✓';
@@ -1744,4 +845,4 @@ dialog.wake-dialog {
   } else {
     mountShell();
   }
-})();
+}

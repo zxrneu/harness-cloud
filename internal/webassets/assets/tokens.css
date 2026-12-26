@@ -1,0 +1,53 @@
+/* Canonical shared design tokens and color-scheme rules composed into auth.css and admin tokens.css */
+
+:root {
+  color-scheme: light dark;
+
+  /* Refined neutral graphite dark & crisp porcelain light */
+  --bg: light-dark(#fafafa, #0a0b0e);
+  --bg-subtle: light-dark(#f4f4f5, #12141a);
+  --surface: light-dark(#ffffff, #14161c);
+  --surface-raised: light-dark(#f8f9fa, #191c24);
+  --surface-input: light-dark(#ffffff, #0e1015);
+  --surface-hover: light-dark(#f4f4f5, #1c202a);
+
+  --border: light-dark(rgba(15, 23, 42, 0.08), rgba(255, 255, 255, 0.075));
+  --border-strong: light-dark(rgba(15, 23, 42, 0.16), rgba(255, 255, 255, 0.14));
+
+  --text: light-dark(#111827, #f3f4f6);
+  --text-secondary: light-dark(#52525b, #9ca3af);
+  --text-muted: light-dark(#71717a, #6b7280);
+
+  --accent: light-dark(#2563eb, #5b8af5);
+  --accent-solid: light-dark(#18181b, #f3f4f6);
+  --accent-solid-text: light-dark(#ffffff, #0a0b0e);
+  --accent-hover: light-dark(#1d4ed8, #7aa2ff);
+  --accent-soft: light-dark(rgba(37, 99, 235, 0.08), rgba(91, 138, 245, 0.14));
+
+  --ok: light-dark(#16a34a, #34d399);
+  --ok-bg: light-dark(rgba(22, 163, 74, 0.09), rgba(52, 211, 153, 0.12));
+  --ok-border: light-dark(rgba(22, 163, 74, 0.25), rgba(52, 211, 153, 0.28));
+
+  --warn: light-dark(#d97706, #fbbf24);
+  --warn-bg: light-dark(rgba(217, 119, 6, 0.09), rgba(251, 191, 36, 0.12));
+  --warn-border: light-dark(rgba(217, 119, 6, 0.26), rgba(251, 191, 36, 0.32));
+
+  --danger: light-dark(#dc2626, #f87171);
+  --danger-bg: light-dark(rgba(220, 38, 38, 0.08), rgba(248, 113, 113, 0.12));
+  --danger-border: light-dark(rgba(220, 38, 38, 0.25), rgba(248, 113, 113, 0.32));
+
+  --shadow-float: light-dark(0 12px 32px rgba(0, 0, 0, 0.08), 0 16px 44px rgba(0, 0, 0, 0.6));
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}

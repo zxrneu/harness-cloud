@@ -1585,6 +1585,31 @@ func TestAdminStaticAssets(t *testing.T) {
 		assertAsset(name, "text/css; charset=utf-8")
 	}
 
+	// Verify /admin/assets/css/tokens.css composes shared webassets tokens before admin overrides.
+	recTokens := httptest.NewRecorder()
+	mux.ServeHTTP(recTokens, httptest.NewRequest(http.MethodGet, "/admin/assets/css/tokens.css", nil))
+	tokensBody := recTokens.Body.String()
+	for _, want := range []string{
+		"color-scheme: light dark;",
+		"--bg: light-dark(#fafafa, #0a0b0e);",
+		`:root:has(> head > meta[name="color-scheme"][content="dark"])`,
+		`:root:has(> head > meta[name="color-scheme"][content="light"])`,
+		"--accent-border:",
+		"--info:",
+		"--purple:",
+		"--shadow-sm:",
+		"--shadow-float: light-dark(0 12px 32px rgba(0, 0, 0, 0.12), 0 16px 44px rgba(0, 0, 0, 0.65));",
+		"line-height: 1.45;",
+		"dialog.modal-dialog",
+	} {
+		if !strings.Contains(tokensBody, want) {
+			t.Fatalf("GET /admin/assets/css/tokens.css missing %q", want)
+		}
+	}
+	if strings.LastIndex(tokensBody, "rgba(0, 0, 0, 0.12)") <= strings.Index(tokensBody, "rgba(0, 0, 0, 0.08)") {
+		t.Fatal("expected admin --shadow-float override (0.12) to appear after shared baseline (0.08)")
+	}
+
 	// Verify 1-to-1 completeness between embedded JS/CSS files and adminAssetContentTypes allowlist.
 	embeddedCount := 0
 	if err := fs.WalkDir(adminAssets, "assets", func(path string, d fs.DirEntry, err error) error {

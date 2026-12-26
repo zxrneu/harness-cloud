@@ -5,11 +5,23 @@ import (
 	"html"
 	"net/http"
 	"strings"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/webassets"
 )
 
 //go:generate npm --prefix frontend run build
 //go:embed assets/index.html assets/login.html assets/*.js assets/css/*.css
 var adminAssets embed.FS
+
+var adminTokensCSS []byte
+
+func init() {
+	raw, err := adminAssets.ReadFile("assets/css/tokens.css")
+	if err != nil {
+		panic("admin: missing embedded assets/css/tokens.css: " + err.Error())
+	}
+	adminTokensCSS = webassets.ComposeCSS(webassets.TokensCSS, raw)
+}
 
 // adminAssetContentTypes is the explicit allowlist of static assets served under /admin/assets/.
 var adminAssetContentTypes = map[string]string{
@@ -73,10 +85,18 @@ func (h *Handler) handleAdminAsset(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := adminAssets.ReadFile("assets/" + name)
-	if err != nil {
-		http.NotFound(w, r)
-		return
+	var (
+		data []byte
+		err  error
+	)
+	if name == "css/tokens.css" {
+		data = adminTokensCSS
+	} else {
+		data, err = adminAssets.ReadFile("assets/" + name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-cache")

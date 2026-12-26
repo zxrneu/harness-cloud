@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -444,6 +445,7 @@ func TestPortalRoutingMethodMatrixAndReservedSessionPath(t *testing.T) {
 		path   string
 	}{
 		{http.MethodPost, "/account"},
+		{http.MethodPost, "/account/assets/account.js"},
 		{http.MethodDelete, "/cloud-api/v1/me/profile"},
 		{http.MethodGet, "/cloud-api/v1/me/password"},
 		{http.MethodPost, "/cloud-api/v1/me/sessions"},
@@ -746,3 +748,176 @@ func TestPortalMustChangePasswordMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountPageAndStaticAssets(t *testing.T) {
+	mux, h, authenticator, st, _ := setupPortalTestEnv(t, 0)
+	cookie, _ := createPortalUserSession(t, st, authenticator, "alice", false)
+
+	// 1. Authenticated GET /account renders semantic HTML referencing external assets and data-username.
+	recPage := httptest.NewRecorder()
+	reqPage := httptest.NewRequest(http.MethodGet, "/account", nil)
+	reqPage.AddCookie(cookie)
+	mux.ServeHTTP(recPage, reqPage)
+	if recPage.Code != http.StatusOK {
+		t.Fatalf("GET /account: got %d, want 200", recPage.Code)
+	}
+	if got := recPage.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
+		t.Fatalf("GET /account Content-Type=%q", got)
+	}
+	if got := recPage.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("GET /account Cache-Control=%q", got)
+	}
+	pageBody := recPage.Body.String()
+	for _, want := range []string{
+		`data-username="alice"`,
+		"dsh-cloud-color-scheme",
+		"/auth/assets/auth.css",
+		"/account/assets/account.css",
+		"/account/assets/cloud-common.js",
+		"/account/assets/account-backup.js",
+		"/account/assets/account.js",
+	} {
+		if !strings.Contains(pageBody, want) {
+			t.Fatalf("GET /account missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"{{USERNAME}}", "function exportDshHome"} {
+		if strings.Contains(pageBody, forbidden) {
+			t.Fatalf("GET /account unexpectedly contains %q", forbidden)
+		}
+	}
+
+	// 2. All 4 allowlisted assets are publicly served (GET + HEAD) without auth cookie.
+	expectedAssets := []struct {
+		name      string
+		wantCT    string
+		mustMatch []string
+	}{
+		{"account.css", "text/css; charset=utf-8", []string{".acct-shell", ".backup-file-chip"}},
+		{"cloud-common.js", "text/javascript; charset=utf-8", []string{"DshCloudCommon", "Firecracker MicroVM"}},
+		{"account.js", "text/javascript; charset=utf-8", []string{"DshAccountBackup", "DshCloudCommon"}},
+		{"account-backup.js", "text/javascript; charset=utf-8", []string{"initBackupSection", "DshAccountBackup"}},
+	}
+	for _, tc := range expectedAssets {
+		urlPath := "/account/assets/" + tc.name
+
+		recGet := httptest.NewRecorder()
+		mux.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, urlPath, nil))
+		if recGet.Code != http.StatusOK {
+			t.Fatalf("GET %s: got %d, want 200", urlPath, recGet.Code)
+		}
+		if got := recGet.Header().Get("Content-Type"); got != tc.wantCT {
+			t.Fatalf("GET %s Content-Type=%q, want %q", urlPath, got, tc.wantCT)
+		}
+		if got := recGet.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Fatalf("GET %s Cache-Control=%q, want no-cache", urlPath, got)
+		}
+		if got := recGet.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("GET %s X-Content-Type-Options=%q, want nosniff", urlPath, got)
+		}
+		if recGet.Body.Len() == 0 {
+			t.Fatalf("GET %s: expected non-empty body", urlPath)
+		}
+		for _, marker := range tc.mustMatch {
+			if !strings.Contains(recGet.Body.String(), marker) {
+				t.Fatalf("GET %s missing marker %q", urlPath, marker)
+			}
+		}
+
+		recHead := httptest.NewRecorder()
+		mux.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, urlPath, nil))
+		if recHead.Code != http.StatusOK {
+			t.Fatalf("HEAD %s: got %d, want 200", urlPath, recHead.Code)
+		}
+		if got := recHead.Header().Get("Content-Type"); got != tc.wantCT {
+			t.Fatalf("HEAD %s Content-Type=%q, want %q", urlPath, got, tc.wantCT)
+		}
+		if got := recHead.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Fatalf("HEAD %s Cache-Control=%q, want no-cache", urlPath, got)
+		}
+		if got := recHead.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("HEAD %s X-Content-Type-Options=%q, want nosniff", urlPath, got)
+		}
+		if recHead.Body.Len() != 0 {
+			t.Fatalf("HEAD %s: expected empty body, got %d bytes", urlPath, recHead.Body.Len())
+		}
+	}
+
+	// 3. 1-to-1 embedded asset completeness check.
+	if err := fs.WalkDir(accountAssets, "assets", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if !strings.HasSuffix(path, ".css") && !strings.HasSuffix(path, ".js") {
+			return nil
+		}
+		rel := strings.TrimPrefix(path, "assets/")
+		if _, ok := accountStaticAssets[rel]; !ok {
+			t.Errorf("embedded asset %q is missing from accountStaticAssets allowlist", rel)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("fs.WalkDir(accountAssets): %v", err)
+	}
+	for name, spec := range accountStaticAssets {
+		if len(spec.bytes) > 0 {
+			continue
+		}
+		raw, err := accountAssets.ReadFile(spec.embedPath)
+		if err != nil || len(raw) == 0 {
+			t.Errorf("allowlisted asset %q unreadable or empty: err=%v len=%d", name, err, len(raw))
+		}
+	}
+
+	// 4. Disallowed HTTP methods return 405 (via mux and direct handler invocation).
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/account/assets/account.js"},
+		{http.MethodPut, "/account/assets/account.css"},
+		{http.MethodDelete, "/account/assets/cloud-common.js"},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s via mux: got %d, want 405", tc.method, tc.path, rec.Code)
+		}
+	}
+	recDirectPost := httptest.NewRecorder()
+	h.handleAccountAsset(recDirectPost, httptest.NewRequest(http.MethodPost, "/account/assets/account.js", nil))
+	if recDirectPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("direct POST handleAccountAsset: got %d, want 405", recDirectPost.Code)
+	}
+
+	// 5. Unknown, HTML, multi-segment, and encoded traversal paths return 404.
+	for _, badPath := range []string{
+		"/account/assets/",
+		"/account/assets/account.html",
+		"/account/assets/secret.txt",
+		"/account/assets/unknown.js",
+		"/account/assets/a/b",
+		"/account/assets/%2e%2e",
+		"/account/assets/%2e%2e/account_ui.go",
+		"/account/assets/..%2Faccount_ui.go",
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, badPath, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s via mux: got %d, want 404", badPath, rec.Code)
+		}
+	}
+
+	// 6. Unencoded .. triggers Go ServeMux 301 clean-path redirect, while direct handler returns 404.
+	recMuxTraversal := httptest.NewRecorder()
+	mux.ServeHTTP(recMuxTraversal, httptest.NewRequest(http.MethodGet, "/account/assets/../account_ui.go", nil))
+	if recMuxTraversal.Code != http.StatusMovedPermanently {
+		t.Fatalf("GET /account/assets/../account_ui.go via mux: got %d, want 301", recMuxTraversal.Code)
+	}
+	recDirectTraversal := httptest.NewRecorder()
+	h.handleAccountAsset(recDirectTraversal, httptest.NewRequest(http.MethodGet, "/account/assets/../account_ui.go", nil))
+	if recDirectTraversal.Code != http.StatusNotFound {
+		t.Fatalf("direct handleAccountAsset(/account/assets/../account_ui.go): got %d, want 404", recDirectTraversal.Code)
+	}
+}
+

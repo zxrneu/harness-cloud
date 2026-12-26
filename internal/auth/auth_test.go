@@ -477,6 +477,32 @@ func TestAuthRoutingMethodsCSRFAndErrorFormats(t *testing.T) {
 			if path == "/auth/assets/auth.css" && method == http.MethodHead && rec.Body.Len() != 0 {
 				t.Fatalf("HEAD /auth/assets/auth.css expected empty body, got %d bytes", rec.Body.Len())
 			}
+			if path == "/auth/assets/auth.css" && method == http.MethodGet {
+				if got := rec.Header().Get("Content-Type"); got != "text/css; charset=utf-8" {
+					t.Fatalf("GET /auth/assets/auth.css Content-Type=%q, want text/css; charset=utf-8", got)
+				}
+				if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+					t.Fatalf("GET /auth/assets/auth.css Cache-Control=%q, want no-cache", got)
+				}
+				if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+					t.Fatalf("GET /auth/assets/auth.css X-Content-Type-Options=%q, want nosniff", got)
+				}
+				body := rec.Body.String()
+				for _, want := range []string{
+					"color-scheme: light dark;",
+					"--bg: light-dark(#fafafa, #0a0b0e);",
+					"--shadow-float: light-dark(0 12px 32px rgba(0, 0, 0, 0.08), 0 16px 44px rgba(0, 0, 0, 0.6));",
+					`:root:has(> head > meta[name="color-scheme"][content="dark"])`,
+					".auth-body",
+					".auth-card",
+					".theme-switcher",
+					"dialog.cloud-modal",
+				} {
+					if !strings.Contains(body, want) {
+						t.Fatalf("GET /auth/assets/auth.css missing %q", want)
+					}
+				}
+			}
 		}
 	}
 

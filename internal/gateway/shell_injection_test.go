@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -260,4 +262,169 @@ func TestShellAssetsEdgeCases(t *testing.T) {
 		t.Fatalf("expected script-src 'self' appended when default-src blocks self, got %q", got)
 	}
 }
+
+func TestComposedWorkspaceShellBundle(t *testing.T) {
+	if len(workspaceShellJS) == 0 {
+		t.Fatal("composed workspaceShellJS is empty")
+	}
+	if len(workspaceShellVersion) != 12 {
+		t.Fatalf("expected 12-char hex version, got %q", workspaceShellVersion)
+	}
+	if workspaceShellETag != `"`+workspaceShellVersion+`"` {
+		t.Fatalf("ETag %q does not match version %q", workspaceShellETag, workspaceShellVersion)
+	}
+
+	bundle := string(workspaceShellJS)
+	for _, want := range []string{
+		"(function () {",
+		"const module = { exports: {} };",
+		"initDshCloudShell(__common, __styles, __templateHTML);",
+		":host",
+		".pill-wrap",
+		"dialog.drawer",
+		"dialog.wake-dialog",
+		"toast-stack",
+		"pill-wrap",
+		"wake-dialog",
+		"btn-copy-diag",
+		"dsh-cloud-shell",
+		"__dshCloudShellMounted",
+		"dsh-cloud-color-scheme",
+		"dsh-cloud-shell-pos-v1",
+		"Firecracker MicroVM",
+	} {
+		if !strings.Contains(bundle, want) {
+			t.Errorf("composed workspaceShellJS missing expected marker %q", want)
+		}
+	}
+	for _, forbidden := range []string{"{{TENANT_ID}}", "{{USERNAME}}"} {
+		if strings.Contains(bundle, forbidden) {
+			t.Errorf("composed workspaceShellJS contains unreplaced placeholder %q", forbidden)
+		}
+	}
+
+	// Mutating any of the 4 inputs individually must bust the SHA-256 cache hash.
+	base, err := composeWorkspaceShell([]byte("module.exports = {};"), []byte(":host{}"), []byte("<div/>"), []byte("function initDshCloudShell(){}"))
+	if err != nil {
+		t.Fatalf("composeWorkspaceShell baseline: %v", err)
+	}
+	baseSum := sha256.Sum256(base)
+	variants := []struct {
+		name                             string
+		commonJS, cssRaw, htmlRaw, shell []byte
+	}{
+		{"commonJS", []byte("module.exports = {a:1};"), []byte(":host{}"), []byte("<div/>"), []byte("function initDshCloudShell(){}")},
+		{"cssRaw", []byte("module.exports = {};"), []byte(":host{color:red}"), []byte("<div/>"), []byte("function initDshCloudShell(){}")},
+		{"htmlRaw", []byte("module.exports = {};"), []byte(":host{}"), []byte("<span></span>"), []byte("function initDshCloudShell(){}")},
+		{"shellJS", []byte("module.exports = {};"), []byte(":host{}"), []byte("<div/>"), []byte("function initDshCloudShell(){return 1;}")},
+	}
+	seen := map[[32]byte]string{baseSum: "base"}
+	for _, tc := range variants {
+		out, err := composeWorkspaceShell(tc.commonJS, tc.cssRaw, tc.htmlRaw, tc.shell)
+		if err != nil {
+			t.Fatalf("composeWorkspaceShell(%s): %v", tc.name, err)
+		}
+		sum := sha256.Sum256(out)
+		if prev, dup := seen[sum]; dup {
+			t.Fatalf("variant %s collided with %s", tc.name, prev)
+		}
+		seen[sum] = tc.name
+	}
+}
+
+func TestWorkspaceShellAssetHeadersAndMethods(t *testing.T) {
+	mux := http.NewServeMux()
+	(&Proxy{}).RegisterAssets(mux)
+
+	wantLen := strconv.Itoa(len(workspaceShellJS))
+
+	// Versioned GET -> immutable cache-control.
+	recVer := httptest.NewRecorder()
+	mux.ServeHTTP(recVer, httptest.NewRequest(http.MethodGet, workspaceShellAssetPath+"?v="+workspaceShellVersion, nil))
+	if recVer.Code != http.StatusOK {
+		t.Fatalf("versioned GET: got %d, want 200", recVer.Code)
+	}
+	if got := recVer.Header().Get("Content-Type"); got != "application/javascript; charset=utf-8" {
+		t.Fatalf("Content-Type=%q", got)
+	}
+	if got := recVer.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options=%q", got)
+	}
+	if got := recVer.Header().Get("Cache-Control"); got != "public, max-age=86400" {
+		t.Fatalf("versioned Cache-Control=%q", got)
+	}
+	if got := recVer.Header().Get("ETag"); got != workspaceShellETag {
+		t.Fatalf("ETag=%q, want %q", got, workspaceShellETag)
+	}
+	if got := recVer.Header().Get("Content-Length"); got != wantLen {
+		t.Fatalf("Content-Length=%q, want %q", got, wantLen)
+	}
+
+	// Unversioned or stale ?v= -> no-cache.
+	for _, u := range []string{workspaceShellAssetPath, workspaceShellAssetPath + "?v=stale"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, u, nil))
+		if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-cache" {
+			t.Fatalf("GET %s: code=%d cc=%q", u, rec.Code, rec.Header().Get("Cache-Control"))
+		}
+	}
+
+	// HEAD -> 200 with Content-Length and empty body.
+	recHead := httptest.NewRecorder()
+	mux.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, workspaceShellAssetPath, nil))
+	if recHead.Code != http.StatusOK || recHead.Header().Get("Content-Length") != wantLen || recHead.Body.Len() != 0 {
+		t.Fatalf("HEAD: code=%d cl=%q bodyLen=%d", recHead.Code, recHead.Header().Get("Content-Length"), recHead.Body.Len())
+	}
+
+	// POST -> 405 Method Not Allowed.
+	recPost := httptest.NewRecorder()
+	mux.ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, workspaceShellAssetPath, nil))
+	if recPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST: got %d, want 405", recPost.Code)
+	}
+}
+
+func TestServeWakingPageEmbeddedHTML(t *testing.T) {
+	rec := httptest.NewRecorder()
+	serveWakingPage(rec, "alice")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("serveWakingPage status=%d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
+		t.Fatalf("Content-Type=%q", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control=%q", got)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"/account",
+		"/auth/logout",
+		"dsh-cloud-color-scheme",
+		"正在唤醒",
+		"正在唤醒你的 DeepSeek Harness 工作区",
+		"<code>alice</code>",
+		"var tenant = 'alice';",
+		"var target = '/u/alice/';",
+		"min(480px, 100%)",
+		"border-radius: 50%",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("waking page missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"{{TENANT_ID}}", "%%"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("waking page contains unexpected sequence %q", forbidden)
+		}
+	}
+
+	// Special characters in tenant ID must be HTML-escaped.
+	recEsc := httptest.NewRecorder()
+	serveWakingPage(recEsc, `a<b>"c'`)
+	if !strings.Contains(recEsc.Body.String(), `a&lt;b&gt;&#34;c&#39;`) {
+		t.Fatalf("expected escaped tenant ID in waking page, got: %s", recEsc.Body.String())
+	}
+}
+
 

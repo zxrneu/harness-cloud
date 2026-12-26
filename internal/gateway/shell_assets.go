@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
-	"embed"
+	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"html"
 	"io"
@@ -14,10 +15,18 @@ import (
 	"path"
 	"strconv"
 	"strings"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/webassets"
 )
 
+//go:embed assets/workspace-shell.css
+var workspaceShellCSSRaw []byte
+
+//go:embed assets/workspace-shell.html
+var workspaceShellHTMLRaw []byte
+
 //go:embed assets/workspace-shell.js
-var shellAssetsFS embed.FS
+var workspaceShellJSRaw []byte
 
 var (
 	workspaceShellJS      []byte
@@ -26,14 +35,49 @@ var (
 )
 
 func init() {
-	raw, err := shellAssetsFS.ReadFile("assets/workspace-shell.js")
+	composed, err := composeWorkspaceShell(
+		webassets.CloudCommonJS,
+		workspaceShellCSSRaw,
+		workspaceShellHTMLRaw,
+		workspaceShellJSRaw,
+	)
 	if err != nil {
-		panic("gateway: missing embedded assets/workspace-shell.js: " + err.Error())
+		panic("gateway: compose workspace shell: " + err.Error())
 	}
-	workspaceShellJS = raw
-	sum := sha256.Sum256(raw)
+	workspaceShellJS = composed
+	sum := sha256.Sum256(composed)
 	workspaceShellVersion = hex.EncodeToString(sum[:6])
 	workspaceShellETag = `"` + workspaceShellVersion + `"`
+}
+
+// composeWorkspaceShell wraps shared helpers, Shadow DOM CSS/HTML, and shell logic
+// into a single classic IIFE so the host page receives one CSP-safe script with zero
+// global leaks onto window/globalThis.
+func composeWorkspaceShell(commonJS, cssRaw, htmlRaw, shellJS []byte) ([]byte, error) {
+	cssJSON, err := json.Marshal(string(cssRaw))
+	if err != nil {
+		return nil, err
+	}
+	htmlJSON, err := json.Marshal(string(htmlRaw))
+	if err != nil {
+		return nil, err
+	}
+
+	var buf bytes.Buffer
+	buf.Grow(len(commonJS) + len(cssJSON) + len(htmlJSON) + len(shellJS) + 256)
+	buf.WriteString("(function () {\n'use strict';\n")
+	buf.WriteString("const __common = (function () {\n  const module = { exports: {} };\n  const exports = module.exports;\n")
+	buf.Write(commonJS)
+	buf.WriteString("\n  return module.exports;\n})();\n")
+	buf.WriteString("const __styles = ")
+	buf.Write(cssJSON)
+	buf.WriteString(";\n")
+	buf.WriteString("const __templateHTML = ")
+	buf.Write(htmlJSON)
+	buf.WriteString(";\n")
+	buf.Write(shellJS)
+	buf.WriteString("\ninitDshCloudShell(__common, __styles, __templateHTML);\n})();\n")
+	return buf.Bytes(), nil
 }
 
 const (
