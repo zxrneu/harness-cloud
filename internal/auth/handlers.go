@@ -11,12 +11,25 @@ import (
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
-// Register mounts all public user authentication routes (/auth/login, /auth/register, /auth/logout, /auth/assets/).
+// Register mounts all public user authentication routes (/auth/login, /auth/register, /auth/logout, /auth/assets/{name}).
 func (a *Authenticator) Register(mux *http.ServeMux) {
-	mux.HandleFunc("/auth/login", a.HandleLogin)
-	mux.HandleFunc("/auth/register", a.HandleRegister)
-	mux.HandleFunc("/auth/logout", a.HandleLogout)
-	mux.HandleFunc("/auth/assets/", a.HandleAsset)
+	mux.HandleFunc("GET /auth/login", a.handleLoginPage)
+	mux.HandleFunc("POST /auth/login", a.requireSameOrigin(a.handleLoginSubmit))
+	mux.HandleFunc("GET /auth/register", a.handleRegisterPage)
+	mux.HandleFunc("POST /auth/register", a.requireSameOrigin(a.handleRegisterSubmit))
+	mux.HandleFunc("GET /auth/logout", a.handleLogoutPage)
+	mux.HandleFunc("POST /auth/logout", a.requireSameOrigin(a.handleLogoutSubmit))
+	mux.HandleFunc("GET /auth/assets/{name}", a.HandleAsset)
+}
+
+func (a *Authenticator) requireSameOrigin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if IsCrossSiteRequest(r) {
+			http.Error(w, "cross-site request rejected", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
 }
 
 func wantsJSON(r *http.Request) bool {
@@ -42,282 +55,286 @@ func (a *Authenticator) postLoginRedirect(tenantID, rawNext string, mustChangePa
 func (a *Authenticator) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		nextURL := SanitizeNextURL(r.URL.Query().Get("next"))
-		if principal, err := a.AuthenticateRequestAndRenew(w, r); err == nil {
-			http.Redirect(w, r, a.postLoginRedirect(principal.TenantID, nextURL, principal.MustChangePassword), http.StatusFound)
-			return
-		}
-		a.serveLoginPage(w, http.StatusOK, "", "", nextURL)
-
+		a.handleLoginPage(w, r)
 	case http.MethodPost:
-		if IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		if a.store == nil {
-			http.Error(w, "authentication store unavailable", http.StatusServiceUnavailable)
-			return
-		}
-
-		isJSON := strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json")
-		var username, password, rawNext string
-		var rememberMe bool
-
-		if isJSON {
-			var body struct {
-				Username   string `json:"username"`
-				Password   string `json:"password"`
-				RememberMe bool   `json:"rememberMe"`
-				Next       string `json:"next"`
-			}
-			if err := httputil.DecodeJSON(w, r, 16<<10, &body); err != nil {
-				httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
-				return
-			}
-			username = NormalizeUsername(body.Username)
-			password = body.Password
-			rememberMe = body.RememberMe
-			rawNext = body.Next
-		} else {
-			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-			if err := r.ParseForm(); err != nil {
-				a.serveLoginPage(w, http.StatusBadRequest, "表单解析失败", "", "")
-				return
-			}
-			username = NormalizeUsername(r.FormValue("username"))
-			password = r.FormValue("password")
-			rememberMe = r.FormValue("remember_me") == "1" || r.FormValue("remember_me") == "on" || r.FormValue("remember_me") == "true"
-			rawNext = r.FormValue("next")
-		}
-		nextURL := SanitizeNextURL(rawNext)
-
-		respondErr := func(status int, msg string) {
-			if isJSON || wantsJSON(r) {
-				httputil.WriteJSON(w, status, map[string]any{"error": msg})
-				return
-			}
-			a.serveLoginPage(w, status, msg, username, nextURL)
-		}
-
-		if username == "" || password == "" {
-			respondErr(http.StatusBadRequest, "请输入用户名和密码")
-			return
-		}
-
-		user, err := a.store.GetUser(r.Context(), username)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				VerifyDummyPassword(password)
-				respondErr(http.StatusUnauthorized, "用户名或密码错误")
-				return
-			}
-			respondErr(http.StatusInternalServerError, "登录服务暂时不可用")
-			return
-		}
-
-		if !VerifyPassword(password, user.PasswordHash) {
-			respondErr(http.StatusUnauthorized, "用户名或密码错误")
-			return
-		}
-		if user.Status != store.UserActive {
-			respondErr(http.StatusForbidden, "该账号已被管理员停用，请联系管理员")
-			return
-		}
-
-		rawToken, sess, err := a.CreateUserSession(r.Context(), user.Username, r.UserAgent(), ClientIP(r), rememberMe)
-		if err != nil {
-			respondErr(http.StatusInternalServerError, "创建登录会话失败")
-			return
-		}
-		_ = a.store.TouchUserLastLogin(r.Context(), user.Username, time.Now().UTC())
-		a.SetSessionCookie(w, rawToken, sess.ExpiresAt)
-
-		dest := a.postLoginRedirect(user.Username, nextURL, user.MustChangePassword)
-		if isJSON || wantsJSON(r) {
-			httputil.WriteJSON(w, http.StatusOK, map[string]any{
-				"authenticated":      true,
-				"username":           user.Username,
-				"mustChangePassword": user.MustChangePassword,
-				"redirect":           dest,
-			})
-			return
-		}
-		http.Redirect(w, r, dest, http.StatusFound)
-
+		a.requireSameOrigin(a.handleLoginSubmit)(w, r)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func (a *Authenticator) handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	nextURL := SanitizeNextURL(r.URL.Query().Get("next"))
+	if principal, err := a.AuthenticateRequestAndRenew(w, r); err == nil {
+		http.Redirect(w, r, a.postLoginRedirect(principal.TenantID, nextURL, principal.MustChangePassword), http.StatusFound)
+		return
+	}
+	a.serveLoginPage(w, http.StatusOK, "", "", nextURL)
+}
+
+func (a *Authenticator) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
+	if a.store == nil {
+		http.Error(w, "authentication store unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	isJSON := strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json")
+	var username, password, rawNext string
+	var rememberMe bool
+
+	if isJSON {
+		var body struct {
+			Username   string `json:"username"`
+			Password   string `json:"password"`
+			RememberMe bool   `json:"rememberMe"`
+			Next       string `json:"next"`
+		}
+		if err := httputil.DecodeJSON(w, r, 16<<10, &body); err != nil {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
+			return
+		}
+		username = NormalizeUsername(body.Username)
+		password = body.Password
+		rememberMe = body.RememberMe
+		rawNext = body.Next
+	} else {
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		if err := r.ParseForm(); err != nil {
+			a.serveLoginPage(w, http.StatusBadRequest, "表单解析失败", "", "")
+			return
+		}
+		username = NormalizeUsername(r.FormValue("username"))
+		password = r.FormValue("password")
+		rememberMe = r.FormValue("remember_me") == "1" || r.FormValue("remember_me") == "on" || r.FormValue("remember_me") == "true"
+		rawNext = r.FormValue("next")
+	}
+	nextURL := SanitizeNextURL(rawNext)
+
+	respondErr := func(status int, msg string) {
+		if isJSON || wantsJSON(r) {
+			httputil.WriteJSON(w, status, map[string]any{"error": msg})
+			return
+		}
+		a.serveLoginPage(w, status, msg, username, nextURL)
+	}
+
+	if username == "" || password == "" {
+		respondErr(http.StatusBadRequest, "请输入用户名和密码")
+		return
+	}
+
+	user, err := a.store.GetUser(r.Context(), username)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			VerifyDummyPassword(password)
+			respondErr(http.StatusUnauthorized, "用户名或密码错误")
+			return
+		}
+		respondErr(http.StatusInternalServerError, "登录服务暂时不可用")
+		return
+	}
+
+	if !VerifyPassword(password, user.PasswordHash) {
+		respondErr(http.StatusUnauthorized, "用户名或密码错误")
+		return
+	}
+	if user.Status != store.UserActive {
+		respondErr(http.StatusForbidden, "该账号已被管理员停用，请联系管理员")
+		return
+	}
+
+	rawToken, sess, err := a.CreateUserSession(r.Context(), user.Username, r.UserAgent(), ClientIP(r), rememberMe)
+	if err != nil {
+		respondErr(http.StatusInternalServerError, "创建登录会话失败")
+		return
+	}
+	_ = a.store.TouchUserLastLogin(r.Context(), user.Username, time.Now().UTC())
+	a.SetSessionCookie(w, rawToken, sess.ExpiresAt)
+
+	dest := a.postLoginRedirect(user.Username, nextURL, user.MustChangePassword)
+	if isJSON || wantsJSON(r) {
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{
+			"authenticated":      true,
+			"username":           user.Username,
+			"mustChangePassword": user.MustChangePassword,
+			"redirect":           dest,
+		})
+		return
+	}
+	http.Redirect(w, r, dest, http.StatusFound)
 }
 
 // HandleRegister serves GET /auth/register (registration UI) and POST /auth/register (open self-registration).
 func (a *Authenticator) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		nextURL := SanitizeNextURL(r.URL.Query().Get("next"))
-		if principal, err := a.AuthenticateRequestAndRenew(w, r); err == nil {
-			http.Redirect(w, r, a.postLoginRedirect(principal.TenantID, nextURL, principal.MustChangePassword), http.StatusFound)
-			return
-		}
-		a.serveRegisterPage(w, http.StatusOK, "", "", "", "", nextURL)
-
+		a.handleRegisterPage(w, r)
 	case http.MethodPost:
-		if IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		if a.store == nil {
-			http.Error(w, "authentication store unavailable", http.StatusServiceUnavailable)
-			return
-		}
-
-		isJSON := strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json")
-		var username, displayName, email, password, confirmPassword, rawNext string
-		var hasConfirm bool
-
-		if isJSON {
-			var body struct {
-				Username        string  `json:"username"`
-				DisplayName     string  `json:"displayName"`
-				Email           string  `json:"email"`
-				Password        string  `json:"password"`
-				ConfirmPassword *string `json:"confirmPassword,omitempty"`
-				Next            string  `json:"next"`
-			}
-			if err := httputil.DecodeJSON(w, r, 16<<10, &body); err != nil {
-				httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
-				return
-			}
-			username = NormalizeUsername(body.Username)
-			displayName = strings.TrimSpace(body.DisplayName)
-			email = strings.TrimSpace(body.Email)
-			password = body.Password
-			if body.ConfirmPassword != nil {
-				confirmPassword = *body.ConfirmPassword
-				hasConfirm = true
-			}
-			rawNext = body.Next
-		} else {
-			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-			if err := r.ParseForm(); err != nil {
-				a.serveRegisterPage(w, http.StatusBadRequest, "表单解析失败", "", "", "", "")
-				return
-			}
-			username = NormalizeUsername(r.FormValue("username"))
-			displayName = strings.TrimSpace(r.FormValue("display_name"))
-			email = strings.TrimSpace(r.FormValue("email"))
-			password = r.FormValue("password")
-			confirmPassword = r.FormValue("confirm_password")
-			hasConfirm = true
-			rawNext = r.FormValue("next")
-		}
-		nextURL := SanitizeNextURL(rawNext)
-
-		respondErr := func(status int, msg string) {
-			if isJSON || wantsJSON(r) {
-				httputil.WriteJSON(w, status, map[string]any{"error": msg})
-				return
-			}
-			a.serveRegisterPage(w, status, msg, username, displayName, email, nextURL)
-		}
-
-		if !a.AllowSelfRegistration() {
-			respondErr(http.StatusForbidden, "当前已关闭自助注册，请联系管理员开通账号")
-			return
-		}
-		if err := ValidateUsername(username); err != nil {
-			respondErr(http.StatusBadRequest, err.Error())
-			return
-		}
-		if err := ValidateDisplayName(displayName); err != nil {
-			respondErr(http.StatusBadRequest, err.Error())
-			return
-		}
-		if err := ValidateEmail(email); err != nil {
-			respondErr(http.StatusBadRequest, err.Error())
-			return
-		}
-		if err := ValidatePassword(password); err != nil {
-			respondErr(http.StatusBadRequest, err.Error())
-			return
-		}
-		if hasConfirm && password != confirmPassword {
-			respondErr(http.StatusBadRequest, "两次输入的密码不一致")
-			return
-		}
-
-		// Pre-check username & tenant collisions before hashing or provisioning disk volumes.
-		if _, err := a.store.GetUser(r.Context(), username); err == nil {
-			respondErr(http.StatusConflict, "该用户名已被注册，请更换其他用户名")
-			return
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			respondErr(http.StatusInternalServerError, "注册失败，请稍后重试")
-			return
-		}
-		if _, err := a.store.GetTenant(r.Context(), username); err == nil {
-			respondErr(http.StatusConflict, "该用户名不可用，请更换其他用户名或联系管理员")
-			return
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			respondErr(http.StatusInternalServerError, "注册失败，请稍后重试")
-			return
-		}
-
-		passwordHash, err := HashPassword(password)
-		if err != nil {
-			respondErr(http.StatusInternalServerError, "密码加密失败，请稍后重试")
-			return
-		}
-
-		tenantRec := store.TenantRecord{TenantID: username}
-		if a.buildTenantRecord != nil {
-			tenantRec, err = a.buildTenantRecord(r.Context(), username)
-			if err != nil {
-				respondErr(http.StatusInternalServerError, "初始化租户空间失败："+err.Error())
-				return
-			}
-		}
-
-		user, err := a.store.CreateUserWithTenant(r.Context(), store.UserRecord{
-			Username:     username,
-			DisplayName:  displayName,
-			Email:        email,
-			PasswordHash: passwordHash,
-			Status:       store.UserActive,
-		}, tenantRec, false)
-		if err != nil {
-			if errors.Is(err, store.ErrUserAlreadyExists) {
-				respondErr(http.StatusConflict, "该用户名已被注册，请更换其他用户名")
-				return
-			}
-			if errors.Is(err, store.ErrTenantAlreadyExists) {
-				respondErr(http.StatusConflict, "该用户名不可用，请更换其他用户名或联系管理员")
-				return
-			}
-			respondErr(http.StatusInternalServerError, "注册失败，请稍后重试")
-			return
-		}
-
-		rawToken, sess, err := a.CreateUserSession(r.Context(), user.Username, r.UserAgent(), ClientIP(r), false)
-		if err != nil {
-			respondErr(http.StatusInternalServerError, "注册成功但创建会话失败，请前往登录页登录")
-			return
-		}
-		_ = a.store.TouchUserLastLogin(r.Context(), user.Username, time.Now().UTC())
-		a.SetSessionCookie(w, rawToken, sess.ExpiresAt)
-
-		dest := a.postLoginRedirect(user.Username, nextURL, false)
-		if isJSON || wantsJSON(r) {
-			httputil.WriteJSON(w, http.StatusCreated, map[string]any{
-				"registered": true,
-				"username":   user.Username,
-				"redirect":   dest,
-			})
-			return
-		}
-		http.Redirect(w, r, dest, http.StatusFound)
-
+		a.requireSameOrigin(a.handleRegisterSubmit)(w, r)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func (a *Authenticator) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
+	nextURL := SanitizeNextURL(r.URL.Query().Get("next"))
+	if principal, err := a.AuthenticateRequestAndRenew(w, r); err == nil {
+		http.Redirect(w, r, a.postLoginRedirect(principal.TenantID, nextURL, principal.MustChangePassword), http.StatusFound)
+		return
+	}
+	a.serveRegisterPage(w, http.StatusOK, "", "", "", "", nextURL)
+}
+
+func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
+	if a.store == nil {
+		http.Error(w, "authentication store unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	isJSON := strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json")
+	var username, displayName, email, password, confirmPassword, rawNext string
+	var hasConfirm bool
+
+	if isJSON {
+		var body struct {
+			Username        string  `json:"username"`
+			DisplayName     string  `json:"displayName"`
+			Email           string  `json:"email"`
+			Password        string  `json:"password"`
+			ConfirmPassword *string `json:"confirmPassword,omitempty"`
+			Next            string  `json:"next"`
+		}
+		if err := httputil.DecodeJSON(w, r, 16<<10, &body); err != nil {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
+			return
+		}
+		username = NormalizeUsername(body.Username)
+		displayName = strings.TrimSpace(body.DisplayName)
+		email = strings.TrimSpace(body.Email)
+		password = body.Password
+		if body.ConfirmPassword != nil {
+			confirmPassword = *body.ConfirmPassword
+			hasConfirm = true
+		}
+		rawNext = body.Next
+	} else {
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		if err := r.ParseForm(); err != nil {
+			a.serveRegisterPage(w, http.StatusBadRequest, "表单解析失败", "", "", "", "")
+			return
+		}
+		username = NormalizeUsername(r.FormValue("username"))
+		displayName = strings.TrimSpace(r.FormValue("display_name"))
+		email = strings.TrimSpace(r.FormValue("email"))
+		password = r.FormValue("password")
+		confirmPassword = r.FormValue("confirm_password")
+		hasConfirm = true
+		rawNext = r.FormValue("next")
+	}
+	nextURL := SanitizeNextURL(rawNext)
+
+	respondErr := func(status int, msg string) {
+		if isJSON || wantsJSON(r) {
+			httputil.WriteJSON(w, status, map[string]any{"error": msg})
+			return
+		}
+		a.serveRegisterPage(w, status, msg, username, displayName, email, nextURL)
+	}
+
+	if !a.AllowSelfRegistration() {
+		respondErr(http.StatusForbidden, "当前已关闭自助注册，请联系管理员开通账号")
+		return
+	}
+	if err := ValidateUsername(username); err != nil {
+		respondErr(http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := ValidateDisplayName(displayName); err != nil {
+		respondErr(http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := ValidateEmail(email); err != nil {
+		respondErr(http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := ValidatePassword(password); err != nil {
+		respondErr(http.StatusBadRequest, err.Error())
+		return
+	}
+	if hasConfirm && password != confirmPassword {
+		respondErr(http.StatusBadRequest, "两次输入的密码不一致")
+		return
+	}
+
+	// Pre-check username & tenant collisions before hashing or provisioning disk volumes.
+	if _, err := a.store.GetUser(r.Context(), username); err == nil {
+		respondErr(http.StatusConflict, "该用户名已被注册，请更换其他用户名")
+		return
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		respondErr(http.StatusInternalServerError, "注册失败，请稍后重试")
+		return
+	}
+	if _, err := a.store.GetTenant(r.Context(), username); err == nil {
+		respondErr(http.StatusConflict, "该用户名不可用，请更换其他用户名或联系管理员")
+		return
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		respondErr(http.StatusInternalServerError, "注册失败，请稍后重试")
+		return
+	}
+
+	passwordHash, err := HashPassword(password)
+	if err != nil {
+		respondErr(http.StatusInternalServerError, "密码加密失败，请稍后重试")
+		return
+	}
+
+	tenantRec := store.TenantRecord{TenantID: username}
+	if a.buildTenantRecord != nil {
+		tenantRec, err = a.buildTenantRecord(r.Context(), username)
+		if err != nil {
+			respondErr(http.StatusInternalServerError, "初始化租户空间失败："+err.Error())
+			return
+		}
+	}
+
+	user, err := a.store.CreateUserWithTenant(r.Context(), store.UserRecord{
+		Username:     username,
+		DisplayName:  displayName,
+		Email:        email,
+		PasswordHash: passwordHash,
+		Status:       store.UserActive,
+	}, tenantRec, false)
+	if err != nil {
+		if errors.Is(err, store.ErrUserAlreadyExists) {
+			respondErr(http.StatusConflict, "该用户名已被注册，请更换其他用户名")
+			return
+		}
+		if errors.Is(err, store.ErrTenantAlreadyExists) {
+			respondErr(http.StatusConflict, "该用户名不可用，请更换其他用户名或联系管理员")
+			return
+		}
+		respondErr(http.StatusInternalServerError, "注册失败，请稍后重试")
+		return
+	}
+
+	rawToken, sess, err := a.CreateUserSession(r.Context(), user.Username, r.UserAgent(), ClientIP(r), false)
+	if err != nil {
+		respondErr(http.StatusInternalServerError, "注册成功但创建会话失败，请前往登录页登录")
+		return
+	}
+	_ = a.store.TouchUserLastLogin(r.Context(), user.Username, time.Now().UTC())
+	a.SetSessionCookie(w, rawToken, sess.ExpiresAt)
+
+	dest := a.postLoginRedirect(user.Username, nextURL, false)
+	if isJSON || wantsJSON(r) {
+		httputil.WriteJSON(w, http.StatusCreated, map[string]any{
+			"registered": true,
+			"username":   user.Username,
+			"redirect":   dest,
+		})
+		return
+	}
+	http.Redirect(w, r, dest, http.StatusFound)
 }
 
 // HandleLogout revokes the current session on POST /auth/logout (with CSRF protection)
@@ -325,22 +342,26 @@ func (a *Authenticator) HandleRegister(w http.ResponseWriter, r *http.Request) {
 func (a *Authenticator) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		a.serveLogoutConfirmPage(w)
+		a.handleLogoutPage(w, r)
 	case http.MethodPost:
-		if IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		if cookie, err := r.Cookie(SessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" && a.store != nil {
-			_ = a.store.DeleteSessionByHash(r.Context(), HashSessionToken(strings.TrimSpace(cookie.Value)))
-		}
-		a.ClearSessionCookie(w)
-		if wantsJSON(r) {
-			httputil.WriteJSON(w, http.StatusOK, map[string]any{"loggedOut": true})
-			return
-		}
-		http.Redirect(w, r, "/auth/login", http.StatusFound)
+		a.requireSameOrigin(a.handleLogoutSubmit)(w, r)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func (a *Authenticator) handleLogoutPage(w http.ResponseWriter, _ *http.Request) {
+	a.serveLogoutConfirmPage(w)
+}
+
+func (a *Authenticator) handleLogoutSubmit(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie(SessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" && a.store != nil {
+		_ = a.store.DeleteSessionByHash(r.Context(), HashSessionToken(strings.TrimSpace(cookie.Value)))
+	}
+	a.ClearSessionCookie(w)
+	if wantsJSON(r) {
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"loggedOut": true})
+		return
+	}
+	http.Redirect(w, r, "/auth/login", http.StatusFound)
 }

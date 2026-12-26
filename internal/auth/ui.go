@@ -97,7 +97,10 @@ func (a *Authenticator) HandleAsset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	name := strings.TrimPrefix(r.URL.Path, "/auth/assets/")
+	name := r.PathValue("name")
+	if name == "" {
+		name = strings.TrimPrefix(r.URL.Path, "/auth/assets/")
+	}
 	var assetPath, contentType string
 	switch name {
 	case "auth.css":

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/auth"
 	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
@@ -191,19 +190,6 @@ func toExportProvider(rec store.LLMProviderRecord) LLMExportProvider {
 }
 
 func (h *Handler) handleExportLLMProviders(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-
 	var req llmExportRequest
 	if _, err := httputil.DecodeOptionalJSON(w, r, 16<<10, &req); err != nil {
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
@@ -263,19 +249,6 @@ func (h *Handler) handleExportLLMProviders(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-
 	var req llmImportRequest
 	if err := httputil.DecodeJSON(w, r, 2<<20, &req); err != nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{

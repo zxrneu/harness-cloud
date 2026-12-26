@@ -205,7 +205,7 @@ func main() {
 	portalHandler.Register(mux)
 	proxy.RegisterAssets(mux)
 	mux.HandleFunc("/u/", proxy.ServeTenant)
-	mux.HandleFunc("/", proxy.ServeRoot)
+	mux.HandleFunc("/{$}", proxy.ServeRoot)
 
 	publicSrv := &http.Server{
 		Addr:              cfg.ListenAddr,

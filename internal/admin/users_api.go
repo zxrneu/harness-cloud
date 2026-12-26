@@ -77,29 +77,6 @@ type deleteAdminUserRequest struct {
 	ConfirmUsername string `json:"confirmUsername,omitempty"`
 }
 
-func (h *Handler) handleUsersRoot(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	if h.store == nil {
-		http.Error(w, "store unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	switch r.Method {
-	case http.MethodGet:
-		h.handleListUsers(w, r)
-	case http.MethodPost:
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		h.handleCreateUser(w, r)
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	}
-}
-
 func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	rows, err := h.store.ListAdminUsers(r.Context(), now)
@@ -282,94 +259,21 @@ func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) handleUserItem(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
+func (h *Handler) handleRevokeUserSessions(w http.ResponseWriter, r *http.Request, username string) {
+	if _, err := h.store.GetUser(r.Context(), username); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "user not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if h.store == nil {
-		http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+	revoked, err := h.store.DeleteUserSessions(r.Context(), username, "")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	rest := strings.TrimPrefix(r.URL.Path, "/cloud-api/v1/admin/users/")
-	if rest == "" {
-		http.NotFound(w, r)
-		return
-	}
-	var username, action string
-	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
-		username = rest[:slash]
-		action = rest[slash+1:]
-	} else {
-		username = rest
-	}
-	if strings.Contains(action, "/") {
-		http.NotFound(w, r)
-		return
-	}
-	username = auth.NormalizeUsername(username)
-	if err := auth.ValidateTenantID(username); err != nil {
-		http.Error(w, "invalid username", http.StatusBadRequest)
-		return
-	}
-
-	switch action {
-	case "":
-		switch r.Method {
-		case http.MethodPatch:
-			if auth.IsCrossSiteRequest(r) {
-				http.Error(w, "cross-site request rejected", http.StatusForbidden)
-				return
-			}
-			h.handleUpdateUser(w, r, username)
-		case http.MethodDelete:
-			if auth.IsCrossSiteRequest(r) {
-				http.Error(w, "cross-site request rejected", http.StatusForbidden)
-				return
-			}
-			h.handleDeleteUser(w, r, username)
-		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		}
-
-	case "reset-password":
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		h.handleResetUserPassword(w, r, username)
-
-	case "revoke-sessions":
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		if _, err := h.store.GetUser(r.Context(), username); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				http.Error(w, "user not found", http.StatusNotFound)
-				return
-			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		revoked, err := h.store.DeleteUserSessions(r.Context(), username, "")
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		httputil.WriteJSON(w, http.StatusOK, map[string]any{"username": username, "revoked": revoked})
-
-	default:
-		http.NotFound(w, r)
-	}
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"username": username, "revoked": revoked})
 }
 
 func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, username string) {

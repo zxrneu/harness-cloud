@@ -1175,3 +1175,330 @@ func TestAdminConfigPUTNullClearEmptyStringAndTypeErrors(t *testing.T) {
 	}
 }
 
+func TestAdminRoutingMethodAuthCSRFAndPreconditions(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.AdminUsername = "admin"
+	cfg.AdminPassword = "secret-admin-password"
+	cfg.AdminToken = "adm-secret-token"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	rs, err := config.NewRuntimeStore(cfg)
+	if err != nil {
+		t.Fatalf("NewRuntimeStore: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "admin-routing.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	lp, _ := llmproxy.New(cfg.UpstreamLLMBaseURL, "", st)
+	mgr := orchestrator.NewManager(cfg, st, nil, lp, nil)
+	authenticator := auth.New(auth.Options{
+		SigningSecret: cfg.AuthSigningSecret,
+		AdminUsername: cfg.AdminUsername,
+		AdminPassword: cfg.AdminPassword,
+		AdminToken:    cfg.AdminToken,
+		Store:         st,
+	})
+
+	// Seed a tenant and user for quotas / user normalization tests.
+	ctx := context.Background()
+	if _, err := st.EnsureTenant(ctx, store.TenantRecord{TenantID: "alice", VolumePath: filepath.Join(dir, "alice")}); err != nil {
+		t.Fatalf("EnsureTenant: %v", err)
+	}
+	pwHash, _ := auth.HashPassword("bob-password-123")
+	if _, err := st.CreateUser(ctx, store.UserRecord{
+		Username:     "bob",
+		DisplayName:  "Bob",
+		PasswordHash: pwHash,
+		Status:       store.UserActive,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	h := NewHandler(authenticator, st, lp, mgr)
+	h.SetRuntimeConfig(rs)
+	h.Register(mux)
+
+	userTok, _, _ := authenticator.IssueSessionToken("bob", "bob")
+
+	// 1. 405 Method Not Allowed + Allow header matrix.
+	wrongMethods := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/admin"},
+		{http.MethodPost, "/admin/"},
+		{http.MethodDelete, "/admin/login"},
+		{http.MethodDelete, "/admin/logout"},
+		{http.MethodPost, "/admin/assets/app.js"},
+		{http.MethodDelete, "/cloud-api/v1/admin/config"},
+		{http.MethodGet, "/cloud-api/v1/admin/config/reload"},
+		{http.MethodGet, "/cloud-api/v1/admin/config/reset"},
+		{http.MethodDelete, "/cloud-api/v1/admin/instances"},
+		{http.MethodPost, "/cloud-api/v1/admin/instances/alice"},
+		{http.MethodGet, "/cloud-api/v1/admin/instances/alice/start"},
+		{http.MethodGet, "/cloud-api/v1/admin/instances/alice/stop"},
+		{http.MethodGet, "/cloud-api/v1/admin/instances/alice/restart"},
+		{http.MethodGet, "/cloud-api/v1/admin/instances/alice/quotas"},
+		{http.MethodPost, "/cloud-api/v1/admin/instances/alice/quotas"},
+		{http.MethodDelete, "/cloud-api/v1/admin/instances/alice/quotas"},
+		{http.MethodPost, "/cloud-api/v1/admin/instances/alice/disk-usage"},
+		{http.MethodPost, "/cloud-api/v1/admin/instances/alice/logs"},
+		{http.MethodDelete, "/cloud-api/v1/admin/users"},
+		{http.MethodGet, "/cloud-api/v1/admin/users/bob"},
+		{http.MethodPost, "/cloud-api/v1/admin/users/bob"},
+		{http.MethodGet, "/cloud-api/v1/admin/users/bob/reset-password"},
+		{http.MethodGet, "/cloud-api/v1/admin/users/bob/revoke-sessions"},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/providers"},
+		{http.MethodGet, "/cloud-api/v1/admin/llm/providers/p1"},
+		{http.MethodGet, "/cloud-api/v1/admin/llm/providers/p1/test"},
+		{http.MethodGet, "/cloud-api/v1/admin/llm/export"},
+		{http.MethodGet, "/cloud-api/v1/admin/llm/import"},
+		{http.MethodGet, "/cloud-api/v1/admin/llm/discover-models"},
+		{http.MethodGet, "/cloud-api/v1/admin/llm/refresh-instances"},
+	}
+	for _, tc := range wrongMethods {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s: got %d, want 405", tc.method, tc.path, rec.Code)
+		}
+		if rec.Header().Get("Allow") == "" {
+			t.Fatalf("%s %s: expected non-empty Allow header on 405", tc.method, tc.path)
+		}
+	}
+
+	// 2. 401 matrix for unauthenticated & regular-tenant Bearer requests.
+	authRoutes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/cloud-api/v1/admin/config"},
+		{http.MethodPut, "/cloud-api/v1/admin/config"},
+		{http.MethodGet, "/cloud-api/v1/admin/instances"},
+		{http.MethodPost, "/cloud-api/v1/admin/instances"},
+		{http.MethodGet, "/cloud-api/v1/admin/users"},
+		{http.MethodPatch, "/cloud-api/v1/admin/users/bob"},
+		{http.MethodGet, "/cloud-api/v1/admin/llm/providers"},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/import"},
+	}
+	for _, tc := range authRoutes {
+		recNoAuth := httptest.NewRecorder()
+		mux.ServeHTTP(recNoAuth, httptest.NewRequest(tc.method, tc.path, nil))
+		if recNoAuth.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthed %s %s: got %d, want 401", tc.method, tc.path, recNoAuth.Code)
+		}
+		recUser := httptest.NewRecorder()
+		reqUser := httptest.NewRequest(tc.method, tc.path, nil)
+		reqUser.Header.Set("Authorization", "Bearer "+userTok)
+		mux.ServeHTTP(recUser, reqUser)
+		if recUser.Code != http.StatusUnauthorized {
+			t.Fatalf("tenant-token %s %s: got %d, want 401", tc.method, tc.path, recUser.Code)
+		}
+	}
+
+	// 3. 403 CSRF matrix across all 22 mutating admin API endpoints.
+	mutatingRoutes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPut, "/cloud-api/v1/admin/config"},
+		{http.MethodPost, "/cloud-api/v1/admin/config/reload"},
+		{http.MethodPost, "/cloud-api/v1/admin/config/reset"},
+		{http.MethodPost, "/cloud-api/v1/admin/instances"},
+		{http.MethodDelete, "/cloud-api/v1/admin/instances/alice"},
+		{http.MethodPost, "/cloud-api/v1/admin/instances/alice/start"},
+		{http.MethodPost, "/cloud-api/v1/admin/instances/alice/stop"},
+		{http.MethodPost, "/cloud-api/v1/admin/instances/alice/restart"},
+		{http.MethodPatch, "/cloud-api/v1/admin/instances/alice/quotas"},
+		{http.MethodPut, "/cloud-api/v1/admin/instances/alice/quotas"},
+		{http.MethodPost, "/cloud-api/v1/admin/users"},
+		{http.MethodPatch, "/cloud-api/v1/admin/users/bob"},
+		{http.MethodDelete, "/cloud-api/v1/admin/users/bob"},
+		{http.MethodPost, "/cloud-api/v1/admin/users/bob/reset-password"},
+		{http.MethodPost, "/cloud-api/v1/admin/users/bob/revoke-sessions"},
+		{http.MethodPut, "/cloud-api/v1/admin/llm/providers/p1"},
+		{http.MethodDelete, "/cloud-api/v1/admin/llm/providers/p1"},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/providers/p1/test"},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/export"},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/import"},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/discover-models"},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/refresh-instances"},
+	}
+	for _, tc := range mutatingRoutes {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer adm-secret-token")
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "cross-site request rejected") {
+			t.Fatalf("CSRF %s %s: got %d %q, want 403", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Both PATCH and PUT on /instances/{tenantId}/quotas succeed and persist updates.
+	for _, tc := range []struct {
+		method string
+		quota  int64
+	}{
+		{http.MethodPatch, 111000},
+		{http.MethodPut, 222000},
+	} {
+		rec := httptest.NewRecorder()
+		body := bytes.NewBufferString(`{"llmTokenQuota":` + strings.TrimSpace(jsonNumber(tc.quota)) + `}`)
+		req := httptest.NewRequest(tc.method, "/cloud-api/v1/admin/instances/alice/quotas", body)
+		req.Header.Set("Authorization", "Bearer adm-secret-token")
+		req.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s /quotas expected 200, got %d: %s", tc.method, rec.Code, rec.Body.String())
+		}
+		got, err := st.GetTenant(ctx, "alice")
+		if err != nil || got.LLMTokenQuota != tc.quota {
+			t.Fatalf("after %s /quotas: tenant quota=%d err=%v, want %d", tc.method, got.LLMTokenQuota, err, tc.quota)
+		}
+	}
+
+	// 5. /admin/logout (GET & POST) and /admin/assets/{path...} edge cases.
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(method, "/admin/logout", nil))
+		if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/admin/login" {
+			t.Fatalf("%s /admin/logout: got %d loc=%q", method, rec.Code, rec.Header().Get("Location"))
+		}
+		cleared := false
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == auth.AdminCookieName && c.MaxAge < 0 {
+				cleared = true
+			}
+		}
+		if !cleared {
+			t.Fatalf("%s /admin/logout did not clear %s cookie", method, auth.AdminCookieName)
+		}
+	}
+
+	recHead := httptest.NewRecorder()
+	mux.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, "/admin/assets/app.js", nil))
+	if recHead.Code != http.StatusOK || !strings.Contains(recHead.Header().Get("Content-Type"), "text/javascript") || recHead.Body.Len() != 0 {
+		t.Fatalf("HEAD /admin/assets/app.js: got %d ct=%q len=%d", recHead.Code, recHead.Header().Get("Content-Type"), recHead.Body.Len())
+	}
+	if rec := httptest.NewRecorder(); func() int {
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/assets/users.js", nil))
+		return rec.Code
+	}() != http.StatusOK {
+		t.Fatalf("GET /admin/assets/users.js expected 200")
+	}
+	for _, badAsset := range []string{"/admin/assets/", "/admin/assets/%2e%2e/index.html", "/admin/assets/unknown.js"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, badAsset, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: got %d, want 404", badAsset, rec.Code)
+		}
+	}
+	recDotDot := httptest.NewRecorder()
+	mux.ServeHTTP(recDotDot, httptest.NewRequest(http.MethodGet, "/admin/assets/../index.html", nil))
+	if recDotDot.Code != http.StatusMovedPermanently {
+		t.Fatalf("GET /admin/assets/../index.html: got %d, want 301", recDotDot.Code)
+	}
+
+	// 6. Path-parameter parity across instances, users, and LLM providers.
+	doAdmin := func(method, target, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer adm-secret-token")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := doAdmin(http.MethodGet, "/cloud-api/v1/admin/instances/UpperBad", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /instances/UpperBad: got %d, want 400", rec.Code)
+	}
+	if rec := doAdmin(http.MethodGet, "/cloud-api/v1/admin/instances/a%2Fb", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /instances/a%%2Fb: got %d, want 400", rec.Code)
+	}
+	if rec := doAdmin(http.MethodGet, "/cloud-api/v1/admin/instances/", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /instances/: got %d, want 404", rec.Code)
+	}
+	if rec := doAdmin(http.MethodPatch, "/cloud-api/v1/admin/users/Bob", `{"displayName":"Bobby"}`); rec.Code != http.StatusOK {
+		t.Fatalf("PATCH /users/Bob (case-normalized): got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAdmin(http.MethodPatch, "/cloud-api/v1/admin/users/bad!name", `{"displayName":"x"}`); rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "invalid username" {
+		t.Fatalf("PATCH /users/bad!name: got %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := doAdmin(http.MethodPost, "/cloud-api/v1/admin/users/bob/revoke-sessions", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"revoked"`) {
+		t.Fatalf("POST /users/bob/revoke-sessions: got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAdmin(http.MethodPut, "/cloud-api/v1/admin/llm/providers/BAD_ID", `{}`); rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "invalid provider id" {
+		t.Fatalf("PUT /providers/BAD_ID: got %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := doAdmin(http.MethodDelete, "/cloud-api/v1/admin/llm/providers/BAD_ID", ""); rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "invalid provider id" {
+		t.Fatalf("DELETE /providers/BAD_ID: got %d %q", rec.Code, rec.Body.String())
+	}
+	// /test intentionally skips providerIDPattern and returns 404 from store.
+	if rec := doAdmin(http.MethodPost, "/cloud-api/v1/admin/llm/providers/BAD_ID/test", ""); rec.Code != http.StatusNotFound || strings.TrimSpace(rec.Body.String()) != "provider not found" {
+		t.Fatalf("POST /providers/BAD_ID/test: got %d %q, want 404 provider not found", rec.Code, rec.Body.String())
+	}
+	if rec := doAdmin(http.MethodPut, "/cloud-api/v1/admin/llm/providers/a/b", `{}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("PUT /providers/a/b: got %d, want 404", rec.Code)
+	}
+
+	// 7. Structured 400 JSON error on POST /cloud-api/v1/admin/llm/import.
+	for _, payload := range []string{`{invalid-json`, `{"mode":"unknown","schemaVersion":1,"providers":[]}`} {
+		rec := doAdmin(http.MethodPost, "/cloud-api/v1/admin/llm/import", payload)
+		if rec.Code != http.StatusBadRequest || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("import %s: got %d ct=%q body=%s", payload, rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+		}
+		var errBody struct {
+			Error  string                  `json:"error"`
+			Errors []ImportValidationError `json:"errors"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil || errBody.Error == "" || len(errBody.Errors) == 0 || errBody.Errors[0].Index != -1 {
+			t.Fatalf("import %s unexpected structured 400 body: %s (err=%v)", payload, rec.Body.String(), err)
+		}
+	}
+
+	// 8. Nil-dependency preconditions (501 for runtimeCfg==nil, 503 for manager==nil / store==nil).
+	nilMux := http.NewServeMux()
+	NewHandler(authenticator, nil, lp, nil).Register(nilMux)
+	doNil := func(method, target string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, target, nil)
+		req.Header.Set("Authorization", "Bearer adm-secret-token")
+		nilMux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodGet, "/cloud-api/v1/admin/config", http.StatusNotImplemented},
+		{http.MethodPut, "/cloud-api/v1/admin/config", http.StatusNotImplemented},
+		{http.MethodPost, "/cloud-api/v1/admin/config/reload", http.StatusNotImplemented},
+		{http.MethodPost, "/cloud-api/v1/admin/config/reset", http.StatusNotImplemented},
+		{http.MethodGet, "/cloud-api/v1/admin/instances", http.StatusServiceUnavailable},
+		{http.MethodPost, "/cloud-api/v1/admin/instances", http.StatusServiceUnavailable},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/refresh-instances", http.StatusServiceUnavailable},
+		{http.MethodGet, "/cloud-api/v1/admin/users", http.StatusServiceUnavailable},
+		{http.MethodPatch, "/cloud-api/v1/admin/users/bob", http.StatusServiceUnavailable},
+	} {
+		if got := doNil(tc.method, tc.path); got != tc.want {
+			t.Fatalf("nil-dep %s %s: got %d, want %d", tc.method, tc.path, got, tc.want)
+		}
+	}
+}
+
+func jsonNumber(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}

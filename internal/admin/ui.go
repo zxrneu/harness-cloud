@@ -42,11 +42,10 @@ func serveAdminLoginPage(w http.ResponseWriter, status int, errMsg string) {
 }
 
 func (h *Handler) handleAdminAsset(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+	name := r.PathValue("path")
+	if name == "" {
+		name = strings.TrimPrefix(r.URL.Path, "/admin/assets/")
 	}
-	name := strings.TrimPrefix(r.URL.Path, "/admin/assets/")
 	var assetPath, contentType string
 	switch name {
 	case "css/tokens.css", "css/layout.css", "css/config.css", "css/llm.css", "css/instances.css":

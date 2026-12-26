@@ -425,3 +425,321 @@ func TestIsCrossSiteRequestChecksOriginAndFetchMetadata(t *testing.T) {
 		t.Fatal("expected same-origin request to be allowed")
 	}
 }
+
+func TestAuthRoutingMethodsCSRFAndErrorFormats(t *testing.T) {
+	st := openTestAuthStore(t)
+	a := New(Options{
+		SigningSecret:         "test-signing-secret-auth-routes",
+		Store:                 st,
+		AllowSelfRegistration: true,
+	})
+	mux := http.NewServeMux()
+	a.Register(mux)
+
+	pwHash, _ := HashPassword("alice-pass-123")
+	if _, err := st.CreateUser(context.Background(), store.UserRecord{
+		Username:     "alice",
+		PasswordHash: pwHash,
+		Status:       store.UserActive,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// 1. Wrong methods return 405 Method Not Allowed.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPut, "/auth/login"},
+		{http.MethodDelete, "/auth/login"},
+		{http.MethodPut, "/auth/register"},
+		{http.MethodDelete, "/auth/register"},
+		{http.MethodPut, "/auth/logout"},
+		{http.MethodDelete, "/auth/logout"},
+		{http.MethodPost, "/auth/assets/auth.css"},
+		{http.MethodDelete, "/auth/assets/auth.css"},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s: got %d, want 405", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// 2. GET & HEAD on /auth/login, /auth/register, /auth/logout, /auth/assets/auth.css -> 200.
+	for _, path := range []string{"/auth/login", "/auth/register", "/auth/logout", "/auth/assets/auth.css"} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s: got %d, want 200", method, path, rec.Code)
+			}
+			if path == "/auth/assets/auth.css" && method == http.MethodHead && rec.Body.Len() != 0 {
+				t.Fatalf("HEAD /auth/assets/auth.css expected empty body, got %d bytes", rec.Body.Len())
+			}
+		}
+	}
+
+	// 3. Invalid asset paths return 404.
+	for _, path := range []string{"/auth/assets/missing.css", "/auth/assets/sub/auth.css", "/auth/assets/", "/auth/assets"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: got %d, want 404", path, rec.Code)
+		}
+	}
+
+	// 4. CSRF on POST /auth/{login,register,logout} -> 403 plain text.
+	for _, path := range []string{"/auth/login", "/auth/register", "/auth/logout"} {
+		recFetch := httptest.NewRecorder()
+		reqFetch := httptest.NewRequest(http.MethodPost, "https://dsh.example.com"+path, nil)
+		reqFetch.Header.Set("Sec-Fetch-Site", "cross-site")
+		mux.ServeHTTP(recFetch, reqFetch)
+		if recFetch.Code != http.StatusForbidden || !strings.Contains(recFetch.Body.String(), "cross-site request rejected") {
+			t.Fatalf("cross-site POST %s: got %d %q", path, recFetch.Code, recFetch.Body.String())
+		}
+
+		recOrig := httptest.NewRecorder()
+		reqOrig := httptest.NewRequest(http.MethodPost, "https://dsh.example.com"+path, nil)
+		reqOrig.Header.Set("Origin", "https://evil.example.com")
+		mux.ServeHTTP(recOrig, reqOrig)
+		if recOrig.Code != http.StatusForbidden {
+			t.Fatalf("cross-origin POST %s: got %d, want 403", path, recOrig.Code)
+		}
+	}
+
+	// 5. Trap 6: JSON vs HTML error formats on POST /auth/login & /auth/register.
+	recBadJSON := httptest.NewRecorder()
+	reqBadJSON := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader("{bad"))
+	reqBadJSON.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(recBadJSON, reqBadJSON)
+	if recBadJSON.Code != http.StatusBadRequest || !strings.HasPrefix(recBadJSON.Header().Get("Content-Type"), "application/json") || !strings.Contains(recBadJSON.Body.String(), `"error"`) {
+		t.Fatalf("malformed JSON login: got %d ct=%q body=%s", recBadJSON.Code, recBadJSON.Header().Get("Content-Type"), recBadJSON.Body.String())
+	}
+
+	recWrongJSON := httptest.NewRecorder()
+	reqWrongJSON := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(`{"username":"alice","password":"wrong-password"}`))
+	reqWrongJSON.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(recWrongJSON, reqWrongJSON)
+	if recWrongJSON.Code != http.StatusUnauthorized || !strings.HasPrefix(recWrongJSON.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("wrong password JSON login: got %d ct=%q", recWrongJSON.Code, recWrongJSON.Header().Get("Content-Type"))
+	}
+
+	formVals := url.Values{"username": {"alice"}, "password": {"wrong-password"}}
+	recFormJSON := httptest.NewRecorder()
+	reqFormJSON := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(formVals.Encode()))
+	reqFormJSON.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqFormJSON.Header.Set("Accept", "application/json")
+	mux.ServeHTTP(recFormJSON, reqFormJSON)
+	if recFormJSON.Code != http.StatusUnauthorized || !strings.HasPrefix(recFormJSON.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("form+Accept:json wrong password: got %d ct=%q", recFormJSON.Code, recFormJSON.Header().Get("Content-Type"))
+	}
+
+	recFormHTML := httptest.NewRecorder()
+	reqFormHTML := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(formVals.Encode()))
+	reqFormHTML.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqFormHTML.Header.Set("Accept", "text/html")
+	mux.ServeHTTP(recFormHTML, reqFormHTML)
+	if recFormHTML.Code != http.StatusUnauthorized || !strings.HasPrefix(recFormHTML.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("form+Accept:html wrong password: got %d ct=%q", recFormHTML.Code, recFormHTML.Header().Get("Content-Type"))
+	}
+
+	recBadReg := httptest.NewRecorder()
+	reqBadReg := httptest.NewRequest(http.MethodPost, "/auth/register", strings.NewReader(`{"username":"admin","password":"valid-password-123"}`))
+	reqBadReg.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(recBadReg, reqBadReg)
+	if recBadReg.Code != http.StatusBadRequest || !strings.HasPrefix(recBadReg.Header().Get("Content-Type"), "application/json") || !strings.Contains(recBadReg.Body.String(), `"error"`) {
+		t.Fatalf("invalid username JSON register: got %d ct=%q body=%s", recBadReg.Code, recBadReg.Header().Get("Content-Type"), recBadReg.Body.String())
+	}
+
+	// 6. GET /auth/logout must NOT revoke session or emit Set-Cookie; POST /auth/logout with Accept: application/json revokes and returns JSON.
+	rawTok, _, err := a.CreateUserSession(context.Background(), "alice", "ua", "127.0.0.1", false)
+	if err != nil {
+		t.Fatalf("CreateUserSession: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: SessionCookieName, Value: rawTok}
+
+	recGetLogout := httptest.NewRecorder()
+	reqGetLogout := httptest.NewRequest(http.MethodGet, "/auth/logout", nil)
+	reqGetLogout.AddCookie(sessCookie)
+	mux.ServeHTTP(recGetLogout, reqGetLogout)
+	if recGetLogout.Code != http.StatusOK || len(recGetLogout.Result().Cookies()) != 0 {
+		t.Fatalf("GET /auth/logout: got %d cookies=%v", recGetLogout.Code, recGetLogout.Result().Cookies())
+	}
+	checkReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	checkReq.AddCookie(sessCookie)
+	if _, err := a.AuthenticateRequest(checkReq); err != nil {
+		t.Fatalf("GET /auth/logout must not revoke session: %v", err)
+	}
+
+	recPostLogout := httptest.NewRecorder()
+	reqPostLogout := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
+	reqPostLogout.AddCookie(sessCookie)
+	reqPostLogout.Header.Set("Accept", "application/json")
+	mux.ServeHTTP(recPostLogout, reqPostLogout)
+	if recPostLogout.Code != http.StatusOK || !strings.Contains(recPostLogout.Body.String(), `"loggedOut":true`) {
+		t.Fatalf("POST /auth/logout JSON: got %d %s", recPostLogout.Code, recPostLogout.Body.String())
+	}
+	if _, err := a.AuthenticateRequest(checkReq); err == nil {
+		t.Fatal("POST /auth/logout must revoke session")
+	}
+
+	// 7. store == nil behavior: login & register -> 503; logout -> 302 / 200 JSON.
+	noStoreAuth := New(Options{SigningSecret: "secret-no-store"})
+	noStoreMux := http.NewServeMux()
+	noStoreAuth.Register(noStoreMux)
+	for _, path := range []string{"/auth/login", "/auth/register"} {
+		rec := httptest.NewRecorder()
+		noStoreMux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil-store POST %s: got %d, want 503", path, rec.Code)
+		}
+	}
+	recNoStoreLogout := httptest.NewRecorder()
+	noStoreMux.ServeHTTP(recNoStoreLogout, httptest.NewRequest(http.MethodPost, "/auth/logout", nil))
+	if recNoStoreLogout.Code != http.StatusFound {
+		t.Fatalf("nil-store POST /auth/logout: got %d, want 302", recNoStoreLogout.Code)
+	}
+}
+
+func TestAuthExportedHandlersDirectInvocation(t *testing.T) {
+	st := openTestAuthStore(t)
+	a := New(Options{
+		SigningSecret:         "test-direct-invocation-secret",
+		Store:                 st,
+		AllowSelfRegistration: true,
+	})
+	pwHash, _ := HashPassword("direct-pass-123")
+	if _, err := st.CreateUser(context.Background(), store.UserRecord{
+		Username:     "alice",
+		PasswordHash: pwHash,
+		Status:       store.UserActive,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// 1. Direct HandleAsset (r.PathValue unset -> TrimPrefix fallback).
+	recAssetGet := httptest.NewRecorder()
+	a.HandleAsset(recAssetGet, httptest.NewRequest(http.MethodGet, "/auth/assets/auth.css", nil))
+	if recAssetGet.Code != http.StatusOK || recAssetGet.Body.Len() == 0 || !strings.HasPrefix(recAssetGet.Header().Get("Content-Type"), "text/css") {
+		t.Fatalf("direct HandleAsset GET auth.css: got %d len=%d ct=%q", recAssetGet.Code, recAssetGet.Body.Len(), recAssetGet.Header().Get("Content-Type"))
+	}
+	recAssetHead := httptest.NewRecorder()
+	a.HandleAsset(recAssetHead, httptest.NewRequest(http.MethodHead, "/auth/assets/auth.css", nil))
+	if recAssetHead.Code != http.StatusOK || recAssetHead.Body.Len() != 0 {
+		t.Fatalf("direct HandleAsset HEAD auth.css: got %d len=%d", recAssetHead.Code, recAssetHead.Body.Len())
+	}
+	for _, badPath := range []string{"/auth/assets/other.css", "/auth/assets/sub/auth.css", "/auth/assets/"} {
+		rec := httptest.NewRecorder()
+		a.HandleAsset(rec, httptest.NewRequest(http.MethodGet, badPath, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("direct HandleAsset GET %s: got %d, want 404", badPath, rec.Code)
+		}
+	}
+	recAssetPost := httptest.NewRecorder()
+	a.HandleAsset(recAssetPost, httptest.NewRequest(http.MethodPost, "/auth/assets/auth.css", nil))
+	if recAssetPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("direct HandleAsset POST: got %d, want 405", recAssetPost.Code)
+	}
+
+	// 2. Direct HandleLogin (GET, HEAD, POST JSON, POST cross-site -> 403, DELETE -> 405).
+	for _, m := range []string{http.MethodGet, http.MethodHead} {
+		rec := httptest.NewRecorder()
+		a.HandleLogin(rec, httptest.NewRequest(m, "/auth/login", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("direct HandleLogin %s: got %d, want 200", m, rec.Code)
+		}
+	}
+	recLoginCSRF := httptest.NewRecorder()
+	reqLoginCSRF := httptest.NewRequest(http.MethodPost, "/auth/login", nil)
+	reqLoginCSRF.Header.Set("Sec-Fetch-Site", "cross-site")
+	a.HandleLogin(recLoginCSRF, reqLoginCSRF)
+	if recLoginCSRF.Code != http.StatusForbidden {
+		t.Fatalf("direct HandleLogin cross-site: got %d, want 403", recLoginCSRF.Code)
+	}
+	recLoginOK := httptest.NewRecorder()
+	reqLoginOK := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(`{"username":"alice","password":"direct-pass-123"}`))
+	reqLoginOK.Header.Set("Content-Type", "application/json")
+	a.HandleLogin(recLoginOK, reqLoginOK)
+	if recLoginOK.Code != http.StatusOK || !strings.Contains(recLoginOK.Body.String(), `"authenticated":true`) {
+		t.Fatalf("direct HandleLogin valid JSON: got %d %s", recLoginOK.Code, recLoginOK.Body.String())
+	}
+	recLoginDel := httptest.NewRecorder()
+	a.HandleLogin(recLoginDel, httptest.NewRequest(http.MethodDelete, "/auth/login", nil))
+	if recLoginDel.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("direct HandleLogin DELETE: got %d, want 405", recLoginDel.Code)
+	}
+
+	// 3. Direct HandleRegister (GET, HEAD, POST JSON -> 201, POST cross-site -> 403, PUT -> 405).
+	for _, m := range []string{http.MethodGet, http.MethodHead} {
+		rec := httptest.NewRecorder()
+		a.HandleRegister(rec, httptest.NewRequest(m, "/auth/register", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("direct HandleRegister %s: got %d, want 200", m, rec.Code)
+		}
+	}
+	recRegCSRF := httptest.NewRecorder()
+	reqRegCSRF := httptest.NewRequest(http.MethodPost, "/auth/register", nil)
+	reqRegCSRF.Header.Set("Sec-Fetch-Site", "cross-site")
+	a.HandleRegister(recRegCSRF, reqRegCSRF)
+	if recRegCSRF.Code != http.StatusForbidden {
+		t.Fatalf("direct HandleRegister cross-site: got %d, want 403", recRegCSRF.Code)
+	}
+	recRegOK := httptest.NewRecorder()
+	reqRegOK := httptest.NewRequest(http.MethodPost, "/auth/register", strings.NewReader(`{"username":"newuser","password":"newuser-pass-123"}`))
+	reqRegOK.Header.Set("Content-Type", "application/json")
+	a.HandleRegister(recRegOK, reqRegOK)
+	if recRegOK.Code != http.StatusCreated || !strings.Contains(recRegOK.Body.String(), `"registered":true`) {
+		t.Fatalf("direct HandleRegister valid JSON: got %d %s", recRegOK.Code, recRegOK.Body.String())
+	}
+	recRegPut := httptest.NewRecorder()
+	a.HandleRegister(recRegPut, httptest.NewRequest(http.MethodPut, "/auth/register", nil))
+	if recRegPut.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("direct HandleRegister PUT: got %d, want 405", recRegPut.Code)
+	}
+
+	// 4. Direct HandleLogout (GET/HEAD -> 200 non-revoking, POST cross-site -> 403, POST JSON -> 200 revoking, DELETE -> 405).
+	rawTok, _, _ := a.CreateUserSession(context.Background(), "alice", "ua", "127.0.0.1", false)
+	cookie := &http.Cookie{Name: SessionCookieName, Value: rawTok}
+	for _, m := range []string{http.MethodGet, http.MethodHead} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(m, "/auth/logout", nil)
+		req.AddCookie(cookie)
+		a.HandleLogout(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("direct HandleLogout %s: got %d, want 200", m, rec.Code)
+		}
+	}
+	checkReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	checkReq.AddCookie(cookie)
+	if _, err := a.AuthenticateRequest(checkReq); err != nil {
+		t.Fatalf("direct HandleLogout GET/HEAD revoked session: %v", err)
+	}
+
+	recLogoutCSRF := httptest.NewRecorder()
+	reqLogoutCSRF := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
+	reqLogoutCSRF.AddCookie(cookie)
+	reqLogoutCSRF.Header.Set("Sec-Fetch-Site", "cross-site")
+	a.HandleLogout(recLogoutCSRF, reqLogoutCSRF)
+	if recLogoutCSRF.Code != http.StatusForbidden {
+		t.Fatalf("direct HandleLogout cross-site: got %d, want 403", recLogoutCSRF.Code)
+	}
+
+	recLogoutOK := httptest.NewRecorder()
+	reqLogoutOK := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
+	reqLogoutOK.AddCookie(cookie)
+	reqLogoutOK.Header.Set("Accept", "application/json")
+	a.HandleLogout(recLogoutOK, reqLogoutOK)
+	if recLogoutOK.Code != http.StatusOK || !strings.Contains(recLogoutOK.Body.String(), `"loggedOut":true`) {
+		t.Fatalf("direct HandleLogout POST JSON: got %d %s", recLogoutOK.Code, recLogoutOK.Body.String())
+	}
+	if _, err := a.AuthenticateRequest(checkReq); err == nil {
+		t.Fatal("direct HandleLogout POST did not revoke session")
+	}
+
+	recLogoutDel := httptest.NewRecorder()
+	a.HandleLogout(recLogoutDel, httptest.NewRequest(http.MethodDelete, "/auth/logout", nil))
+	if recLogoutDel.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("direct HandleLogout DELETE: got %d, want 405", recLogoutDel.Code)
+	}
+}

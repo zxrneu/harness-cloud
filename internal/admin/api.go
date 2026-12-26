@@ -104,76 +104,102 @@ func (h *Handler) SetRuntimeConfig(rc *config.RuntimeStore) {
 
 // Register mounts admin UI, static assets, dedicated admin login/logout, and API routes on mux.
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("/admin/login", h.handleAdminLogin)
-	mux.HandleFunc("/admin/logout", h.handleAdminLogout)
-	mux.HandleFunc("/admin/assets/", h.handleAdminAsset)
-	mux.HandleFunc("/admin", h.handleAdminPage)
-	mux.HandleFunc("/admin/", h.handleAdminPage)
-	mux.HandleFunc("/cloud-api/v1/admin/config", h.handleAdminConfig)
-	mux.HandleFunc("/cloud-api/v1/admin/config/reload", h.handleAdminConfigReload)
-	mux.HandleFunc("/cloud-api/v1/admin/config/reset", h.handleAdminConfigReset)
-	mux.HandleFunc("/cloud-api/v1/admin/instances", h.handleInstancesRoot)
-	mux.HandleFunc("/cloud-api/v1/admin/instances/", h.handleInstanceItem)
-	mux.HandleFunc("/cloud-api/v1/admin/users", h.handleUsersRoot)
-	mux.HandleFunc("/cloud-api/v1/admin/users/", h.handleUserItem)
-	mux.HandleFunc("/cloud-api/v1/admin/llm/providers", h.handleProvidersRoot)
-	mux.HandleFunc("/cloud-api/v1/admin/llm/providers/", h.handleProviderItem)
-	mux.HandleFunc("/cloud-api/v1/admin/llm/export", h.handleExportLLMProviders)
-	mux.HandleFunc("/cloud-api/v1/admin/llm/import", h.handleImportLLMProviders)
-	mux.HandleFunc("/cloud-api/v1/admin/llm/discover-models", h.handleDiscoverModels)
-	mux.HandleFunc("/cloud-api/v1/admin/llm/refresh-instances", h.handleRefreshInstances)
+	// Admin UI, static assets, and login/logout (all method-qualified to avoid ServeMux conflicts with GET /admin/).
+	mux.HandleFunc("GET /admin", h.handleAdminPage)
+	mux.HandleFunc("GET /admin/", h.handleAdminPage)
+	mux.HandleFunc("GET /admin/login", h.handleAdminLoginPage)
+	mux.HandleFunc("POST /admin/login", h.handleAdminLoginSubmit)
+	mux.HandleFunc("GET /admin/logout", h.handleAdminLogout)
+	mux.HandleFunc("POST /admin/logout", h.handleAdminLogout)
+	mux.HandleFunc("GET /admin/assets/{path...}", h.handleAdminAsset)
+
+	// Dynamic runtime configuration API.
+	mux.HandleFunc("GET /cloud-api/v1/admin/config", h.requireAdmin(h.requireRuntimeCfg(h.handleGetAdminConfig)))
+	mux.HandleFunc("PUT /cloud-api/v1/admin/config", h.requireAdminMutate(h.requireRuntimeCfg(h.handleUpdateAdminConfig)))
+	mux.HandleFunc("POST /cloud-api/v1/admin/config/reload", h.requireAdminMutate(h.requireRuntimeCfg(h.handleAdminConfigReload)))
+	mux.HandleFunc("POST /cloud-api/v1/admin/config/reset", h.requireAdminMutate(h.requireRuntimeCfg(h.handleAdminConfigReset)))
+
+	// Tenant instance management API.
+	mux.HandleFunc("GET /cloud-api/v1/admin/instances", h.requireAdmin(h.requireManager(h.handleListInstances)))
+	mux.HandleFunc("POST /cloud-api/v1/admin/instances", h.requireAdminMutate(h.requireManager(h.handleCreateTenant)))
+	mux.HandleFunc("GET /cloud-api/v1/admin/instances/{tenantId}", h.requireAdmin(h.requireManager(h.withTenantID(h.handleGetInstance))))
+	mux.HandleFunc("DELETE /cloud-api/v1/admin/instances/{tenantId}", h.requireAdminMutate(h.requireManager(h.withTenantID(h.handleDeleteTenant))))
+	mux.HandleFunc("POST /cloud-api/v1/admin/instances/{tenantId}/start", h.requireAdminMutate(h.requireManager(h.withTenantID(h.handleStartInstance))))
+	mux.HandleFunc("POST /cloud-api/v1/admin/instances/{tenantId}/stop", h.requireAdminMutate(h.requireManager(h.withTenantID(h.handleStopInstance))))
+	mux.HandleFunc("POST /cloud-api/v1/admin/instances/{tenantId}/restart", h.requireAdminMutate(h.requireManager(h.withTenantID(h.handleRestartInstance))))
+	updateQuotas := h.requireAdminMutate(h.requireManager(h.withTenantID(h.handleUpdateTenantQuotas)))
+	mux.HandleFunc("PATCH /cloud-api/v1/admin/instances/{tenantId}/quotas", updateQuotas)
+	mux.HandleFunc("PUT /cloud-api/v1/admin/instances/{tenantId}/quotas", updateQuotas)
+	mux.HandleFunc("GET /cloud-api/v1/admin/instances/{tenantId}/disk-usage", h.requireAdmin(h.requireManager(h.withTenantID(h.handleInstanceDiskUsage))))
+	mux.HandleFunc("GET /cloud-api/v1/admin/instances/{tenantId}/logs", h.requireAdmin(h.requireManager(h.withTenantID(h.handleInstanceLogs))))
+
+	// User management API.
+	mux.HandleFunc("GET /cloud-api/v1/admin/users", h.requireAdmin(h.requireStore(h.handleListUsers)))
+	mux.HandleFunc("POST /cloud-api/v1/admin/users", h.requireAdminMutate(h.requireStore(h.handleCreateUser)))
+	mux.HandleFunc("PATCH /cloud-api/v1/admin/users/{username}", h.requireAdminMutate(h.requireStore(h.withUsername(h.handleUpdateUser))))
+	mux.HandleFunc("DELETE /cloud-api/v1/admin/users/{username}", h.requireAdminMutate(h.requireStore(h.withUsername(h.handleDeleteUser))))
+	mux.HandleFunc("POST /cloud-api/v1/admin/users/{username}/reset-password", h.requireAdminMutate(h.requireStore(h.withUsername(h.handleResetUserPassword))))
+	mux.HandleFunc("POST /cloud-api/v1/admin/users/{username}/revoke-sessions", h.requireAdminMutate(h.requireStore(h.withUsername(h.handleRevokeUserSessions))))
+
+	// Unified LLM catalog & proxy management API.
+	mux.HandleFunc("GET /cloud-api/v1/admin/llm/providers", h.requireAdmin(h.handleListProviders))
+	mux.HandleFunc("PUT /cloud-api/v1/admin/llm/providers/{providerId}", h.requireAdminMutate(h.withProviderID(h.handleUpsertProvider)))
+	mux.HandleFunc("DELETE /cloud-api/v1/admin/llm/providers/{providerId}", h.requireAdminMutate(h.withProviderID(h.handleDeleteProvider)))
+	mux.HandleFunc("POST /cloud-api/v1/admin/llm/providers/{providerId}/test", h.requireAdminMutate(h.handleTestProvider))
+	mux.HandleFunc("POST /cloud-api/v1/admin/llm/export", h.requireAdminMutate(h.handleExportLLMProviders))
+	mux.HandleFunc("POST /cloud-api/v1/admin/llm/import", h.requireAdminMutate(h.handleImportLLMProviders))
+	mux.HandleFunc("POST /cloud-api/v1/admin/llm/discover-models", h.requireAdminMutate(h.handleDiscoverModels))
+	mux.HandleFunc("POST /cloud-api/v1/admin/llm/refresh-instances", h.requireAdminMutate(h.requireManager(h.handleRefreshInstances)))
 }
 
-func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		if _, _, err := h.auth.AuthenticateAdmin(r); err == nil {
-			http.Redirect(w, r, "/admin", http.StatusFound)
-			return
-		}
-		serveAdminLoginPage(w, http.StatusOK, "")
-	case http.MethodPost:
-		var username, password string
-		if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
-			var body struct {
-				Username string `json:"username"`
-				Password string `json:"password"`
-			}
-			if err := httputil.DecodeJSON(w, r, 16<<10, &body); err != nil {
-				http.Error(w, "invalid json", http.StatusBadRequest)
-				return
-			}
-			username, password = body.Username, body.Password
-		} else {
-			if err := r.ParseForm(); err != nil {
-				serveAdminLoginPage(w, http.StatusBadRequest, "表单解析失败")
-				return
-			}
-			username = r.FormValue("username")
-			password = r.FormValue("password")
-		}
-		if !h.auth.VerifyAdminCredentials(username, password) {
-			if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
-				http.Error(w, "invalid admin username or password", http.StatusUnauthorized)
-				return
-			}
-			serveAdminLoginPage(w, http.StatusUnauthorized, "管理员账号或密码错误")
-			return
-		}
-		tok, exp, err := h.auth.IssueAdminToken(strings.TrimSpace(username))
-		if err != nil {
-			http.Error(w, "failed to issue admin session", http.StatusInternalServerError)
-			return
-		}
-		h.auth.SetAdminCookie(w, tok, exp)
-		if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
-			httputil.WriteJSON(w, http.StatusOK, map[string]any{"authenticated": true, "username": strings.TrimSpace(username)})
-			return
-		}
+func (h *Handler) handleAdminLoginPage(w http.ResponseWriter, r *http.Request) {
+	if _, _, err := h.auth.AuthenticateAdmin(r); err == nil {
 		http.Redirect(w, r, "/admin", http.StatusFound)
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
+	serveAdminLoginPage(w, http.StatusOK, "")
+}
+
+func (h *Handler) handleAdminLoginSubmit(w http.ResponseWriter, r *http.Request) {
+	isJSON := strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json")
+	var username, password string
+	if isJSON {
+		var body struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := httputil.DecodeJSON(w, r, 16<<10, &body); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		username, password = body.Username, body.Password
+	} else {
+		if err := r.ParseForm(); err != nil {
+			serveAdminLoginPage(w, http.StatusBadRequest, "表单解析失败")
+			return
+		}
+		username = r.FormValue("username")
+		password = r.FormValue("password")
+	}
+	if !h.auth.VerifyAdminCredentials(username, password) {
+		if isJSON {
+			http.Error(w, "invalid admin username or password", http.StatusUnauthorized)
+			return
+		}
+		serveAdminLoginPage(w, http.StatusUnauthorized, "管理员账号或密码错误")
+		return
+	}
+	tok, exp, err := h.auth.IssueAdminToken(strings.TrimSpace(username))
+	if err != nil {
+		http.Error(w, "failed to issue admin session", http.StatusInternalServerError)
+		return
+	}
+	h.auth.SetAdminCookie(w, tok, exp)
+	if isJSON {
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"authenticated": true, "username": strings.TrimSpace(username)})
+		return
+	}
+	http.Redirect(w, r, "/admin", http.StatusFound)
 }
 
 func (h *Handler) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
@@ -182,10 +208,6 @@ func (h *Handler) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAdminPage(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	principal, _, err := h.auth.AuthenticateAdmin(r)
 	if err != nil {
 		http.Redirect(w, r, "/admin/login", http.StatusFound)
@@ -194,15 +216,7 @@ func (h *Handler) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	serveAdminPage(w, principal.Subject)
 }
 
-func (h *Handler) handleProvidersRoot(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
+func (h *Handler) handleListProviders(w http.ResponseWriter, r *http.Request) {
 	list, err := h.store.ListLLMProviders(r.Context())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -213,51 +227,6 @@ func (h *Handler) handleProvidersRoot(w http.ResponseWriter, r *http.Request) {
 		views = append(views, toProviderView(rec))
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"providers": views})
-}
-
-func (h *Handler) handleProviderItem(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	rest := strings.TrimPrefix(r.URL.Path, "/cloud-api/v1/admin/llm/providers/")
-	if rest == "" {
-		http.NotFound(w, r)
-		return
-	}
-	if strings.HasSuffix(rest, "/test") {
-		providerID := strings.TrimSuffix(rest, "/test")
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		h.handleTestProvider(w, r, providerID)
-		return
-	}
-	if strings.Contains(rest, "/") || !providerIDPattern.MatchString(rest) {
-		http.Error(w, "invalid provider id", http.StatusBadRequest)
-		return
-	}
-	switch r.Method {
-	case http.MethodPut:
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		h.handleUpsertProvider(w, r, rest)
-	case http.MethodDelete:
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		h.handleDeleteProvider(w, r, rest)
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	}
 }
 
 func (h *Handler) handleUpsertProvider(w http.ResponseWriter, r *http.Request, providerID string) {
@@ -306,7 +275,8 @@ func (h *Handler) handleDeleteProvider(w http.ResponseWriter, r *http.Request, p
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "providerId": providerID})
 }
 
-func (h *Handler) handleTestProvider(w http.ResponseWriter, r *http.Request, providerID string) {
+func (h *Handler) handleTestProvider(w http.ResponseWriter, r *http.Request) {
+	providerID := r.PathValue("providerId")
 	prov, err := h.store.GetLLMProvider(r.Context(), providerID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -338,18 +308,6 @@ func (h *Handler) handleTestProvider(w http.ResponseWriter, r *http.Request, pro
 }
 
 func (h *Handler) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
 	var req struct {
 		ProviderID string `json:"providerId,omitempty"`
 		Protocol   string `json:"protocol"`
@@ -444,18 +402,6 @@ func (h *Handler) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleRefreshInstances(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
 	force := r.URL.Query().Get("force") == "1"
 	summary := h.manager.RefreshRunningInstances(r.Context(), force)
 	httputil.WriteJSON(w, http.StatusOK, summary)

@@ -35,10 +35,6 @@ type sessionView struct {
 }
 
 func (h *Handler) handleAccountPage(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
 	if err != nil {
 		http.Redirect(w, r, "/auth/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
@@ -47,106 +43,83 @@ func (h *Handler) handleAccountPage(w http.ResponseWriter, r *http.Request) {
 	serveAccountPage(w, principal.TenantID)
 }
 
-func (h *Handler) handleProfile(w http.ResponseWriter, r *http.Request) {
-	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
+func (h *Handler) handleGetProfile(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	st := h.auth.Store()
 	if st == nil {
 		http.Error(w, "user account store unavailable", http.StatusServiceUnavailable)
 		return
 	}
-
-	switch r.Method {
-	case http.MethodGet:
-		user, err := st.GetUser(r.Context(), principal.TenantID)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				http.Error(w, "user profile not found", http.StatusNotFound)
-				return
-			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+	user, err := st.GetUser(r.Context(), principal.TenantID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "user profile not found", http.StatusNotFound)
 			return
 		}
-		httputil.WriteJSON(w, http.StatusOK, map[string]any{
-			"profile": profileView{
-				Username:           user.Username,
-				TenantID:           user.Username,
-				DisplayName:        user.DisplayName,
-				Email:              user.Email,
-				MustChangePassword: user.MustChangePassword,
-				LastLoginAt:        user.LastLoginAt,
-				CreatedAt:          user.CreatedAt,
-				WorkspaceURL:       "/u/" + user.Username + "/",
-			},
-		})
-
-	case http.MethodPatch:
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		var req struct {
-			DisplayName string `json:"displayName"`
-			Email       string `json:"email"`
-		}
-		if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
-			http.Error(w, "invalid json payload", http.StatusBadRequest)
-			return
-		}
-		displayName := strings.TrimSpace(req.DisplayName)
-		email := strings.TrimSpace(req.Email)
-		if err := auth.ValidateDisplayName(displayName); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		if err := auth.ValidateEmail(email); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		updated, err := st.UpdateUserProfile(r.Context(), principal.TenantID, displayName, email)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				http.Error(w, "user profile not found", http.StatusNotFound)
-				return
-			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		httputil.WriteJSON(w, http.StatusOK, map[string]any{
-			"profile": profileView{
-				Username:           updated.Username,
-				TenantID:           updated.Username,
-				DisplayName:        updated.DisplayName,
-				Email:              updated.Email,
-				MustChangePassword: updated.MustChangePassword,
-				LastLoginAt:        updated.LastLoginAt,
-				CreatedAt:          updated.CreatedAt,
-				WorkspaceURL:       "/u/" + updated.Username + "/",
-			},
-		})
-
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{
+		"profile": profileView{
+			Username:           user.Username,
+			TenantID:           user.Username,
+			DisplayName:        user.DisplayName,
+			Email:              user.Email,
+			MustChangePassword: user.MustChangePassword,
+			LastLoginAt:        user.LastLoginAt,
+			CreatedAt:          user.CreatedAt,
+			WorkspaceURL:       "/u/" + user.Username + "/",
+		},
+	})
 }
 
-func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	st := h.auth.Store()
+	if st == nil {
+		http.Error(w, "user account store unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
+	var req struct {
+		DisplayName string `json:"displayName"`
+		Email       string `json:"email"`
+	}
+	if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
+		http.Error(w, "invalid json payload", http.StatusBadRequest)
 		return
 	}
-	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
+	displayName := strings.TrimSpace(req.DisplayName)
+	email := strings.TrimSpace(req.Email)
+	if err := auth.ValidateDisplayName(displayName); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := auth.ValidateEmail(email); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	updated, err := st.UpdateUserProfile(r.Context(), principal.TenantID, displayName, email)
 	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "user profile not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{
+		"profile": profileView{
+			Username:           updated.Username,
+			TenantID:           updated.Username,
+			DisplayName:        updated.DisplayName,
+			Email:              updated.Email,
+			MustChangePassword: updated.MustChangePassword,
+			LastLoginAt:        updated.LastLoginAt,
+			CreatedAt:          updated.CreatedAt,
+			WorkspaceURL:       "/u/" + updated.Username + "/",
+		},
+	})
+}
+
+func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	st := h.auth.Store()
 	if st == nil {
 		http.Error(w, "user account store unavailable", http.StatusServiceUnavailable)
@@ -233,16 +206,7 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) handleSessionsRoot(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
+func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	st := h.auth.Store()
 	if st == nil {
 		http.Error(w, "user session store unavailable", http.StatusServiceUnavailable)
@@ -269,44 +233,37 @@ func (h *Handler) handleSessionsRoot(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"sessions": out})
 }
 
-func (h *Handler) handleSessionItem(w http.ResponseWriter, r *http.Request) {
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
+func (h *Handler) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	st := h.auth.Store()
 	if st == nil {
 		http.Error(w, "user session store unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	rest := strings.TrimPrefix(r.URL.Path, "/cloud-api/v1/me/sessions/")
-	if rest == "" || strings.Contains(rest, "/") {
+	revoked, err := st.DeleteUserSessions(r.Context(), principal.TenantID, principal.SessionID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"revoked": revoked})
+}
+
+func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	st := h.auth.Store()
+	if st == nil {
+		http.Error(w, "user session store unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	if sessionID == "" || strings.Contains(sessionID, "/") {
 		http.NotFound(w, r)
 		return
 	}
-	if rest == "revoke-others" {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		revoked, err := st.DeleteUserSessions(r.Context(), principal.TenantID, principal.SessionID)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		httputil.WriteJSON(w, http.StatusOK, map[string]any{"revoked": revoked})
-		return
-	}
-	if r.Method != http.MethodDelete {
+	if sessionID == "revoke-others" {
+		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if err := st.DeleteSessionByID(r.Context(), principal.TenantID, rest); err != nil {
+	if err := st.DeleteSessionByID(r.Context(), principal.TenantID, sessionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return
@@ -314,26 +271,13 @@ func (h *Handler) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if rest == principal.SessionID {
+	if sessionID == principal.SessionID {
 		h.auth.ClearSessionCookie(w)
 	}
-	httputil.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "sessionId": rest})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "sessionId": sessionID})
 }
 
-func (h *Handler) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
+func (h *Handler) handleLogoutAll(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	if st := h.auth.Store(); st != nil {
 		_, _ = st.DeleteUserSessions(r.Context(), principal.TenantID, "")
 	}

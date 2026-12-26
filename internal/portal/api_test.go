@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -374,3 +375,374 @@ func TestPortalDiskUsageRedactedLogsAndEnrichedStatus(t *testing.T) {
 	}
 }
 
+func setupPortalTestEnv(t *testing.T, sessionTTL time.Duration) (*http.ServeMux, *Handler, *auth.Authenticator, *store.Store, *noopDriver) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	if sessionTTL > 0 {
+		cfg.SessionTTL = sessionTTL
+		cfg.RememberSessionTTL = sessionTTL * 2
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "portal-test.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	llm, _ := llmproxy.New("https://api.deepseek.com", "", st)
+	drv := &noopDriver{dataDir: dir}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	authenticator := auth.New(auth.Options{
+		SigningSecret:      cfg.AuthSigningSecret,
+		Store:              st,
+		SessionTTL:         cfg.SessionTTL,
+		RememberSessionTTL: cfg.RememberSessionTTL,
+	})
+	h := NewHandler(authenticator, mgr, 10*1024*1024)
+	mux := http.NewServeMux()
+	h.Register(mux)
+	return mux, h, authenticator, st, drv
+}
+
+func createPortalUserSession(t *testing.T, st *store.Store, a *auth.Authenticator, username string, mustChange bool) (*http.Cookie, string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := st.GetUser(ctx, username); err != nil {
+		pwHash, err := auth.HashPassword("portal-password-123")
+		if err != nil {
+			t.Fatalf("HashPassword: %v", err)
+		}
+		if _, err := st.CreateUser(ctx, store.UserRecord{
+			Username:           username,
+			DisplayName:        username,
+			PasswordHash:       pwHash,
+			Status:             store.UserActive,
+			MustChangePassword: mustChange,
+		}); err != nil {
+			t.Fatalf("CreateUser(%s): %v", username, err)
+		}
+	}
+	rawTok, sess, err := a.CreateUserSession(ctx, username, "test-ua", "127.0.0.1", false)
+	if err != nil {
+		t.Fatalf("CreateUserSession(%s): %v", username, err)
+	}
+	return &http.Cookie{Name: auth.SessionCookieName, Value: rawTok}, sess.SessionID
+}
+
+func TestPortalRoutingMethodMatrixAndReservedSessionPath(t *testing.T) {
+	mux, _, authenticator, st, _ := setupPortalTestEnv(t, 0)
+	cookie1, sessID1 := createPortalUserSession(t, st, authenticator, "alice", false)
+	cookie2, _ := createPortalUserSession(t, st, authenticator, "alice", false)
+
+	// 1. Wrong methods return 405 Method Not Allowed across every portal route.
+	wrongMethods := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/account"},
+		{http.MethodDelete, "/cloud-api/v1/me/profile"},
+		{http.MethodGet, "/cloud-api/v1/me/password"},
+		{http.MethodPost, "/cloud-api/v1/me/sessions"},
+		{http.MethodGet, "/cloud-api/v1/me/sessions/revoke-others"},
+		{http.MethodPost, "/cloud-api/v1/me/sessions/sess_abc"},
+		{http.MethodGet, "/cloud-api/v1/me/sessions/sess_abc"},
+		{http.MethodGet, "/cloud-api/v1/me/logout-all"},
+		{http.MethodPost, "/cloud-api/v1/me/status"},
+		{http.MethodPost, "/cloud-api/v1/me/disk-usage"},
+		{http.MethodPost, "/cloud-api/v1/me/logs"},
+		{http.MethodGet, "/cloud-api/v1/me/start"},
+		{http.MethodGet, "/cloud-api/v1/me/stop"},
+		{http.MethodGet, "/cloud-api/v1/me/restart"},
+		{http.MethodPost, "/cloud-api/v1/me/dsh-home/export"},
+		{http.MethodHead, "/cloud-api/v1/me/dsh-home/export"},
+		{http.MethodGet, "/cloud-api/v1/me/dsh-home/import"},
+	}
+	for _, tc := range wrongMethods {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.AddCookie(cookie1)
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s: got %d, want 405", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// 2. Trap 4a: DELETE /cloud-api/v1/me/sessions/revoke-others returns 405 + Allow: POST
+	// both when authenticated and when unauthenticated.
+	for _, tc := range []struct {
+		name   string
+		cookie *http.Cookie
+	}{
+		{"unauthenticated", nil},
+		{"authenticated", cookie1},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodDelete, "/cloud-api/v1/me/sessions/revoke-others", nil)
+		if tc.cookie != nil {
+			req.AddCookie(tc.cookie)
+		}
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodPost {
+			t.Fatalf("DELETE .../revoke-others (%s): got %d Allow=%q, want 405 POST", tc.name, rec.Code, rec.Header().Get("Allow"))
+		}
+	}
+
+	// 3. HEAD /account: 302 unauthenticated, 200 authenticated.
+	recHeadUnauth := httptest.NewRecorder()
+	mux.ServeHTTP(recHeadUnauth, httptest.NewRequest(http.MethodHead, "/account", nil))
+	if recHeadUnauth.Code != http.StatusFound {
+		t.Fatalf("HEAD /account unauthed: got %d, want 302", recHeadUnauth.Code)
+	}
+	recHeadAuth := httptest.NewRecorder()
+	reqHeadAuth := httptest.NewRequest(http.MethodHead, "/account", nil)
+	reqHeadAuth.AddCookie(cookie1)
+	mux.ServeHTTP(recHeadAuth, reqHeadAuth)
+	if recHeadAuth.Code != http.StatusOK {
+		t.Fatalf("HEAD /account authed: got %d, want 200", recHeadAuth.Code)
+	}
+
+	// 4. Empty or multi-segment session paths return 404.
+	for _, path := range []string{"/cloud-api/v1/me/sessions/", "/cloud-api/v1/me/sessions/a/b", "/cloud-api/v1/me/sessions/a%2Fb"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodDelete, path, nil)
+		req.AddCookie(cookie1)
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("DELETE %s: got %d, want 404", path, rec.Code)
+		}
+	}
+
+	// 5. POST revoke-others revokes cookie2, keeps cookie1; DELETE unknown -> 404; DELETE current clears cookie.
+	recRevoke := httptest.NewRecorder()
+	reqRevoke := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/me/sessions/revoke-others", nil)
+	reqRevoke.AddCookie(cookie1)
+	mux.ServeHTTP(recRevoke, reqRevoke)
+	if recRevoke.Code != http.StatusOK || !strings.Contains(recRevoke.Body.String(), `"revoked":1`) {
+		t.Fatalf("POST revoke-others: got %d %s", recRevoke.Code, recRevoke.Body.String())
+	}
+	// Verify cookie2 was revoked.
+	recCheck2 := httptest.NewRecorder()
+	reqCheck2 := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/profile", nil)
+	reqCheck2.AddCookie(cookie2)
+	mux.ServeHTTP(recCheck2, reqCheck2)
+	if recCheck2.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked cookie2 expected 401, got %d", recCheck2.Code)
+	}
+
+	recMissing := httptest.NewRecorder()
+	reqMissing := httptest.NewRequest(http.MethodDelete, "/cloud-api/v1/me/sessions/does-not-exist", nil)
+	reqMissing.AddCookie(cookie1)
+	mux.ServeHTTP(recMissing, reqMissing)
+	if recMissing.Code != http.StatusNotFound {
+		t.Fatalf("DELETE unknown session: got %d, want 404", recMissing.Code)
+	}
+
+	recDelSelf := httptest.NewRecorder()
+	reqDelSelf := httptest.NewRequest(http.MethodDelete, "/cloud-api/v1/me/sessions/"+sessID1, nil)
+	reqDelSelf.AddCookie(cookie1)
+	mux.ServeHTTP(recDelSelf, reqDelSelf)
+	if recDelSelf.Code != http.StatusOK || !strings.Contains(recDelSelf.Body.String(), `"deleted":true`) {
+		t.Fatalf("DELETE current session: got %d %s", recDelSelf.Code, recDelSelf.Body.String())
+	}
+	cleared := false
+	for _, c := range recDelSelf.Result().Cookies() {
+		if c.Name == auth.SessionCookieName && c.MaxAge < 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatal("deleting current session must clear session cookie")
+	}
+}
+
+func TestPortalCSRFProtectionMatrix(t *testing.T) {
+	mux, _, authenticator, st, _ := setupPortalTestEnv(t, 0)
+	cookie, _ := createPortalUserSession(t, st, authenticator, "alice", false)
+
+	csrfRoutes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPatch, "/cloud-api/v1/me/profile"},
+		{http.MethodPost, "/cloud-api/v1/me/password"},
+		{http.MethodPost, "/cloud-api/v1/me/sessions/revoke-others"},
+		{http.MethodDelete, "/cloud-api/v1/me/sessions/sess_123"},
+		{http.MethodPost, "/cloud-api/v1/me/logout-all"},
+		{http.MethodPost, "/cloud-api/v1/me/start"},
+		{http.MethodPost, "/cloud-api/v1/me/stop"},
+		{http.MethodPost, "/cloud-api/v1/me/restart"},
+		{http.MethodGet, "/cloud-api/v1/me/dsh-home/export"},
+		{http.MethodPost, "/cloud-api/v1/me/dsh-home/import"},
+	}
+
+	for _, tc := range csrfRoutes {
+		recFetch := httptest.NewRecorder()
+		reqFetch := httptest.NewRequest(tc.method, "https://dsh.example.com"+tc.path, nil)
+		reqFetch.AddCookie(cookie)
+		reqFetch.Header.Set("Sec-Fetch-Site", "cross-site")
+		mux.ServeHTTP(recFetch, reqFetch)
+		if recFetch.Code != http.StatusForbidden || !strings.Contains(recFetch.Body.String(), "cross-site request rejected") {
+			t.Fatalf("Sec-Fetch-Site cross-site %s %s: got %d %q, want 403", tc.method, tc.path, recFetch.Code, recFetch.Body.String())
+		}
+
+		recOrigin := httptest.NewRecorder()
+		reqOrigin := httptest.NewRequest(tc.method, "https://dsh.example.com"+tc.path, nil)
+		reqOrigin.AddCookie(cookie)
+		reqOrigin.Header.Set("Origin", "https://evil.example.com")
+		mux.ServeHTTP(recOrigin, reqOrigin)
+		if recOrigin.Code != http.StatusForbidden {
+			t.Fatalf("cross-origin Origin %s %s: got %d, want 403", tc.method, tc.path, recOrigin.Code)
+		}
+	}
+}
+
+func TestPortalSlidingVsNonSlidingSessionRenewal(t *testing.T) {
+	ttl := 10 * time.Minute
+	mux, _, authenticator, st, _ := setupPortalTestEnv(t, ttl)
+	ctx := context.Background()
+
+	ageSession := func(cookie *http.Cookie) (string, time.Time) {
+		hash := auth.HashSessionToken(cookie.Value)
+		view, err := st.LookupSessionByTokenHash(ctx, hash)
+		if err != nil {
+			t.Fatalf("LookupSessionByTokenHash: %v", err)
+		}
+		nearExpiry := time.Now().UTC().Add(3 * time.Minute)
+		if err := st.TouchSession(ctx, view.Session.SessionID, time.Now().UTC().Add(-7*time.Minute), &nearExpiry); err != nil {
+			t.Fatalf("TouchSession: %v", err)
+		}
+		return hash, nearExpiry
+	}
+
+	// Non-sliding routes (/status, /disk-usage, /logs) must NOT emit Set-Cookie or extend DB ExpiresAt.
+	cookie1, _ := createPortalUserSession(t, st, authenticator, "alice", false)
+	hash1, nearExpiry1 := ageSession(cookie1)
+
+	for _, path := range []string{"/cloud-api/v1/me/status", "/cloud-api/v1/me/disk-usage", "/cloud-api/v1/me/logs"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(cookie1)
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: got %d %s", path, rec.Code, rec.Body.String())
+		}
+		if len(rec.Result().Cookies()) != 0 {
+			t.Fatalf("GET %s emitted Set-Cookie on non-sliding route: %+v", path, rec.Result().Cookies())
+		}
+		view, err := st.LookupSessionByTokenHash(ctx, hash1)
+		if err != nil {
+			t.Fatalf("LookupSessionByTokenHash after %s: %v", path, err)
+		}
+		if diff := view.Session.ExpiresAt.Sub(nearExpiry1); diff > time.Second || diff < -time.Second {
+			t.Fatalf("GET %s unexpectedly extended ExpiresAt by %v", path, diff)
+		}
+	}
+
+	// Sliding routes (/profile, /sessions, /account) MUST emit Set-Cookie and extend DB ExpiresAt.
+	for _, path := range []string{"/cloud-api/v1/me/profile", "/cloud-api/v1/me/sessions", "/account"} {
+		c, _ := createPortalUserSession(t, st, authenticator, "alice", false)
+		hash, _ := ageSession(c)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(c)
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: got %d %s", path, rec.Code, rec.Body.String())
+		}
+		renewedCookie := false
+		for _, sc := range rec.Result().Cookies() {
+			if sc.Name == auth.SessionCookieName {
+				renewedCookie = true
+			}
+		}
+		if !renewedCookie {
+			t.Fatalf("GET %s expected refreshed %s Set-Cookie", path, auth.SessionCookieName)
+		}
+		view, err := st.LookupSessionByTokenHash(ctx, hash)
+		if err != nil {
+			t.Fatalf("LookupSessionByTokenHash after %s: %v", path, err)
+		}
+		if time.Until(view.Session.ExpiresAt) < 8*time.Minute {
+			t.Fatalf("GET %s did not extend ExpiresAt: remaining=%v", path, time.Until(view.Session.ExpiresAt))
+		}
+	}
+}
+
+func TestPortalMustChangePasswordMatrix(t *testing.T) {
+	mux, handler, authenticator, st, _ := setupPortalTestEnv(t, 0)
+	mustCookie, _ := createPortalUserSession(t, st, authenticator, "bob", true)
+	normalCookie, _ := createPortalUserSession(t, st, authenticator, "carol", false)
+
+	// 1. Blocked routes while MustChangePassword=true -> 403 plain text "password change required"
+	// (including /logs even when allowUserLogs=false, proving MustChangePassword is checked first).
+	handler.SetAllowUserLogs(false)
+	blocked := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/cloud-api/v1/me/logs"},
+		{http.MethodPost, "/cloud-api/v1/me/start"},
+		{http.MethodPost, "/cloud-api/v1/me/stop"},
+		{http.MethodPost, "/cloud-api/v1/me/restart"},
+		{http.MethodGet, "/cloud-api/v1/me/dsh-home/export"},
+		{http.MethodPost, "/cloud-api/v1/me/dsh-home/import"},
+	}
+	for _, tc := range blocked {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.AddCookie(mustCookie)
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || strings.TrimSpace(rec.Body.String()) != "password change required" {
+			t.Fatalf("MustChangePassword %s %s: got %d %q, want 403 'password change required'", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Trap 6: GET /logs with MustChangePassword=false and allowUserLogs=false returns structured JSON 403.
+	recDisabled := httptest.NewRecorder()
+	reqDisabled := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/logs", nil)
+	reqDisabled.AddCookie(normalCookie)
+	mux.ServeHTTP(recDisabled, reqDisabled)
+	if recDisabled.Code != http.StatusForbidden || !strings.HasPrefix(recDisabled.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("allowUserLogs=false GET /logs: got %d ct=%q body=%s", recDisabled.Code, recDisabled.Header().Get("Content-Type"), recDisabled.Body.String())
+	}
+	var logErr struct {
+		Error    string `json:"error"`
+		Disabled bool   `json:"disabled"`
+	}
+	if err := json.Unmarshal(recDisabled.Body.Bytes(), &logErr); err != nil || !logErr.Disabled || logErr.Error != "管理员已关闭用户自助日志查看功能" {
+		t.Fatalf("unexpected disabled logs JSON: %s (err=%v)", recDisabled.Body.String(), err)
+	}
+
+	// 3. Allowed routes while MustChangePassword=true.
+	allowed := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/account", ""},
+		{http.MethodGet, "/cloud-api/v1/me/profile", ""},
+		{http.MethodPatch, "/cloud-api/v1/me/profile", `{"displayName":"Bob Updated","email":"bob@example.com"}`},
+		{http.MethodGet, "/cloud-api/v1/me/sessions", ""},
+		{http.MethodPost, "/cloud-api/v1/me/sessions/revoke-others", ""},
+		{http.MethodGet, "/cloud-api/v1/me/status", ""},
+		{http.MethodGet, "/cloud-api/v1/me/disk-usage", ""},
+		{http.MethodPost, "/cloud-api/v1/me/logout-all", ""},
+	}
+	for _, tc := range allowed {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.AddCookie(mustCookie)
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("allowed MustChangePassword %s %s: got %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+}

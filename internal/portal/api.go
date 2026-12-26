@@ -60,22 +60,79 @@ func (h *Handler) importLimit() int64 {
 	return runtime.DefaultMaxUncompressedBytes
 }
 
+type authOpts struct {
+	renew                   bool
+	csrf                    bool
+	blockMustChangePassword bool
+}
+
+// withUser enforces the route's CSRF, session authentication (sliding vs non-sliding),
+// and MustChangePassword policies before invoking next.
+func (h *Handler) withUser(opts authOpts, next func(http.ResponseWriter, *http.Request, auth.Principal)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if opts.csrf && auth.IsCrossSiteRequest(r) {
+			http.Error(w, "cross-site request rejected", http.StatusForbidden)
+			return
+		}
+		var (
+			principal auth.Principal
+			err       error
+		)
+		if opts.renew {
+			principal, err = h.auth.AuthenticateRequestAndRenew(w, r)
+		} else {
+			principal, err = h.auth.AuthenticateRequest(r)
+		}
+		if err != nil {
+			http.Error(w, "authentication required", http.StatusUnauthorized)
+			return
+		}
+		if opts.blockMustChangePassword && principal.MustChangePassword {
+			http.Error(w, "password change required", http.StatusForbidden)
+			return
+		}
+		next(w, r, principal)
+	}
+}
+
+func methodNotAllowed(allow string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if allow != "" {
+			w.Header().Set("Allow", allow)
+		}
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
 // Register mounts /account and all /cloud-api/v1/me/* routes on mux.
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("/account", h.handleAccountPage)
-	mux.HandleFunc("/cloud-api/v1/me/profile", h.handleProfile)
-	mux.HandleFunc("/cloud-api/v1/me/password", h.handleChangePassword)
-	mux.HandleFunc("/cloud-api/v1/me/sessions", h.handleSessionsRoot)
-	mux.HandleFunc("/cloud-api/v1/me/sessions/", h.handleSessionItem)
-	mux.HandleFunc("/cloud-api/v1/me/logout-all", h.handleLogoutAll)
-	mux.HandleFunc("/cloud-api/v1/me/status", h.handleStatus)
-	mux.HandleFunc("/cloud-api/v1/me/disk-usage", h.handleDiskUsage)
-	mux.HandleFunc("/cloud-api/v1/me/logs", h.handleLogs)
-	mux.HandleFunc("/cloud-api/v1/me/start", h.handleStart)
-	mux.HandleFunc("/cloud-api/v1/me/stop", h.handleStop)
-	mux.HandleFunc("/cloud-api/v1/me/restart", h.handleRestart)
-	mux.HandleFunc("/cloud-api/v1/me/dsh-home/export", h.handleExportHome)
-	mux.HandleFunc("/cloud-api/v1/me/dsh-home/import", h.handleImportHome)
+	// Account workbench UI (redirects to /auth/login on missing/expired session; GET also matches HEAD).
+	mux.HandleFunc("GET /account", h.handleAccountPage)
+
+	// Self-service account & session management (sliding renewal; permitted while MustChangePassword=true).
+	mux.HandleFunc("GET /cloud-api/v1/me/profile", h.withUser(authOpts{renew: true}, h.handleGetProfile))
+	mux.HandleFunc("PATCH /cloud-api/v1/me/profile", h.withUser(authOpts{renew: true, csrf: true}, h.handleUpdateProfile))
+	mux.HandleFunc("POST /cloud-api/v1/me/password", h.withUser(authOpts{renew: true, csrf: true}, h.handleChangePassword))
+	mux.HandleFunc("GET /cloud-api/v1/me/sessions", h.withUser(authOpts{renew: true}, h.handleListSessions))
+	mux.HandleFunc("POST /cloud-api/v1/me/sessions/revoke-others", h.withUser(authOpts{renew: true, csrf: true}, h.handleRevokeOtherSessions))
+	mux.HandleFunc("DELETE /cloud-api/v1/me/sessions/revoke-others", methodNotAllowed(http.MethodPost))
+	mux.HandleFunc("DELETE /cloud-api/v1/me/sessions/{sessionId}", h.withUser(authOpts{renew: true, csrf: true}, h.handleDeleteSession))
+	mux.HandleFunc("POST /cloud-api/v1/me/logout-all", h.withUser(authOpts{renew: true, csrf: true}, h.handleLogoutAll))
+
+	// Passive polling / read-only diagnostics (non-sliding AuthenticateRequest so background polls do not extend sessions).
+	mux.HandleFunc("GET /cloud-api/v1/me/status", h.withUser(authOpts{}, h.handleStatus))
+	mux.HandleFunc("GET /cloud-api/v1/me/disk-usage", h.withUser(authOpts{}, h.handleDiskUsage))
+	mux.HandleFunc("GET /cloud-api/v1/me/logs", h.withUser(authOpts{blockMustChangePassword: true}, h.handleLogs))
+
+	// Workspace lifecycle & $DSH_HOME backup/restore (sliding renewal + CSRF + blocked until password changed).
+	// GET /cloud-api/v1/me/dsh-home/export enforces CSRF even on GET because it quiesces/stops the tenant instance;
+	// HEAD is explicitly rejected with 405 so Go 1.23 GET->HEAD matching cannot trigger a quiesce.
+	mux.HandleFunc("POST /cloud-api/v1/me/start", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleStart))
+	mux.HandleFunc("POST /cloud-api/v1/me/stop", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleStop))
+	mux.HandleFunc("POST /cloud-api/v1/me/restart", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleRestart))
+	mux.HandleFunc("GET /cloud-api/v1/me/dsh-home/export", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleExportHome))
+	mux.HandleFunc("HEAD /cloud-api/v1/me/dsh-home/export", methodNotAllowed(http.MethodGet))
+	mux.HandleFunc("POST /cloud-api/v1/me/dsh-home/import", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleImportHome))
 }
 
 type meStatusView struct {
@@ -92,16 +149,7 @@ type meDiskUsageView struct {
 	ComputedAt time.Time `json:"computedAt"`
 }
 
-func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	principal, err := h.auth.AuthenticateRequest(r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
+func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	status, err := h.manager.Status(r.Context(), principal.TenantID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -114,16 +162,7 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) handleDiskUsage(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	principal, err := h.auth.AuthenticateRequest(r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
+func (h *Handler) handleDiskUsage(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	// Ensure the tenant row exists without triggering an unnecessary live guest HTTP probe.
 	if _, err := h.manager.EnsureTenantRecord(r.Context(), principal.TenantID); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -148,20 +187,7 @@ func (h *Handler) handleDiskUsage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	principal, err := h.auth.AuthenticateRequest(r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
-	if principal.MustChangePassword {
-		http.Error(w, "password change required", http.StatusForbidden)
-		return
-	}
+func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	if !h.allowUserLogs.Load() {
 		httputil.WriteJSON(w, http.StatusForbidden, map[string]any{
 			"error":    "管理员已关闭用户自助日志查看功能",
@@ -197,24 +223,7 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteJSON(w, http.StatusOK, logs)
 }
 
-func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
-	if principal.MustChangePassword {
-		http.Error(w, "password change required", http.StatusForbidden)
-		return
-	}
+func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	if _, err := h.manager.EnsureRunning(r.Context(), principal.TenantID); err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -223,24 +232,7 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteJSON(w, http.StatusOK, status)
 }
 
-func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
-	if principal.MustChangePassword {
-		http.Error(w, "password change required", http.StatusForbidden)
-		return
-	}
+func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	force := r.URL.Query().Get("force") == "1"
 	if err := h.manager.StopInstance(r.Context(), principal.TenantID, force); err != nil {
 		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
@@ -254,24 +246,7 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteJSON(w, http.StatusOK, status)
 }
 
-func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
-	if principal.MustChangePassword {
-		http.Error(w, "password change required", http.StatusForbidden)
-		return
-	}
+func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	force := r.URL.Query().Get("force") == "1"
 	if err := h.manager.StopInstance(r.Context(), principal.TenantID, force); err != nil {
 		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
@@ -290,27 +265,10 @@ func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleExportHome stops the tenant instance cleanly and streams a Desktop-compatible .dsh tar.gz archive.
-func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
-	if principal.MustChangePassword {
-		http.Error(w, "password change required", http.StatusForbidden)
-		return
-	}
+func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	force := r.URL.Query().Get("force") == "1"
 	headersWritten := false
-	err = h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
+	err := h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
 		if archiver, ok := h.manager.Driver().(runtime.HomeArchiver); ok {
 			w.Header().Set("Content-Type", "application/gzip")
 			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "dsh-home-"+principal.TenantID+".tar.gz"))
@@ -353,29 +311,12 @@ func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleImportHome stops the tenant instance, validates a Desktop ~/.dsh tar.gz archive, and swaps it atomically.
-func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-	principal, err := h.auth.AuthenticateRequestAndRenew(w, r)
-	if err != nil {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
-		return
-	}
-	if principal.MustChangePassword {
-		http.Error(w, "password change required", http.StatusForbidden)
-		return
-	}
+func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	force := r.URL.Query().Get("force") == "1"
 	limit := h.importLimit()
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 
-	err = h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
+	err := h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
 		if archiver, ok := h.manager.Driver().(runtime.HomeArchiver); ok {
 			return archiver.ImportDshHome(r.Context(), principal.TenantID, r.Body, limit)
 		}

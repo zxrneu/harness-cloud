@@ -51,29 +51,6 @@ type forceActionRequest struct {
 	Force bool `json:"force,omitempty"`
 }
 
-func (h *Handler) handleInstancesRoot(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	if h.manager == nil {
-		http.Error(w, "orchestrator manager unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	switch r.Method {
-	case http.MethodGet:
-		h.handleListInstances(w, r)
-	case http.MethodPost:
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		h.handleCreateTenant(w, r)
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	}
-}
-
 func (h *Handler) handleListInstances(w http.ResponseWriter, r *http.Request) {
 	items, err := h.manager.ListInstances(r.Context())
 	if err != nil {
@@ -143,185 +120,101 @@ func (h *Handler) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteJSON(w, http.StatusCreated, map[string]any{"instance": view})
 }
 
-func (h *Handler) handleInstanceItem(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
+func (h *Handler) handleGetInstance(w http.ResponseWriter, r *http.Request, tenantID string) {
+	view, err := h.manager.GetInstanceDetail(r.Context(), tenantID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "tenant not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if h.manager == nil {
-		http.Error(w, "orchestrator manager unavailable", http.StatusServiceUnavailable)
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
+}
+
+func (h *Handler) handleStartInstance(w http.ResponseWriter, r *http.Request, tenantID string) {
+	view, err := h.manager.StartExistingInstance(r.Context(), tenantID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "tenant not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	rest := strings.TrimPrefix(r.URL.Path, "/cloud-api/v1/admin/instances/")
-	if rest == "" {
-		http.NotFound(w, r)
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
+}
+
+func (h *Handler) handleStopInstance(w http.ResponseWriter, r *http.Request, tenantID string) {
+	force := parseForceFlag(w, r)
+	view, err := h.manager.StopExistingInstance(r.Context(), tenantID, force)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "tenant not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	var tenantID, action string
-	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
-		tenantID = rest[:slash]
-		action = rest[slash+1:]
-	} else {
-		tenantID = rest
-	}
-	if strings.Contains(action, "/") {
-		http.NotFound(w, r)
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
+}
+
+func (h *Handler) handleRestartInstance(w http.ResponseWriter, r *http.Request, tenantID string) {
+	force := parseForceFlag(w, r)
+	view, err := h.manager.RestartInstance(r.Context(), tenantID, force)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "tenant not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	if err := auth.ValidateTenantID(tenantID); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
+}
+
+func (h *Handler) handleInstanceDiskUsage(w http.ResponseWriter, r *http.Request, tenantID string) {
+	usage, err := h.manager.ComputeDiskUsage(r.Context(), tenantID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "tenant not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	httputil.WriteJSON(w, http.StatusOK, usage)
+}
 
-	switch action {
-	case "":
-		switch r.Method {
-		case http.MethodGet:
-			view, err := h.manager.GetInstanceDetail(r.Context(), tenantID)
-			if err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					http.Error(w, "tenant not found", http.StatusNotFound)
-					return
-				}
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
-		case http.MethodDelete:
-			if auth.IsCrossSiteRequest(r) {
-				http.Error(w, "cross-site request rejected", http.StatusForbidden)
-				return
-			}
-			h.handleDeleteTenant(w, r, tenantID)
-		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		}
-
-	case "start":
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+func (h *Handler) handleInstanceLogs(w http.ResponseWriter, r *http.Request, tenantID string) {
+	tail := 200
+	if raw := strings.TrimSpace(r.URL.Query().Get("tail")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			http.Error(w, "tail must be a positive integer", http.StatusBadRequest)
 			return
 		}
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		view, err := h.manager.StartExistingInstance(r.Context(), tenantID)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				http.Error(w, "tenant not found", http.StatusNotFound)
-				return
-			}
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
-		}
-		httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
-
-	case "stop":
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		force := parseForceFlag(w, r)
-		view, err := h.manager.StopExistingInstance(r.Context(), tenantID, force)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				http.Error(w, "tenant not found", http.StatusNotFound)
-				return
-			}
-			if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
-				http.Error(w, err.Error(), http.StatusConflict)
-				return
-			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
-
-	case "restart":
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		force := parseForceFlag(w, r)
-		view, err := h.manager.RestartInstance(r.Context(), tenantID, force)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				http.Error(w, "tenant not found", http.StatusNotFound)
-				return
-			}
-			if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
-				http.Error(w, err.Error(), http.StatusConflict)
-				return
-			}
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
-		}
-		httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
-
-	case "quotas":
-		if r.Method != http.MethodPatch && r.Method != http.MethodPut {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		h.handleUpdateTenantQuotas(w, r, tenantID)
-
-	case "disk-usage":
-		if r.Method != http.MethodGet {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		usage, err := h.manager.ComputeDiskUsage(r.Context(), tenantID)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				http.Error(w, "tenant not found", http.StatusNotFound)
-				return
-			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		httputil.WriteJSON(w, http.StatusOK, usage)
-
-	case "logs":
-		if r.Method != http.MethodGet {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		tail := 200
-		if raw := strings.TrimSpace(r.URL.Query().Get("tail")); raw != "" {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n <= 0 {
-				http.Error(w, "tail must be a positive integer", http.StatusBadRequest)
-				return
-			}
-			tail = n
-		}
-		logs, err := h.manager.ReadInstanceLogs(r.Context(), tenantID, tail)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				http.Error(w, "tenant not found", http.StatusNotFound)
-				return
-			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		httputil.WriteJSON(w, http.StatusOK, logs)
-
-	default:
-		http.NotFound(w, r)
+		tail = n
 	}
+	logs, err := h.manager.ReadInstanceLogs(r.Context(), tenantID, tail)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "tenant not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, logs)
 }
 
 func (h *Handler) handleUpdateTenantQuotas(w http.ResponseWriter, r *http.Request, tenantID string) {

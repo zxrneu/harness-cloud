@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/auth"
 	"github.com/deepseek-ai/dsh-cloud/internal/config"
 	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 )
@@ -99,28 +98,9 @@ type resetConfigRequest struct {
 	Fields []string `json:"fields"`
 }
 
-func (h *Handler) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	if h.runtimeCfg == nil {
-		http.Error(w, "runtime configuration store is not enabled", http.StatusNotImplemented)
-		return
-	}
-	switch r.Method {
-	case http.MethodGet:
-		snap := h.runtimeCfg.Snapshot()
-		httputil.WriteJSON(w, http.StatusOK, h.buildConfigResponse(snap, nil))
-	case http.MethodPut:
-		if auth.IsCrossSiteRequest(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
-			return
-		}
-		h.handleUpdateAdminConfig(w, r)
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	}
+func (h *Handler) handleGetAdminConfig(w http.ResponseWriter, _ *http.Request) {
+	snap := h.runtimeCfg.Snapshot()
+	httputil.WriteJSON(w, http.StatusOK, h.buildConfigResponse(snap, nil))
 }
 
 func (h *Handler) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request) {
@@ -188,24 +168,7 @@ func (h *Handler) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request
 	httputil.WriteJSON(w, http.StatusOK, h.buildConfigResponse(after, affected))
 }
 
-func (h *Handler) handleAdminConfigReload(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-	if h.runtimeCfg == nil {
-		http.Error(w, "runtime configuration store is not enabled", http.StatusNotImplemented)
-		return
-	}
-
+func (h *Handler) handleAdminConfigReload(w http.ResponseWriter, _ *http.Request) {
 	before, after, err := h.runtimeCfg.ReloadFromDiskWithDiff()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -216,23 +179,6 @@ func (h *Handler) handleAdminConfigReload(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) handleAdminConfigReset(w http.ResponseWriter, r *http.Request) {
-	if _, status, err := h.auth.AuthenticateAdmin(r); err != nil {
-		http.Error(w, err.Error(), status)
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if auth.IsCrossSiteRequest(r) {
-		http.Error(w, "cross-site request rejected", http.StatusForbidden)
-		return
-	}
-	if h.runtimeCfg == nil {
-		http.Error(w, "runtime configuration store is not enabled", http.StatusNotImplemented)
-		return
-	}
-
 	var req resetConfigRequest
 	if err := httputil.DecodeJSON(w, r, 64<<10, &req); err != nil {
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
