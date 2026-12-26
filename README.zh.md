@@ -133,8 +133,8 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 管理员可通过 `/admin` 的「动态配置中心」或 `/cloud-api/v1/admin/config*` REST 接口在运行期热更新控制面配置，无需重启 `dsh-cloud`：
 
 - **覆盖模型与优先级**：启动期 CLI 参数与环境变量作为不可变基线，界面修改的覆盖项以 `0600` 权限原子写入 `<data-dir>/runtime-config.json`（仅记录被覆盖字段，重启自动保持），优先级为：`runtime-config.json` > CLI 参数 > 环境变量 > 内置默认值。
-- **支持动态调整的 23 项配置与生效时机**：
-  - **立即生效**：`idleTimeout`、`idleCheckInterval`（自动重置后台巡检定时器）、`scheduleWakeLead`（自动重置定时唤醒定时器）、`scheduleMinAwake`、`wakeHoldTimeout`、`maxImportArchiveBytes`、`allowSelfRegistration`、`sessionTtl`、`rememberSessionTtl`、`oidcIssuer`、`oidcJwksUrl`（变更时自动清空 JWKS 缓存）、`upstreamLlmBaseUrl`、`masterDeepSeekApiKey`（宿主机隔离存储，API 永不回传明文，并防跨 Origin 外泄）。
+- **支持动态调整的 27 项配置与生效时机**：
+  - **立即生效**：`idleTimeout`、`idleCheckInterval`（自动重置后台巡检定时器）、`scheduleWakeLead`（自动重置定时唤醒定时器）、`scheduleMinAwake`、`wakeHoldTimeout`、`maxImportArchiveBytes`、`allowSelfRegistration`、`workspaceShellEnabled`（控制 `/u/<tenant>/` 悬浮云控外壳注入）、`allowUserLogs`（控制用户自助查看脱敏实例日志）、`sessionTtl`、`rememberSessionTtl`、`oidcIssuer`、`oidcJwksUrl`（变更时自动清空 JWKS 缓存）、`upstreamLlmBaseUrl`、`masterDeepSeekApiKey`（宿主机隔离存储，API 永不回传明文，并防跨 Origin 外泄）。
   - **下次启动 / 停机生效**：`bootTimeout`、`stopGracePeriod`、`defaultCpuMilli`、`defaultMemoryBytes`、`nodeMaxOldSpacePercent`、`outboundHttpProxy`、`containerImage`（Podman）、`llmProxyContainerHost`。修改容器启动参数且存在运行中实例时，控制台会提示一键滚动刷新运行中实例。
   - **新租户生效**：`defaultDiskQuotaBytes`、`defaultLlmTokenQuota`（仅作为新租户初始配额，不强改老租户记录）。
 - **宿主机手工编辑与一键恢复**：可直接在宿主机编辑 `<data-dir>/runtime-config.json`，随后点击控制台「从磁盘重载」或调用 `POST /cloud-api/v1/admin/config/reload` 校验并热加载（坏 JSON 会被拒绝且不影响当前运行态）；也可通过界面或 `POST /cloud-api/v1/admin/config/reset` 单项或全部恢复为启动默认值。
@@ -151,7 +151,7 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 
 ## 配置说明
 
-所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数（CLI 参数优先于环境变量）；上述 23 项动态配置还可在运行期通过 `/admin` 或 `<data-dir>/runtime-config.json` 覆盖并热生效。
+所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数（CLI 参数优先于环境变量）；上述 27 项动态配置还可在运行期通过 `/admin` 或 `<data-dir>/runtime-config.json` 覆盖并热生效。
 
 ### 服务、运行时与存储
 
@@ -177,6 +177,8 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 |---|---|---|---|
 | — | `DSH_CLOUD_AUTH_SECRET` | 进程级随机生成（启动告警） | 管理员会话 Cookie 与 Bearer JWT 的 HS256 签名密钥（生产环境建议显式配置 32+ 字节随机值） |
 | `--allow-self-registration` | `DSH_CLOUD_ALLOW_SELF_REGISTRATION` | `true` | 是否允许用户在 `/auth/register` 开放自助注册（支持 `/admin` 动态热开关） |
+| `--workspace-shell` | `DSH_CLOUD_WORKSPACE_SHELL_ENABLED` | `true` | 是否在 `/u/<tenant>/` 顶层 HTML 注入 Shadow DOM 悬浮云控外壳（支持 `/admin` 动态热开关） |
+| `--allow-user-logs` | `DSH_CLOUD_ALLOW_USER_LOGS` | `true` | 是否允许普通用户自助查看本人脱敏后的实例运行日志（支持 `/admin` 动态热开关） |
 | — | `DSH_CLOUD_SESSION_TTL` | `24h` | 普通登录有状态会话有效期（过半自动滑动续期） |
 | — | `DSH_CLOUD_REMEMBER_SESSION_TTL` | `168h` | 勾选「记住我」后的有状态会话有效期（需 `>= sessionTtl`） |
 | — | `DSH_CLOUD_OIDC_ISSUER` | `""` | RS256 OIDC JWT 校验期望的 `iss` 声明 |
@@ -249,7 +251,9 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/cloud-api/v1/me/status` | 查询租户实例状态、驱动、最近流量时间、下次定时任务、Token 配额与 `activeTasks` |
+| `GET` | `/cloud-api/v1/me/status` | 查询租户实例状态、驱动、运行时长、空闲休眠倒计时、活跃任务细分、Token/磁盘配额与 `allowUserLogs` 状态 |
+| `GET` | `/cloud-api/v1/me/disk-usage` | 按需统计当前租户持久化数据卷磁盘占用与文件数（不暴露宿主机路径） |
+| `GET` | `/cloud-api/v1/me/logs` | 读取经服务端脱敏后的本人实例最近运行日志（`?tail=200`，受 `allowUserLogs` 热开关控制） |
 | `POST` | `/cloud-api/v1/me/start` | 拉起当前租户实例 |
 | `POST` | `/cloud-api/v1/me/stop` | 优雅停止实例（存在活跃任务时返回 `409`，传 `?force=1` 可强制停止） |
 | `POST` | `/cloud-api/v1/me/restart` | 重启实例（支持 `?force=1`） |

@@ -38,6 +38,8 @@ type Config struct {
 	OIDCIssuer            string
 	OIDCJWKSURL           string
 	AllowSelfRegistration bool
+	WorkspaceShellEnabled bool
+	AllowUserLogs         bool
 	SessionTTL            time.Duration
 	RememberSessionTTL    time.Duration
 	UpstreamLLMBaseURL    string
@@ -97,6 +99,8 @@ func Default() Config {
 		OIDCIssuer:            os.Getenv("DSH_CLOUD_OIDC_ISSUER"),
 		OIDCJWKSURL:           os.Getenv("DSH_CLOUD_OIDC_JWKS_URL"),
 		AllowSelfRegistration: envBool("DSH_CLOUD_ALLOW_SELF_REGISTRATION", true),
+		WorkspaceShellEnabled: envBool("DSH_CLOUD_WORKSPACE_SHELL_ENABLED", true),
+		AllowUserLogs:         envBool("DSH_CLOUD_ALLOW_USER_LOGS", true),
 		SessionTTL:            envDuration("DSH_CLOUD_SESSION_TTL", 24*time.Hour),
 		RememberSessionTTL:    envDuration("DSH_CLOUD_REMEMBER_SESSION_TTL", 168*time.Hour),
 		UpstreamLLMBaseURL:    envOr("DSH_CLOUD_UPSTREAM_LLM_URL", "https://api.deepseek.com"),

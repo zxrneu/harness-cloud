@@ -377,6 +377,8 @@ func TestAdminDynamicConfigAPIAndEmbeddedAssets(t *testing.T) {
 			"idleTimeout": "35m",
 			"defaultCpuMilli": 3000,
 			"allowSelfRegistration": false,
+			"workspaceShellEnabled": false,
+			"allowUserLogs": false,
 			"sessionTtl": "12h",
 			"rememberSessionTtl": "336h"
 		},
@@ -391,10 +393,10 @@ func TestAdminDynamicConfigAPIAndEmbeddedAssets(t *testing.T) {
 	if err := json.Unmarshal(recPut.Body.Bytes(), &updated); err != nil {
 		t.Fatalf("decode PUT config: %v", err)
 	}
-	if updated.Dynamic.IdleTimeout != "35m" || updated.Dynamic.DefaultCPUMilli != 3000 || updated.Dynamic.AllowSelfRegistration || updated.Dynamic.SessionTTL != "12h" || updated.Dynamic.RememberSessionTTL != "336h" || updated.Dynamic.HasMasterDeepSeekAPIKey {
+	if updated.Dynamic.IdleTimeout != "35m" || updated.Dynamic.DefaultCPUMilli != 3000 || updated.Dynamic.AllowSelfRegistration || updated.Dynamic.WorkspaceShellEnabled || updated.Dynamic.AllowUserLogs || updated.Dynamic.SessionTTL != "12h" || updated.Dynamic.RememberSessionTTL != "336h" || updated.Dynamic.HasMasterDeepSeekAPIKey {
 		t.Fatalf("unexpected updated dynamic view: %+v", updated.Dynamic)
 	}
-	if !updated.OverriddenFields["idleTimeout"] || !updated.OverriddenFields["masterDeepSeekApiKey"] {
+	if !updated.OverriddenFields["idleTimeout"] || !updated.OverriddenFields["workspaceShellEnabled"] || !updated.OverriddenFields["allowUserLogs"] || !updated.OverriddenFields["masterDeepSeekApiKey"] {
 		t.Fatalf("expected overridden flags set: %+v", updated.OverriddenFields)
 	}
 

@@ -63,6 +63,8 @@ type DynamicConfigView struct {
 	CubeSandboxTemplateID       string `json:"cubeSandboxTemplateId"`
 	LLMProxyContainerHost       string `json:"llmProxyContainerHost"`
 	AllowSelfRegistration       bool   `json:"allowSelfRegistration"`
+	WorkspaceShellEnabled       bool   `json:"workspaceShellEnabled"`
+	AllowUserLogs               bool   `json:"allowUserLogs"`
 	SessionTTL                  string `json:"sessionTtl"`
 	RememberSessionTTL          string `json:"rememberSessionTtl"`
 	OIDCIssuer                  string `json:"oidcIssuer"`
@@ -352,6 +354,8 @@ func toDynamicConfigView(c config.Config) DynamicConfigView {
 		CubeSandboxTemplateID:       c.CubeSandboxTemplateID,
 		LLMProxyContainerHost:       c.LLMProxyContainerHost,
 		AllowSelfRegistration:       c.AllowSelfRegistration,
+		WorkspaceShellEnabled:       c.WorkspaceShellEnabled,
+		AllowUserLogs:               c.AllowUserLogs,
 		SessionTTL:                  config.FormatDuration(c.SessionTTL),
 		RememberSessionTTL:          config.FormatDuration(c.RememberSessionTTL),
 		OIDCIssuer:                  c.OIDCIssuer,
@@ -519,6 +523,18 @@ func applyRawOverride(dst *config.DynamicOverrides, key string, raw []byte) erro
 			return fmt.Errorf("allowSelfRegistration must be a boolean")
 		}
 		dst.AllowSelfRegistration = &v
+	case "workspaceShellEnabled":
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("workspaceShellEnabled must be a boolean")
+		}
+		dst.WorkspaceShellEnabled = &v
+	case "allowUserLogs":
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("allowUserLogs must be a boolean")
+		}
+		dst.AllowUserLogs = &v
 	case "sessionTtl":
 		var v string
 		if err := json.Unmarshal(raw, &v); err != nil {

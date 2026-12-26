@@ -168,7 +168,7 @@ func TestGatewayRoutingTenantIsolationCookieRewriteAndWebSocket(t *testing.T) {
 	reqWake.Header.Set("Accept", "text/html")
 	recWake := httptest.NewRecorder()
 	mux.ServeHTTP(recWake, reqWake)
-	if recWake.Code != http.StatusOK || !strings.Contains(recWake.Body.String(), "Waking your DeepSeek Harness workspace") {
+	if recWake.Code != http.StatusOK || !strings.Contains(recWake.Body.String(), "正在唤醒你的 DeepSeek Harness 工作区") {
 		t.Fatalf("expected waking HTML page, got %d body=%q", recWake.Code, recWake.Body.String())
 	}
 

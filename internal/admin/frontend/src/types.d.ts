@@ -31,6 +31,8 @@ export type DynamicFieldKey =
   | 'cubeSandboxTemplateId'
   | 'llmProxyContainerHost'
   | 'allowSelfRegistration'
+  | 'workspaceShellEnabled'
+  | 'allowUserLogs'
   | 'sessionTtl'
   | 'rememberSessionTtl'
   | 'oidcIssuer'
@@ -87,6 +89,8 @@ export interface DynamicConfigView {
   cubeSandboxTemplateId: string;
   llmProxyContainerHost: string;
   allowSelfRegistration: boolean;
+  workspaceShellEnabled: boolean;
+  allowUserLogs: boolean;
   sessionTtl: string;
   rememberSessionTtl: string;
   oidcIssuer: string;

@@ -131,8 +131,8 @@ Administrators can monitor and operate all tenant instances directly from `/admi
 Administrators can hot-reload control-plane settings at runtime via `/admin` (Dynamic Config Center) or `/cloud-api/v1/admin/config*` without restarting `dsh-cloud`:
 
 - **Override model & precedence**: Startup CLI flags and environment variables form the immutable baseline. UI edits are persisted atomically to `<data-dir>/runtime-config.json` (`0600`, storing only overridden fields and surviving restarts) with precedence: `runtime-config.json` > CLI flags > environment variables > built-in defaults.
-- **23 hot-reloadable settings & effective timing**:
-  - **Immediate**: `idleTimeout`, `idleCheckInterval` (resets reaper ticker), `scheduleWakeLead` (resets schedule-wake ticker), `scheduleMinAwake`, `wakeHoldTimeout`, `maxImportArchiveBytes`, `allowSelfRegistration`, `sessionTtl`, `rememberSessionTtl`, `oidcIssuer`, `oidcJwksUrl` (invalidates cached JWKS), `upstreamLlmBaseUrl`, and `masterDeepSeekApiKey` (stored host-only, always redacted in API responses, protected against cross-origin exfiltration).
+- **27 hot-reloadable settings & effective timing**:
+  - **Immediate**: `idleTimeout`, `idleCheckInterval` (resets reaper ticker), `scheduleWakeLead` (resets schedule-wake ticker), `scheduleMinAwake`, `wakeHoldTimeout`, `maxImportArchiveBytes`, `allowSelfRegistration`, `workspaceShellEnabled` (controls `/u/<tenant>/` Shadow DOM workspace shell injection), `allowUserLogs` (controls tenant self-service redacted logs), `sessionTtl`, `rememberSessionTtl`, `oidcIssuer`, `oidcJwksUrl` (invalidates cached JWKS), `upstreamLlmBaseUrl`, and `masterDeepSeekApiKey` (stored host-only, always redacted in API responses, protected against cross-origin exfiltration).
   - **Next boot / stop**: `bootTimeout`, `stopGracePeriod`, `defaultCpuMilli`, `defaultMemoryBytes`, `nodeMaxOldSpacePercent`, `outboundHttpProxy`, `containerImage` (Podman), and `llmProxyContainerHost`. When container-level settings change while instances are running, the console prompts to rolling-refresh running instances.
   - **New tenants**: `defaultDiskQuotaBytes` and `defaultLlmTokenQuota` (applied to newly created tenants without mutating existing tenant quotas).
 - **Host editing & reset**: Operators may edit `<data-dir>/runtime-config.json` directly on the host and trigger **Reload from disk** (`POST /cloud-api/v1/admin/config/reload`) to validate and apply live (invalid JSON is rejected without disturbing live state), or reset individual/all fields back to startup defaults (`POST /cloud-api/v1/admin/config/reset`).
@@ -149,7 +149,7 @@ Administrators manage shared LLM providers via `/admin#llm` or the `/cloud-api/v
 
 ## Configuration
 
-All settings can be configured via environment variables; common options also accept CLI flags (flags override environment variables). The 23 dynamic settings listed above can additionally be overridden and hot-reloaded at runtime via `/admin` or `<data-dir>/runtime-config.json`.
+All settings can be configured via environment variables; common options also accept CLI flags (flags override environment variables). The 27 dynamic settings listed above can additionally be overridden and hot-reloaded at runtime via `/admin` or `<data-dir>/runtime-config.json`.
 
 ### Server, Driver & Storage
 
@@ -175,6 +175,8 @@ All settings can be configured via environment variables; common options also ac
 |---|---|---|---|
 | — | `DSH_CLOUD_AUTH_SECRET` | ephemeral random (warned) | HS256 signing secret for admin session cookies and Bearer JWTs (set a fixed 32+ byte secret in production) |
 | `--allow-self-registration` | `DSH_CLOUD_ALLOW_SELF_REGISTRATION` | `true` | Allow public user self-registration at `/auth/register` (hot-toggleable in `/admin`) |
+| `--workspace-shell` | `DSH_CLOUD_WORKSPACE_SHELL_ENABLED` | `true` | Inject unobtrusive Shadow DOM cloud workspace shell into `/u/<tenant>/` HTML (hot-toggleable in `/admin`) |
+| `--allow-user-logs` | `DSH_CLOUD_ALLOW_USER_LOGS` | `true` | Allow end users to view their own redacted instance logs (hot-toggleable in `/admin`) |
 | — | `DSH_CLOUD_SESSION_TTL` | `24h` | Standard stateful user session lifetime (sliding renewal at half-TTL) |
 | — | `DSH_CLOUD_REMEMBER_SESSION_TTL` | `168h` | "Remember me" stateful user session lifetime (must be `>= sessionTtl`) |
 | — | `DSH_CLOUD_OIDC_ISSUER` | `""` | Expected `iss` claim for RS256 OIDC JWT validation |
@@ -234,7 +236,9 @@ Requires `dsh_cloud_session` cookie or `Authorization: Bearer <jwt>`.
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/cloud-api/v1/me/status` | Returns tenant state, driver, last traffic, next schedule, token usage/quota, and `activeTasks` |
+| `GET` | `/cloud-api/v1/me/status` | Returns tenant state, driver, uptime, idle timeout, live activity breakdown, token/disk quotas, and `allowUserLogs` |
+| `GET` | `/cloud-api/v1/me/disk-usage` | Computes on-demand disk consumption and file count for the tenant's volume (host paths redacted) |
+| `GET` | `/cloud-api/v1/me/logs` | Reads recent server-redacted stdout/stderr logs (`?tail=200`; governed by `allowUserLogs`) |
 | `POST` | `/cloud-api/v1/me/start` | Wakes the tenant instance if stopped |
 | `POST` | `/cloud-api/v1/me/stop` | Gracefully stops the instance (`409` if active tasks exist; pass `?force=1` to override) |
 | `POST` | `/cloud-api/v1/me/restart` | Stops and restarts the instance (`?force=1` supported) |

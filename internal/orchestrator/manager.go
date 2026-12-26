@@ -60,16 +60,23 @@ type ActiveInstance struct {
 
 // TenantStatus summarizes both durable store state and live runtime state for Portal APIs.
 type TenantStatus struct {
-	TenantID        string              `json:"tenantId"`
-	State           store.InstanceState `json:"state"`
-	Driver          string              `json:"driver"`
-	NodeID          string              `json:"nodeId"`
-	LastTrafficAt   time.Time           `json:"lastTrafficAt"`
-	NextScheduledAt *time.Time          `json:"nextScheduledAt,omitempty"`
-	LLMTokenQuota   int64               `json:"llmTokenQuota"`
-	LLMTokensUsed   int64               `json:"llmTokensUsed"`
-	ActiveTasks     bool                `json:"activeTasks"`
-	LastError       string              `json:"lastError,omitempty"`
+	TenantID              string              `json:"tenantId"`
+	State                 store.InstanceState `json:"state"`
+	Driver                string              `json:"driver"`
+	NodeID                string              `json:"nodeId"`
+	StartedAt             *time.Time          `json:"startedAt,omitempty"`
+	LastTrafficAt         time.Time           `json:"lastTrafficAt"`
+	IdleTimeoutSeconds    int64               `json:"idleTimeoutSeconds"`
+	MinAwakeUntil         *time.Time          `json:"minAwakeUntil,omitempty"`
+	NextScheduledAt       *time.Time          `json:"nextScheduledAt,omitempty"`
+	DiskQuotaBytes        int64               `json:"diskQuotaBytes"`
+	LLMTokenQuota         int64               `json:"llmTokenQuota"`
+	LLMTokensUsed         int64               `json:"llmTokensUsed"`
+	ActiveTasks           bool                `json:"activeTasks"`
+	Activity              *GuestActivity      `json:"activity,omitempty"`
+	Quiesced              bool                `json:"quiesced,omitempty"`
+	MaxImportArchiveBytes int64               `json:"maxImportArchiveBytes"`
+	LastError             string              `json:"lastError,omitempty"`
 }
 
 // ErrActiveTasksBlockStop indicates a portal export/stop refused to interrupt active work without force.
@@ -741,6 +748,33 @@ func (m *Manager) WithQuiescedTenant(ctx context.Context, tenantID string, force
 	return fn(volumePath)
 }
 
+// EnsureTenantRecord guarantees the tenant's volume and SQLite control-plane row exist without
+// waking the instance or probing the live guest over HTTP.
+func (m *Manager) EnsureTenantRecord(ctx context.Context, tenantID string) (store.TenantRecord, error) {
+	if err := auth.ValidateTenantID(tenantID); err != nil {
+		return store.TenantRecord{}, err
+	}
+	m.mu.Lock()
+	_, isQuiesced := m.quiesced[tenantID]
+	m.mu.Unlock()
+	if isQuiesced {
+		return m.store.GetTenant(ctx, tenantID)
+	}
+	cfg := m.config()
+	vol, volErr := m.driver.EnsureVolume(ctx, tenantID, cfg.DefaultDiskQuotaBytes)
+	if volErr != nil {
+		return store.TenantRecord{}, volErr
+	}
+	return m.store.EnsureTenant(ctx, store.TenantRecord{
+		TenantID:       tenantID,
+		NodeID:         cfg.NodeID,
+		Driver:         m.driver.Name(),
+		VolumePath:     vol,
+		DiskQuotaBytes: cfg.DefaultDiskQuotaBytes,
+		LLMTokenQuota:  cfg.DefaultLLMTokenQuota,
+	})
+}
+
 // Status returns the current TenantStatus for Portal endpoints.
 func (m *Manager) Status(ctx context.Context, tenantID string) (TenantStatus, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
@@ -751,54 +785,42 @@ func (m *Manager) Status(ctx context.Context, tenantID string) (TenantStatus, er
 	_, isQuiesced := m.quiesced[tenantID]
 	m.mu.Unlock()
 
-	var tenant store.TenantRecord
-	var err error
-	if isQuiesced {
-		tenant, err = m.store.GetTenant(ctx, tenantID)
-		if err != nil {
-			return TenantStatus{}, err
-		}
-	} else {
-		cfg := m.config()
-		vol, volErr := m.driver.EnsureVolume(ctx, tenantID, cfg.DefaultDiskQuotaBytes)
-		if volErr != nil {
-			return TenantStatus{}, volErr
-		}
-		tenant, err = m.store.EnsureTenant(ctx, store.TenantRecord{
-			TenantID:       tenantID,
-			NodeID:         cfg.NodeID,
-			Driver:         m.driver.Name(),
-			VolumePath:     vol,
-			DiskQuotaBytes: cfg.DefaultDiskQuotaBytes,
-			LLMTokenQuota:  cfg.DefaultLLMTokenQuota,
-		})
-		if err != nil {
-			return TenantStatus{}, err
-		}
+	tenant, err := m.EnsureTenantRecord(ctx, tenantID)
+	if err != nil {
+		return TenantStatus{}, err
 	}
 	instRec, err := m.store.GetInstance(ctx, tenantID)
 	if err != nil {
 		return TenantStatus{}, err
 	}
 
+	cfg := m.config()
 	out := TenantStatus{
-		TenantID:        tenant.TenantID,
-		State:           instRec.State,
-		Driver:          tenant.Driver,
-		NodeID:          tenant.NodeID,
-		LastTrafficAt:   instRec.LastTrafficAt,
-		NextScheduledAt: instRec.NextScheduledAt,
-		LLMTokenQuota:   tenant.LLMTokenQuota,
-		LLMTokensUsed:   tenant.LLMTokensUsed,
+		TenantID:              tenant.TenantID,
+		State:                 instRec.State,
+		Driver:                tenant.Driver,
+		NodeID:                tenant.NodeID,
+		LastTrafficAt:         instRec.LastTrafficAt,
+		IdleTimeoutSeconds:    int64(cfg.IdleTimeout / time.Second),
+		NextScheduledAt:       instRec.NextScheduledAt,
+		DiskQuotaBytes:        tenant.DiskQuotaBytes,
+		LLMTokenQuota:         tenant.LLMTokenQuota,
+		LLMTokensUsed:         tenant.LLMTokensUsed,
+		Quiesced:              isQuiesced,
+		MaxImportArchiveBytes: cfg.MaxImportArchiveBytes,
 	}
 
 	m.mu.Lock()
 	live, isRunning := m.active[tenantID]
 	var liveTrafficAt time.Time
+	var liveStartedAt time.Time
+	var liveMinAwake time.Time
 	var liveHandle *runtime.InstanceHandle
 	var liveSecret string
 	if isRunning {
 		liveTrafficAt = live.LastTrafficAt
+		liveStartedAt = live.StartedAt
+		liveMinAwake = live.MinAwakeUntil
 		liveHandle = live.Handle
 		liveSecret = live.GatewaySecret
 	}
@@ -815,11 +837,23 @@ func (m *Manager) Status(ctx context.Context, tenantID string) (TenantStatus, er
 	} else if isRunning {
 		out.State = store.StateRunning
 		out.LastTrafficAt = liveTrafficAt
+		if !liveStartedAt.IsZero() {
+			s := liveStartedAt
+			out.StartedAt = &s
+		}
+		if !liveMinAwake.IsZero() && liveMinAwake.After(time.Now().UTC()) {
+			until := liveMinAwake
+			out.MinAwakeUntil = &until
+		}
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		if gs, pErr := probeGuest(probeCtx, liveHandle, liveSecret); pErr == nil {
 			out.ActiveTasks = gs.ActiveTasks
+			act := gs.Activity
+			out.Activity = &act
 			if gs.NextScheduledAt != nil && *gs.NextScheduledAt != "" {
 				if t, parseErr := time.Parse(time.RFC3339Nano, *gs.NextScheduledAt); parseErr == nil {
+					out.NextScheduledAt = &t
+				} else if t, parseErr := time.Parse(time.RFC3339, *gs.NextScheduledAt); parseErr == nil {
 					out.NextScheduledAt = &t
 				}
 			}

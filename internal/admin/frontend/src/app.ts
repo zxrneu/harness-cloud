@@ -240,6 +240,26 @@ const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     desc: '允许新用户通过 /auth/register 自助注册账号并立即登录',
   },
   {
+    key: 'workspaceShellEnabled',
+    group: 'auth',
+    essential: true,
+    type: 'bool',
+    label: '工作区云控浮层',
+    env: 'DSH_CLOUD_WORKSPACE_SHELL_ENABLED',
+    effect: 'immediate',
+    desc: '在 /u/<tenant>/ 页面无侵入注入悬浮云控胶囊、休眠一键唤醒与配额提醒抽屉',
+  },
+  {
+    key: 'allowUserLogs',
+    group: 'auth',
+    essential: true,
+    type: 'bool',
+    label: '允许用户查看运行日志',
+    env: 'DSH_CLOUD_ALLOW_USER_LOGS',
+    effect: 'immediate',
+    desc: '允许普通用户在个人工作台与悬浮抽屉中自助查看经脱敏处理的本人实例日志',
+  },
+  {
     key: 'sessionTtl',
     group: 'auth',
     essential: true,
@@ -1311,6 +1331,8 @@ function renderOverview(): void {
         row('静态 Admin Bearer Token', boolBadge(s.hasAdminToken, '已启用', '未设置')) +
         row('会话 HS256 签名密钥', boolBadge(s.hasAuthSigningSecret, '已就绪', '未设置')) +
         row('开放自助注册（实时）', boolBadge(d.dynamic.allowSelfRegistration, '开启', '已关闭')) +
+        row('工作区云控浮层（实时）', boolBadge(d.dynamic.workspaceShellEnabled, '开启', '已关闭')) +
+        row('用户自助日志（实时）', boolBadge(d.dynamic.allowUserLogs, '开启', '已关闭')) +
         row('会话时长 / 记住我', esc(`${d.dynamic.sessionTtl} / ${d.dynamic.rememberSessionTtl}`)) +
       `</div>` +
     `</section>` +

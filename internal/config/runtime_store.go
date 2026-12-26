@@ -39,6 +39,8 @@ type DynamicOverrides struct {
 	CubeSandboxTemplateID  *string `json:"cubeSandboxTemplateId,omitempty"`
 	LLMProxyContainerHost  *string `json:"llmProxyContainerHost,omitempty"`
 	AllowSelfRegistration *bool   `json:"allowSelfRegistration,omitempty"`
+	WorkspaceShellEnabled *bool   `json:"workspaceShellEnabled,omitempty"`
+	AllowUserLogs         *bool   `json:"allowUserLogs,omitempty"`
 	SessionTTL            *string `json:"sessionTtl,omitempty"`
 	RememberSessionTTL    *string `json:"rememberSessionTtl,omitempty"`
 	OIDCIssuer            *string `json:"oidcIssuer,omitempty"`
@@ -406,6 +408,12 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 	if norm.AllowSelfRegistration != nil {
 		merged.AllowSelfRegistration = *norm.AllowSelfRegistration
 	}
+	if norm.WorkspaceShellEnabled != nil {
+		merged.WorkspaceShellEnabled = *norm.WorkspaceShellEnabled
+	}
+	if norm.AllowUserLogs != nil {
+		merged.AllowUserLogs = *norm.AllowUserLogs
+	}
 	if norm.SessionTTL != nil {
 		d, s, err := parsePositiveDuration("sessionTtl", *norm.SessionTTL, 5*time.Minute)
 		if err != nil {
@@ -484,6 +492,8 @@ func (o DynamicOverrides) OverriddenMap() map[string]bool {
 		"cubeSandboxTemplateId":  o.CubeSandboxTemplateID != nil,
 		"llmProxyContainerHost":  o.LLMProxyContainerHost != nil,
 		"allowSelfRegistration": o.AllowSelfRegistration != nil,
+		"workspaceShellEnabled": o.WorkspaceShellEnabled != nil,
+		"allowUserLogs":         o.AllowUserLogs != nil,
 		"sessionTtl":            o.SessionTTL != nil,
 		"rememberSessionTtl":    o.RememberSessionTTL != nil,
 		"oidcIssuer":            o.OIDCIssuer != nil,
@@ -526,6 +536,8 @@ func (o DynamicOverrides) Clone() DynamicOverrides {
 		CubeSandboxTemplateID:  cloneStrPtr(o.CubeSandboxTemplateID),
 		LLMProxyContainerHost:  cloneStrPtr(o.LLMProxyContainerHost),
 		AllowSelfRegistration: cloneBoolPtr(o.AllowSelfRegistration),
+		WorkspaceShellEnabled: cloneBoolPtr(o.WorkspaceShellEnabled),
+		AllowUserLogs:         cloneBoolPtr(o.AllowUserLogs),
 		SessionTTL:            cloneStrPtr(o.SessionTTL),
 		RememberSessionTTL:    cloneStrPtr(o.RememberSessionTTL),
 		OIDCIssuer:            cloneStrPtr(o.OIDCIssuer),
@@ -577,6 +589,10 @@ func (o *DynamicOverrides) ClearField(name string) bool {
 		o.LLMProxyContainerHost = nil
 	case "allowSelfRegistration":
 		o.AllowSelfRegistration = nil
+	case "workspaceShellEnabled":
+		o.WorkspaceShellEnabled = nil
+	case "allowUserLogs":
+		o.AllowUserLogs = nil
 	case "sessionTtl":
 		o.SessionTTL = nil
 	case "rememberSessionTtl":

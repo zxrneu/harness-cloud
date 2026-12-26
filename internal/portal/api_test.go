@@ -241,3 +241,136 @@ func TestAccountProfilePasswordRotationAndSessions(t *testing.T) {
 		t.Fatalf("expected 200 profile with mustChangePassword=false, got %d body=%s", recNew.Code, recNew.Body.String())
 	}
 }
+
+type logStubDriver struct {
+	noopDriver
+	rawLogs string
+}
+
+func (d *logStubDriver) ReadLogs(_ context.Context, _ string, _ string, _ int) (string, error) {
+	return d.rawLogs, nil
+}
+
+func TestPortalDiskUsageRedactedLogsAndEnrichedStatus(t *testing.T) {
+	dir := t.TempDir()
+	hostDir := "/srv/host-dsh-cloud-data"
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.HostDataDir = hostDir
+	_ = cfg.Validate()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "", st)
+	drv := &logStubDriver{
+		noopDriver: noopDriver{dataDir: dir},
+		rawLogs: strings.Join([]string{
+			"booting dsh from " + dir + "/tenants/alice/home",
+			"host mount: " + hostDir + "/tenants/alice/home",
+			"auth header: Bearer eyJhbGciOiJIUzI1NiJ9.supersecretpayload",
+			"cookie: dsh_cloud_session=mysessionsecret123; other=ok",
+			"virtual token: dsh_vt_abc123XYZ_999",
+			"x-dsh-cloud-gateway-secret: topsecretgatewayvalue1234567890",
+			"upstream key sk-ant-secretvalue1234567890",
+			"normal log line ok",
+		}, "\n"),
+	}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret, Store: st, SessionTTL: time.Hour})
+	tok, _, _ := authenticator.IssueSessionToken("alice", "alice")
+
+	handler := NewHandler(authenticator, mgr, 64*1024*1024)
+	mux := http.NewServeMux()
+	handler.Register(mux)
+
+	// Seed a workspace file for disk usage calculation.
+	vol, _ := drv.EnsureVolume(context.Background(), "alice", 0)
+	_ = os.WriteFile(filepath.Join(vol, ".dsh", "hello.txt"), []byte("hello world"), 0o600)
+
+	// 1. Enriched status response.
+	reqSt := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/status", nil)
+	reqSt.Header.Set("Authorization", "Bearer "+tok)
+	recSt := httptest.NewRecorder()
+	mux.ServeHTTP(recSt, reqSt)
+	if recSt.Code != http.StatusOK {
+		t.Fatalf("status expected 200, got %d: %s", recSt.Code, recSt.Body.String())
+	}
+	stBody := recSt.Body.String()
+	for _, want := range []string{`"allowUserLogs":true`, `"idleTimeoutSeconds":`, `"diskQuotaBytes":`, `"maxImportArchiveBytes":67108864`} {
+		if !strings.Contains(stBody, want) {
+			t.Fatalf("status response missing %s: %s", want, stBody)
+		}
+	}
+
+	// 2. Disk usage returns counts and strictly omits host volumePath.
+	reqDisk := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/disk-usage", nil)
+	reqDisk.Header.Set("Authorization", "Bearer "+tok)
+	recDisk := httptest.NewRecorder()
+	mux.ServeHTTP(recDisk, reqDisk)
+	if recDisk.Code != http.StatusOK {
+		t.Fatalf("disk-usage expected 200, got %d: %s", recDisk.Code, recDisk.Body.String())
+	}
+	diskBody := recDisk.Body.String()
+	if strings.Contains(diskBody, dir) || strings.Contains(diskBody, "volumePath") {
+		t.Fatalf("disk-usage leaked host volumePath: %s", diskBody)
+	}
+	if !strings.Contains(diskBody, `"usedBytes":11`) || !strings.Contains(diskBody, `"fileCount":1`) {
+		t.Fatalf("unexpected disk-usage payload: %s", diskBody)
+	}
+
+	// 3. Self-service logs redact secrets, session cookies, DataDir, and HostDataDir.
+	reqLogs := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/logs?tail=100", nil)
+	reqLogs.Header.Set("Authorization", "Bearer "+tok)
+	recLogs := httptest.NewRecorder()
+	mux.ServeHTTP(recLogs, reqLogs)
+	if recLogs.Code != http.StatusOK {
+		t.Fatalf("logs expected 200, got %d: %s", recLogs.Code, recLogs.Body.String())
+	}
+	logsBody := recLogs.Body.String()
+	for _, leaked := range []string{"dsh_vt_abc123XYZ_999", "supersecretpayload", "mysessionsecret123", "topsecretgatewayvalue1234567890", "sk-ant-secretvalue1234567890", dir, hostDir} {
+		if strings.Contains(logsBody, leaked) {
+			t.Fatalf("logs endpoint leaked sensitive string %q in %s", leaked, logsBody)
+		}
+	}
+	if !strings.Contains(logsBody, "dsh_vt_[REDACTED]") || !strings.Contains(logsBody, "dsh_cloud_session=[REDACTED]") || !strings.Contains(logsBody, "normal log line ok") {
+		t.Fatalf("logs endpoint missing expected redacted/normal output: %s", logsBody)
+	}
+
+	// 4. MustChangePassword accounts are blocked from reading logs with 403.
+	pwHash, _ := auth.HashPassword("temp-password-123")
+	if _, err := st.CreateUser(context.Background(), store.UserRecord{
+		Username:           "bob",
+		PasswordHash:       pwHash,
+		Status:             store.UserActive,
+		MustChangePassword: true,
+	}); err != nil {
+		t.Fatalf("CreateUser bob: %v", err)
+	}
+	bobCookie, _, err := authenticator.CreateUserSession(context.Background(), "bob", "UA", "127.0.0.1", false)
+	if err != nil {
+		t.Fatalf("CreateUserSession bob: %v", err)
+	}
+	reqBobLogs := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/logs", nil)
+	reqBobLogs.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: bobCookie})
+	recBobLogs := httptest.NewRecorder()
+	mux.ServeHTTP(recBobLogs, reqBobLogs)
+	if recBobLogs.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for logs while mustChangePassword=true, got %d", recBobLogs.Code)
+	}
+
+	// 5. Disabling allowUserLogs blocks /logs with 403 and updates /status.
+	handler.SetAllowUserLogs(false)
+	recLogsOff := httptest.NewRecorder()
+	mux.ServeHTTP(recLogsOff, reqLogs)
+	if recLogsOff.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when allowUserLogs=false, got %d: %s", recLogsOff.Code, recLogsOff.Body.String())
+	}
+	recStOff := httptest.NewRecorder()
+	mux.ServeHTTP(recStOff, reqSt)
+	if !strings.Contains(recStOff.Body.String(), `"allowUserLogs":false`) {
+		t.Fatalf("expected allowUserLogs=false in status, got %s", recStOff.Body.String())
+	}
+}
+

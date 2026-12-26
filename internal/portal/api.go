@@ -3,6 +3,7 @@ package portal
 import (
 	"archive/tar"
 	"compress/gzip"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -24,6 +26,7 @@ type Handler struct {
 	auth           *auth.Authenticator
 	manager        *orchestrator.Manager
 	maxImportBytes atomic.Int64
+	allowUserLogs  atomic.Bool
 }
 
 // NewHandler creates the self-service /cloud-api/v1/me/* HTTP handler.
@@ -36,6 +39,7 @@ func NewHandler(a *auth.Authenticator, m *orchestrator.Manager, maxImportBytes i
 		manager: m,
 	}
 	h.maxImportBytes.Store(maxImportBytes)
+	h.allowUserLogs.Store(true)
 	return h
 }
 
@@ -44,6 +48,11 @@ func (h *Handler) SetMaxImportBytes(limit int64) {
 	if limit > 0 {
 		h.maxImportBytes.Store(limit)
 	}
+}
+
+// SetAllowUserLogs hot-updates whether tenants may inspect their own sanitized instance logs.
+func (h *Handler) SetAllowUserLogs(enabled bool) {
+	h.allowUserLogs.Store(enabled)
 }
 
 func (h *Handler) importLimit() int64 {
@@ -62,11 +71,27 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/cloud-api/v1/me/sessions/", h.handleSessionItem)
 	mux.HandleFunc("/cloud-api/v1/me/logout-all", h.handleLogoutAll)
 	mux.HandleFunc("/cloud-api/v1/me/status", h.handleStatus)
+	mux.HandleFunc("/cloud-api/v1/me/disk-usage", h.handleDiskUsage)
+	mux.HandleFunc("/cloud-api/v1/me/logs", h.handleLogs)
 	mux.HandleFunc("/cloud-api/v1/me/start", h.handleStart)
 	mux.HandleFunc("/cloud-api/v1/me/stop", h.handleStop)
 	mux.HandleFunc("/cloud-api/v1/me/restart", h.handleRestart)
 	mux.HandleFunc("/cloud-api/v1/me/dsh-home/export", h.handleExportHome)
 	mux.HandleFunc("/cloud-api/v1/me/dsh-home/import", h.handleImportHome)
+}
+
+type meStatusView struct {
+	orchestrator.TenantStatus
+	AllowUserLogs bool `json:"allowUserLogs"`
+}
+
+type meDiskUsageView struct {
+	TenantID   string    `json:"tenantId"`
+	UsedBytes  int64     `json:"usedBytes"`
+	FileCount  int       `json:"fileCount"`
+	QuotaBytes int64     `json:"quotaBytes"`
+	Exists     bool      `json:"exists"`
+	ComputedAt time.Time `json:"computedAt"`
 }
 
 func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +109,94 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, status)
+	status.MaxImportArchiveBytes = h.importLimit()
+	writeJSON(w, http.StatusOK, meStatusView{
+		TenantStatus:  status,
+		AllowUserLogs: h.allowUserLogs.Load(),
+	})
+}
+
+func (h *Handler) handleDiskUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	principal, err := h.auth.AuthenticateRequest(r)
+	if err != nil {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	// Ensure the tenant row exists without triggering an unnecessary live guest HTTP probe.
+	if _, err := h.manager.EnsureTenantRecord(r.Context(), principal.TenantID); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	usage, err := h.manager.ComputeDiskUsage(r.Context(), principal.TenantID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "tenant workspace not initialized", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, meDiskUsageView{
+		TenantID:   usage.TenantID,
+		UsedBytes:  usage.UsedBytes,
+		FileCount:  usage.FileCount,
+		QuotaBytes: usage.QuotaBytes,
+		Exists:     usage.Exists,
+		ComputedAt: usage.ComputedAt,
+	})
+}
+
+func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	principal, err := h.auth.AuthenticateRequest(r)
+	if err != nil {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if principal.MustChangePassword {
+		http.Error(w, "password change required", http.StatusForbidden)
+		return
+	}
+	if !h.allowUserLogs.Load() {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error":    "管理员已关闭用户自助日志查看功能",
+			"disabled": true,
+		})
+		return
+	}
+	tail := 200
+	if rawTail := strings.TrimSpace(r.URL.Query().Get("tail")); rawTail != "" {
+		parsed, parseErr := strconv.Atoi(rawTail)
+		if parseErr != nil || parsed <= 0 {
+			http.Error(w, "invalid tail parameter", http.StatusBadRequest)
+			return
+		}
+		tail = parsed
+	}
+	// Ensure tenant exists cleanly before reading logs without triggering an extra guest probe.
+	if _, err := h.manager.EnsureTenantRecord(r.Context(), principal.TenantID); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	logs, err := h.manager.ReadInstanceLogs(r.Context(), principal.TenantID, tail)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "tenant workspace not initialized", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	cfgSnap := h.manager.ConfigSnapshot()
+	logs.Logs = sanitizeTenantLogs(logs.Logs, cfgSnap.DataDir, cfgSnap.HostDataDir)
+	writeJSON(w, http.StatusOK, logs)
 }
 
 func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request) {
@@ -234,6 +346,10 @@ func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
+		if errors.Is(err, orchestrator.ErrTenantMaintenanceBusy) {
+			http.Error(w, "工作区正在执行其他维护操作，请稍后重试", http.StatusConflict)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }
@@ -270,6 +386,15 @@ func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
 			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		if errors.Is(err, orchestrator.ErrTenantMaintenanceBusy) {
+			http.Error(w, "工作区正在执行其他维护操作，请稍后重试", http.StatusConflict)
+			return
+		}
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, fmt.Sprintf("上传归档体积超过限制（最大 %d MiB）", limit/(1024*1024)), http.StatusRequestEntityTooLarge)
 			return
 		}
 		if errors.Is(err, errInvalidArchive) || errors.Is(err, runtime.ErrInvalidArchive) {

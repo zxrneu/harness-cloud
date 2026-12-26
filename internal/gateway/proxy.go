@@ -17,10 +17,11 @@ import (
 
 // Proxy handles authenticated /u/{tenant}/... HTTP and WebSocket routing to per-tenant DSH instances.
 type Proxy struct {
-	auth              *auth.Authenticator
-	manager           *orchestrator.Manager
-	isPublicHTTPS     bool
-	wakeHoldTimeoutNs atomic.Int64
+	auth                  *auth.Authenticator
+	manager               *orchestrator.Manager
+	isPublicHTTPS         bool
+	wakeHoldTimeoutNs     atomic.Int64
+	workspaceShellEnabled atomic.Bool
 }
 
 // NewProxy constructs a path-prefix stripping multi-tenant reverse proxy.
@@ -34,7 +35,13 @@ func NewProxy(a *auth.Authenticator, m *orchestrator.Manager, isPublicHTTPS bool
 		isPublicHTTPS: isPublicHTTPS,
 	}
 	p.wakeHoldTimeoutNs.Store(int64(wakeHoldTimeout))
+	p.workspaceShellEnabled.Store(true)
 	return p
+}
+
+// SetWorkspaceShellEnabled hot-updates whether top-level tenant HTML responses receive the cloud workspace shell script.
+func (p *Proxy) SetWorkspaceShellEnabled(enabled bool) {
+	p.workspaceShellEnabled.Store(enabled)
 }
 
 // SetWakeHoldTimeout hot-updates the non-HTML cold-start wait timeout for subsequent requests.
@@ -207,6 +214,7 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 		return
 	}
 	prefix := "/u/" + tenantID + "/"
+	injectShell := p.workspaceShellEnabled.Load() && shouldAttemptShellInjection(r, strippedPath)
 	rp := &httputil.ReverseProxy{
 		Transport:     inst.Handle.Transport,
 		FlushInterval: -1,
@@ -230,6 +238,9 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 				out.Host = r.Host
 			}
 			prepareUpstreamHeaders(out.Header, inst.GatewaySecret)
+			if injectShell {
+				out.Header.Set("Accept-Encoding", "identity")
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			if touchTraffic {
@@ -237,6 +248,11 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 			}
 			rewriteSetCookies(resp.Header, prefix, p.isPublicHTTPS)
 			rewriteLocationHeader(resp.Header, prefix)
+			if injectShell {
+				if err := maybeInjectWorkspaceShell(resp, tenantID); err != nil {
+					return err
+				}
+			}
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {

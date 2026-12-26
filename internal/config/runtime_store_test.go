@@ -225,3 +225,56 @@ func TestRuntimeStoreConcurrentUpdatesStayConsistent(t *testing.T) {
 		t.Fatalf("disk diverged from memory: disk=%+v mem=%+v", reopened.Current(), mem)
 	}
 }
+
+func TestRuntimeStoreWorkspaceShellAndUserLogsToggles(t *testing.T) {
+	dir := t.TempDir()
+	base := Default()
+	base.DataDir = dir
+	if err := base.Validate(); err != nil {
+		t.Fatalf("base.Validate: %v", err)
+	}
+	if !base.WorkspaceShellEnabled || !base.AllowUserLogs {
+		t.Fatalf("expected workspaceShellEnabled and allowUserLogs defaults to be true, got %+v", base)
+	}
+	rs, err := NewRuntimeStore(base)
+	if err != nil {
+		t.Fatalf("NewRuntimeStore: %v", err)
+	}
+
+	off := false
+	eff, err := rs.Apply(DynamicOverrides{
+		WorkspaceShellEnabled: &off,
+		AllowUserLogs:         &off,
+	})
+	if err != nil {
+		t.Fatalf("Apply overrides: %v", err)
+	}
+	if eff.WorkspaceShellEnabled || eff.AllowUserLogs {
+		t.Fatalf("expected both toggles disabled after apply, got shell=%v logs=%v", eff.WorkspaceShellEnabled, eff.AllowUserLogs)
+	}
+	overridden := rs.Snapshot().Overrides.OverriddenMap()
+	if !overridden["workspaceShellEnabled"] || !overridden["allowUserLogs"] {
+		t.Fatalf("expected overridden map to mark new toggles, got %+v", overridden)
+	}
+
+	reopened, err := NewRuntimeStore(base)
+	if err != nil {
+		t.Fatalf("reopen NewRuntimeStore: %v", err)
+	}
+	if reopened.Current().WorkspaceShellEnabled || reopened.Current().AllowUserLogs {
+		t.Fatal("expected disabled toggles to persist across reload")
+	}
+
+	next := reopened.Snapshot().Overrides.Clone()
+	if !next.ClearField("workspaceShellEnabled") || !next.ClearField("allowUserLogs") {
+		t.Fatal("expected ClearField to succeed for workspaceShellEnabled and allowUserLogs")
+	}
+	restored, err := reopened.Apply(next)
+	if err != nil {
+		t.Fatalf("Apply cleared overrides: %v", err)
+	}
+	if !restored.WorkspaceShellEnabled || !restored.AllowUserLogs {
+		t.Fatal("expected toggles to revert to true after ClearField")
+	}
+}
+

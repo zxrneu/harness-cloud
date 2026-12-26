@@ -42,6 +42,8 @@ func main() {
 	flag.StringVar(&cfg.DevRepoMount, "dev-repo-mount", cfg.DevRepoMount, "Optional read-only host deepseek-harness repository mount for local development")
 	flag.DurationVar(&cfg.IdleTimeout, "idle-timeout", cfg.IdleTimeout, "Idle duration before scale-to-zero")
 	flag.BoolVar(&cfg.AllowSelfRegistration, "allow-self-registration", cfg.AllowSelfRegistration, "Allow public user self-registration at /auth/register")
+	flag.BoolVar(&cfg.WorkspaceShellEnabled, "workspace-shell", cfg.WorkspaceShellEnabled, "Inject unobtrusive cloud workspace shell into /u/<tenant>/ HTML pages")
+	flag.BoolVar(&cfg.AllowUserLogs, "allow-user-logs", cfg.AllowUserLogs, "Allow end users to inspect their own redacted instance logs")
 	flag.StringVar(&cfg.AdminUsername, "admin-username", cfg.AdminUsername, "Administrator username for /admin/login")
 	flag.StringVar(&cfg.AdminPassword, "admin-password", cfg.AdminPassword, "Administrator password for /admin/login")
 	flag.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "Optional bearer token for headless admin API automation")
@@ -169,7 +171,9 @@ func main() {
 	authenticator.StartSessionCleanupLoop(rootCtx)
 
 	proxy := gateway.NewProxy(authenticator, manager, effective.IsPublicHTTPS(), effective.WakeHoldTimeout)
+	proxy.SetWorkspaceShellEnabled(effective.WorkspaceShellEnabled)
 	portalHandler := portal.NewHandler(authenticator, manager, effective.MaxImportArchiveBytes)
+	portalHandler.SetAllowUserLogs(effective.AllowUserLogs)
 	adminHandler := admin.NewHandler(authenticator, st, llmProxy, manager)
 	adminHandler.SetRuntimeConfig(runtimeCfg)
 
@@ -179,7 +183,9 @@ func main() {
 			cubeDriver.SetDefaultTemplateID(newCfg.CubeSandboxTemplateID)
 		}
 		proxy.SetWakeHoldTimeout(newCfg.WakeHoldTimeout)
+		proxy.SetWorkspaceShellEnabled(newCfg.WorkspaceShellEnabled)
 		portalHandler.SetMaxImportBytes(newCfg.MaxImportArchiveBytes)
+		portalHandler.SetAllowUserLogs(newCfg.AllowUserLogs)
 		authenticator.UpdateDynamicAuth(newCfg.AllowSelfRegistration, newCfg.SessionTTL, newCfg.RememberSessionTTL, newCfg.OIDCIssuer, newCfg.OIDCJWKSURL)
 		if oldCfg.UpstreamLLMBaseURL != newCfg.UpstreamLLMBaseURL || oldCfg.MasterDeepSeekAPIKey != newCfg.MasterDeepSeekAPIKey {
 			if err := llmProxy.UpdateLegacyUpstream(newCfg.UpstreamLLMBaseURL, newCfg.MasterDeepSeekAPIKey); err != nil {
@@ -197,6 +203,7 @@ func main() {
 	authenticator.Register(mux)
 	adminHandler.Register(mux)
 	portalHandler.Register(mux)
+	proxy.RegisterAssets(mux)
 	mux.HandleFunc("/u/", proxy.ServeTenant)
 	mux.HandleFunc("/", proxy.ServeRoot)
 
