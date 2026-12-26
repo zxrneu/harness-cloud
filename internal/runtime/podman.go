@@ -5,9 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -99,7 +96,7 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 		return nil, fmt.Errorf("podman: reset secret dir: %w", err)
 	}
 	secretHostFile := filepath.Join(secretDir, "gateway-secret")
-	if err := writeFileNoFollow(secretHostFile, []byte(spec.GatewaySecret+"\n"), 0o600); err != nil {
+	if err := WriteFileNoFollow(secretHostFile, []byte(spec.GatewaySecret+"\n"), 0o600); err != nil {
 		return nil, fmt.Errorf("podman: write secret file: %w", err)
 	}
 	if d.uid() == 0 {
@@ -120,7 +117,7 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 			return nil, fmt.Errorf("podman: read llm patch file: %w", err)
 		}
 		patchDest := filepath.Join(llmDir, "cloud-llm.patch.yml")
-		if err := writeFileNoFollow(patchDest, patchBytes, 0o600); err != nil {
+		if err := WriteFileNoFollow(patchDest, patchBytes, 0o600); err != nil {
 			_ = os.RemoveAll(secretDir)
 			return nil, fmt.Errorf("podman: write llm patch file: %w", err)
 		}
@@ -221,7 +218,7 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 	}
 
 	if spec.Network.OutboundHTTPProxy != "" {
-		noProxy := buildNoProxyValue(spec.LLMProxyBaseURL)
+		noProxy := BuildNoProxyValue(spec.LLMProxyBaseURL)
 		args = append(args,
 			"-e", "HTTP_PROXY="+spec.Network.OutboundHTTPProxy,
 			"-e", "HTTPS_PROXY="+spec.Network.OutboundHTTPProxy,
@@ -562,81 +559,4 @@ func (d *PodmanDriver) chownPath(path string, uid, gid int) error {
 
 func containerNameForTenant(tenantID string) string {
 	return "dsh-cloud-" + tenantID
-}
-
-func buildNoProxyValue(llmProxyBaseURL string) string {
-	entries := []string{"localhost", "127.0.0.1", "host.containers.internal"}
-	if u, err := url.Parse(strings.TrimSpace(llmProxyBaseURL)); err == nil {
-		if host := strings.TrimSpace(u.Hostname()); host != "" {
-			seen := false
-			for _, e := range entries {
-				if strings.EqualFold(e, host) {
-					seen = true
-					break
-				}
-			}
-			if !seen {
-				entries = append(entries, host)
-			}
-		}
-	}
-	return strings.Join(entries, ",")
-}
-
-func resetCleanDir(dir string) error {
-	if err := os.RemoveAll(dir); err != nil {
-		return err
-	}
-	return os.MkdirAll(dir, 0o700)
-}
-
-func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	return f.Close()
-}
-
-func pickFreeLoopbackPort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer ln.Close()
-	addr, ok := ln.Addr().(*net.TCPAddr)
-	if !ok {
-		return 0, fmt.Errorf("unexpected listener address %T", ln.Addr())
-	}
-	return addr.Port, nil
-}
-
-func newLoopbackHandle(runtimeID, addr string) *InstanceHandle {
-	return newTCPHandle(runtimeID, addr)
-}
-
-func newTCPHandle(runtimeID, addr string) *InstanceHandle {
-	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       60 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
-	return &InstanceHandle{
-		RuntimeID: runtimeID,
-		Endpoint:  "http://" + addr,
-		Transport: transport,
-		DialRaw: func(ctx context.Context) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp", addr)
-		},
-	}
 }

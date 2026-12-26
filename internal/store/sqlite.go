@@ -6,12 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
+	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 	_ "modernc.org/sqlite"
 )
 
@@ -762,7 +761,7 @@ func (s *Store) ImportLLMProviders(ctx context.Context, records []LLMProviderRec
 			rec := item.rec
 			if rec.APIKey == "" {
 				if prev, existed := existing[rec.ProviderID]; existed && prev.apiKey != "" {
-					if !sameOriginURL(rec.BaseURL, prev.baseURL) {
+					if !httputil.SameOriginURL(rec.BaseURL, prev.baseURL) {
 						return ImportLLMProvidersResult{}, fmt.Errorf("%w (%s)", ErrOriginChangeRequiresAPIKey, rec.ProviderID)
 					}
 				}
@@ -840,15 +839,6 @@ ON CONFLICT(provider_id) DO UPDATE SET
 		return ImportLLMProvidersResult{}, err
 	}
 	return res, nil
-}
-
-func sameOriginURL(a, b string) bool {
-	ua, errA := url.Parse(strings.TrimSpace(a))
-	ub, errB := url.Parse(strings.TrimSpace(b))
-	if errA != nil || errB != nil {
-		return false
-	}
-	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
 }
 
 type scanner interface {

@@ -400,7 +400,7 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 		if mkErr := os.MkdirAll(patchDir, 0o700); mkErr != nil {
 			return nil, fmt.Errorf("orchestrator: create runtime-secrets dir: %w", mkErr)
 		}
-		if wErr := writeFileNoFollow(patchPath, []byte(rendered), 0o600); wErr != nil {
+		if wErr := runtime.WriteFileNoFollow(patchPath, []byte(rendered), 0o600); wErr != nil {
 			return nil, fmt.Errorf("orchestrator: write managed LLM patch: %w", wErr)
 		}
 		llmPatchFile = patchPath
@@ -522,22 +522,6 @@ func closeHandleTransport(handle *runtime.InstanceHandle) {
 	if tr, ok := handle.Transport.(*http.Transport); ok {
 		tr.CloseIdleConnections()
 	}
-}
-
-func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	return f.Close()
 }
 
 // StopInstance gracefully stops a running tenant instance, persisting nextScheduledAt before shutdown.

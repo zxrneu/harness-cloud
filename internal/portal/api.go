@@ -1,10 +1,7 @@
 package portal
 
 import (
-	"archive/tar"
-	"compress/gzip"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +14,7 @@ import (
 	"time"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
 	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
 )
@@ -32,7 +30,7 @@ type Handler struct {
 // NewHandler creates the self-service /cloud-api/v1/me/* HTTP handler.
 func NewHandler(a *auth.Authenticator, m *orchestrator.Manager, maxImportBytes int64) *Handler {
 	if maxImportBytes <= 0 {
-		maxImportBytes = 512 * 1024 * 1024
+		maxImportBytes = runtime.DefaultMaxUncompressedBytes
 	}
 	h := &Handler{
 		auth:    a,
@@ -59,7 +57,7 @@ func (h *Handler) importLimit() int64 {
 	if v := h.maxImportBytes.Load(); v > 0 {
 		return v
 	}
-	return 512 * 1024 * 1024
+	return runtime.DefaultMaxUncompressedBytes
 }
 
 // Register mounts /account and all /cloud-api/v1/me/* routes on mux.
@@ -110,7 +108,7 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status.MaxImportArchiveBytes = h.importLimit()
-	writeJSON(w, http.StatusOK, meStatusView{
+	httputil.WriteJSON(w, http.StatusOK, meStatusView{
 		TenantStatus:  status,
 		AllowUserLogs: h.allowUserLogs.Load(),
 	})
@@ -140,7 +138,7 @@ func (h *Handler) handleDiskUsage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, meDiskUsageView{
+	httputil.WriteJSON(w, http.StatusOK, meDiskUsageView{
 		TenantID:   usage.TenantID,
 		UsedBytes:  usage.UsedBytes,
 		FileCount:  usage.FileCount,
@@ -165,7 +163,7 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.allowUserLogs.Load() {
-		writeJSON(w, http.StatusForbidden, map[string]any{
+		httputil.WriteJSON(w, http.StatusForbidden, map[string]any{
 			"error":    "管理员已关闭用户自助日志查看功能",
 			"disabled": true,
 		})
@@ -196,7 +194,7 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	cfgSnap := h.manager.ConfigSnapshot()
 	logs.Logs = sanitizeTenantLogs(logs.Logs, cfgSnap.DataDir, cfgSnap.HostDataDir)
-	writeJSON(w, http.StatusOK, logs)
+	httputil.WriteJSON(w, http.StatusOK, logs)
 }
 
 func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request) {
@@ -222,7 +220,7 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status, _ := h.manager.Status(r.Context(), principal.TenantID)
-	writeJSON(w, http.StatusOK, status)
+	httputil.WriteJSON(w, http.StatusOK, status)
 }
 
 func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +251,7 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status, _ := h.manager.Status(r.Context(), principal.TenantID)
-	writeJSON(w, http.StatusOK, status)
+	httputil.WriteJSON(w, http.StatusOK, status)
 }
 
 func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request) {
@@ -288,7 +286,7 @@ func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status, _ := h.manager.Status(r.Context(), principal.TenantID)
-	writeJSON(w, http.StatusOK, status)
+	httputil.WriteJSON(w, http.StatusOK, status)
 }
 
 // handleExportHome stops the tenant instance cleanly and streams a Desktop-compatible .dsh tar.gz archive.
@@ -397,74 +395,22 @@ func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("上传归档体积超过限制（最大 %d MiB）", limit/(1024*1024)), http.StatusRequestEntityTooLarge)
 			return
 		}
-		if errors.Is(err, errInvalidArchive) || errors.Is(err, runtime.ErrInvalidArchive) {
+		if errors.Is(err, runtime.ErrInvalidArchive) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"imported": true, "tenantId": principal.TenantID})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"imported": true, "tenantId": principal.TenantID})
 }
 
-var errInvalidArchive = errors.New("invalid archive")
-
-const maxImportEntries = 50000
-
 func archiveDshHome(dshHome string, dst io.Writer) error {
-	gz := gzip.NewWriter(dst)
-	tw := tar.NewWriter(gz)
-
-	walkErr := filepath.Walk(dshHome, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		rel, err := filepath.Rel(dshHome, path)
-		if err != nil || rel == "." {
-			return err
-		}
-		slashRel := filepath.ToSlash(rel)
+	return runtime.ArchiveDir(dshHome, dst, func(slashRel string, _ os.FileInfo) bool {
 		// Exclude rebuildable cache and platform-specific node_modules from portable $DSH_HOME archives.
-		if slashRel == "cache" || strings.HasPrefix(slashRel, "cache/") ||
-			strings.Contains("/"+slashRel+"/", "/node_modules/") {
-			if info.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		// Export only regular files and directories; skip symlinks, sockets, FIFOs, and device nodes.
-		if !info.Mode().IsRegular() && !info.IsDir() {
-			return nil
-		}
-		hdr, err := tar.FileInfoHeader(info, "")
-		if err != nil {
-			return err
-		}
-		hdr.Name = slashRel
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		_, err = io.Copy(tw, f)
-		return err
+		return slashRel == "cache" || strings.HasPrefix(slashRel, "cache/") ||
+			strings.Contains("/"+slashRel+"/", "/node_modules/")
 	})
-	if walkErr != nil {
-		_ = tw.Close()
-		_ = gz.Close()
-		return walkErr
-	}
-	if err := tw.Close(); err != nil {
-		_ = gz.Close()
-		return err
-	}
-	return gz.Close()
 }
 
 func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBytes int64) error {
@@ -479,70 +425,8 @@ func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBy
 		}
 	}()
 
-	gz, err := gzip.NewReader(src)
-	if err != nil {
-		return fmt.Errorf("%w: invalid gzip stream: %v", errInvalidArchive, err)
-	}
-	defer gz.Close()
-
-	tr := tar.NewReader(gz)
-	var totalBytes int64
-	entryCount := 0
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("%w: invalid tar stream: %v", errInvalidArchive, err)
-		}
-		entryCount++
-		if entryCount > maxImportEntries {
-			return fmt.Errorf("%w: archive exceeds maximum entry count (%d)", errInvalidArchive, maxImportEntries)
-		}
-		// Reject symlinks, hardlinks, and device nodes to prevent container escape.
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeDir {
-			return fmt.Errorf("%w: unsupported archive entry type %d for %q", errInvalidArchive, hdr.Typeflag, hdr.Name)
-		}
-		clean := filepath.Clean(strings.TrimPrefix(hdr.Name, "./"))
-		if clean == "." || clean == "" {
-			continue
-		}
-		if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("%w: illegal path %q", errInvalidArchive, hdr.Name)
-		}
-		target := filepath.Join(stageDir, clean)
-		if !strings.HasPrefix(target, stageDir+string(filepath.Separator)) {
-			return fmt.Errorf("%w: path escapes target root %q", errInvalidArchive, hdr.Name)
-		}
-		if hdr.Typeflag == tar.TypeDir {
-			if err := os.MkdirAll(target, 0o700); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-			return err
-		}
-		if hdr.Size < 0 || hdr.Size > maxUncompressedBytes-totalBytes {
-			return fmt.Errorf("%w: uncompressed size exceeds limit", errInvalidArchive)
-		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if err != nil {
-			return err
-		}
-		n, copyErr := io.Copy(out, io.LimitReader(tr, maxUncompressedBytes-totalBytes+1))
-		closeErr := out.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		totalBytes += n
-		if totalBytes > maxUncompressedBytes {
-			return fmt.Errorf("%w: uncompressed size exceeds limit", errInvalidArchive)
-		}
+	if err := runtime.ExtractTarGz(stageDir, src, maxUncompressedBytes); err != nil {
+		return err
 	}
 
 	liveDir := filepath.Join(volumePath, ".dsh")
@@ -566,11 +450,4 @@ func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBy
 		_ = os.RemoveAll(backupDir)
 	}
 	return nil
-}
-
-func writeJSON(w http.ResponseWriter, status int, body any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
 }

@@ -66,7 +66,7 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 		return nil, fmt.Errorf("local: reset secret dir: %w", err)
 	}
 	secretFile := filepath.Join(secretDir, "gateway-secret")
-	if err := writeFileNoFollow(secretFile, []byte(spec.GatewaySecret+"\n"), 0o600); err != nil {
+	if err := WriteFileNoFollow(secretFile, []byte(spec.GatewaySecret+"\n"), 0o600); err != nil {
 		return nil, fmt.Errorf("local: write secret file: %w", err)
 	}
 
@@ -158,7 +158,7 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	}()
 
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	return newLoopbackHandle(runtimeID, addr), nil
+	return newTCPHandle(runtimeID, addr), nil
 }
 
 // Stop sends SIGTERM to the local tenant child process and escalates to SIGKILL after grace.

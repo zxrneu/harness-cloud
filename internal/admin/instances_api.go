@@ -2,14 +2,13 @@ package admin
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
@@ -105,13 +104,12 @@ func (h *Handler) handleListInstances(w http.ResponseWriter, r *http.Request) {
 			resp.Transitioning++
 		}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	httputil.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req createTenantRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := httputil.DecodeJSON(w, r, 64<<10, &req); err != nil {
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -142,7 +140,7 @@ func (h *Handler) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"instance": view})
+	httputil.WriteJSON(w, http.StatusCreated, map[string]any{"instance": view})
 }
 
 func (h *Handler) handleInstanceItem(w http.ResponseWriter, r *http.Request) {
@@ -188,7 +186,7 @@ func (h *Handler) handleInstanceItem(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"instance": view})
+			httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
 		case http.MethodDelete:
 			if auth.IsCrossSiteRequest(r) {
 				http.Error(w, "cross-site request rejected", http.StatusForbidden)
@@ -217,7 +215,7 @@ func (h *Handler) handleInstanceItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"instance": view})
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
 
 	case "stop":
 		if r.Method != http.MethodPost {
@@ -242,7 +240,7 @@ func (h *Handler) handleInstanceItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"instance": view})
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
 
 	case "restart":
 		if r.Method != http.MethodPost {
@@ -267,7 +265,7 @@ func (h *Handler) handleInstanceItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"instance": view})
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
 
 	case "quotas":
 		if r.Method != http.MethodPatch && r.Method != http.MethodPut {
@@ -294,7 +292,7 @@ func (h *Handler) handleInstanceItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, http.StatusOK, usage)
+		httputil.WriteJSON(w, http.StatusOK, usage)
 
 	case "logs":
 		if r.Method != http.MethodGet {
@@ -319,7 +317,7 @@ func (h *Handler) handleInstanceItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, http.StatusOK, logs)
+		httputil.WriteJSON(w, http.StatusOK, logs)
 
 	default:
 		http.NotFound(w, r)
@@ -327,9 +325,8 @@ func (h *Handler) handleInstanceItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleUpdateTenantQuotas(w http.ResponseWriter, r *http.Request, tenantID string) {
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var req updateQuotasRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := httputil.DecodeJSON(w, r, 32<<10, &req); err != nil {
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -354,7 +351,7 @@ func (h *Handler) handleUpdateTenantQuotas(w http.ResponseWriter, r *http.Reques
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"instance": view})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
 }
 
 func (h *Handler) handleDeleteTenant(w http.ResponseWriter, r *http.Request, tenantID string) {
@@ -363,24 +360,21 @@ func (h *Handler) handleDeleteTenant(w http.ResponseWriter, r *http.Request, ten
 		DeleteVolume:    r.URL.Query().Get("deleteVolume") == "1",
 		ConfirmTenantID: strings.TrimSpace(r.URL.Query().Get("confirmTenantId")),
 	}
-	if r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-		var body deleteTenantRequest
-		err := json.NewDecoder(r.Body).Decode(&body)
-		if err != nil && !errors.Is(err, io.EOF) {
-			http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
-			return
+	var body deleteTenantRequest
+	decoded, err := httputil.DecodeOptionalJSON(w, r, 16<<10, &body)
+	if err != nil {
+		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if decoded {
+		if body.Force {
+			req.Force = true
 		}
-		if err == nil {
-			if body.Force {
-				req.Force = true
-			}
-			if body.DeleteVolume {
-				req.DeleteVolume = true
-			}
-			if strings.TrimSpace(body.ConfirmTenantID) != "" {
-				req.ConfirmTenantID = strings.TrimSpace(body.ConfirmTenantID)
-			}
+		if body.DeleteVolume {
+			req.DeleteVolume = true
+		}
+		if strings.TrimSpace(body.ConfirmTenantID) != "" {
+			req.ConfirmTenantID = strings.TrimSpace(body.ConfirmTenantID)
 		}
 	}
 
@@ -401,7 +395,7 @@ func (h *Handler) handleDeleteTenant(w http.ResponseWriter, r *http.Request, ten
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"deleted":       true,
 		"tenantId":      tenantID,
 		"deletedVolume": req.DeleteVolume,
@@ -412,11 +406,8 @@ func parseForceFlag(w http.ResponseWriter, r *http.Request) bool {
 	if r.URL.Query().Get("force") == "1" {
 		return true
 	}
-	if r.Body == nil {
-		return false
-	}
 	var body forceActionRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body); err == nil {
+	if decoded, err := httputil.DecodeOptionalJSON(w, r, 8<<10, &body); err == nil && decoded {
 		return body.Force
 	}
 	return false

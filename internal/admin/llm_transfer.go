@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
@@ -204,9 +204,8 @@ func (h *Handler) handleExportLLMProviders(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	var req llmExportRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	if _, err := httputil.DecodeOptionalJSON(w, r, 16<<10, &req); err != nil {
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -277,10 +276,9 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	var req llmImportRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
+	if err := httputil.DecodeJSON(w, r, 2<<20, &req); err != nil {
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
 			"error": "JSON 格式解析失败: " + err.Error(),
 			"errors": []ImportValidationError{
 				{Index: -1, Message: "JSON 格式解析失败: " + err.Error()},
@@ -294,7 +292,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 		mode = "merge"
 	}
 	if mode != "merge" && mode != "replace" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
 			"error": "不支持的导入模式，仅支持 merge 或 replace",
 			"errors": []ImportValidationError{
 				{Index: -1, Message: fmt.Sprintf("unsupported mode %q: must be merge or replace", req.Mode)},
@@ -371,7 +369,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 		if rec.APIKey == "" {
 			if mode == "merge" {
 				if prev, existed := existingByID[rec.ProviderID]; existed && prev.APIKey != "" {
-					if !sameURLOrigin(rec.BaseURL, prev.BaseURL) {
+					if !httputil.SameOriginURL(rec.BaseURL, prev.BaseURL) {
 						valErrs = append(valErrs, ImportValidationError{
 							Index:      idx,
 							ProviderID: rec.ProviderID,
@@ -399,7 +397,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 	}
 
 	if len(valErrs) > 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
 			"error":  fmt.Sprintf("导入校验失败，共 %d 处错误", len(valErrs)),
 			"errors": valErrs,
 		})
@@ -432,7 +430,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 				}
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{
 			"mode":   mode,
 			"dryRun": true,
 			"summary": LLMImportSummary{
@@ -449,7 +447,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 	importRes, err := h.store.ImportLLMProviders(r.Context(), normalized, mode == "replace")
 	if err != nil {
 		if errors.Is(err, store.ErrOriginChangeRequiresAPIKey) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
 				"error": "导入校验失败：" + err.Error(),
 				"errors": []ImportValidationError{
 					{Index: -1, Message: err.Error()},
@@ -474,7 +472,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 		views = append(views, toProviderView(rec))
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"mode":   mode,
 		"dryRun": false,
 		"summary": LLMImportSummary{

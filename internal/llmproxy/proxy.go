@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	cloudhttputil "github.com/deepseek-ai/dsh-cloud/internal/httputil"
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
@@ -576,10 +577,7 @@ func extractCandidateToken(r *http.Request) string {
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	cloudhttputil.WriteJSON(w, status, map[string]any{
 		"error": map[string]any{
 			"type":    "dsh_cloud_llm_proxy_error",
 			"message": msg,

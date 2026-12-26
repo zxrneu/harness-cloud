@@ -2,14 +2,13 @@ package admin
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
@@ -158,13 +157,12 @@ func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request) {
 			CreatedAt:     ut.Tenant.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, resp)
+	httputil.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var req createAdminUserRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := httputil.DecodeJSON(w, r, 32<<10, &req); err != nil {
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -266,7 +264,7 @@ func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]any{
+	httputil.WriteJSON(w, http.StatusCreated, map[string]any{
 		"user": adminUserView{
 			Username:           created.Username,
 			DisplayName:        created.DisplayName,
@@ -367,7 +365,7 @@ func (h *Handler) handleUserItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"username": username, "revoked": revoked})
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"username": username, "revoked": revoked})
 
 	default:
 		http.NotFound(w, r)
@@ -375,9 +373,8 @@ func (h *Handler) handleUserItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, username string) {
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	var req updateAdminUserRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -456,13 +453,12 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 			resp["stopInstanceError"] = stopInstanceErr
 		}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	httputil.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleResetUserPassword(w http.ResponseWriter, r *http.Request, username string) {
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	var req resetUserPasswordRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -488,7 +484,7 @@ func (h *Handler) handleResetUserPassword(w http.ResponseWriter, r *http.Request
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"username":           updated.Username,
 		"passwordReset":      true,
 		"mustChangePassword": updated.MustChangePassword,
@@ -502,28 +498,25 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, usern
 		Force:           r.URL.Query().Get("force") == "1",
 		ConfirmUsername: auth.NormalizeUsername(r.URL.Query().Get("confirmUsername")),
 	}
-	if r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-		var body deleteAdminUserRequest
-		err := json.NewDecoder(r.Body).Decode(&body)
-		if err != nil && !errors.Is(err, io.EOF) {
-			http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
-			return
+	var body deleteAdminUserRequest
+	decoded, err := httputil.DecodeOptionalJSON(w, r, 16<<10, &body)
+	if err != nil {
+		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if decoded {
+		if body.DeleteTenant {
+			req.DeleteTenant = true
 		}
-		if err == nil {
-			if body.DeleteTenant {
-				req.DeleteTenant = true
-			}
-			if body.DeleteVolume {
-				req.DeleteVolume = true
-				req.DeleteTenant = true
-			}
-			if body.Force {
-				req.Force = true
-			}
-			if strings.TrimSpace(body.ConfirmUsername) != "" {
-				req.ConfirmUsername = auth.NormalizeUsername(body.ConfirmUsername)
-			}
+		if body.DeleteVolume {
+			req.DeleteVolume = true
+			req.DeleteTenant = true
+		}
+		if body.Force {
+			req.Force = true
+		}
+		if strings.TrimSpace(body.ConfirmUsername) != "" {
+			req.ConfirmUsername = auth.NormalizeUsername(body.ConfirmUsername)
 		}
 	}
 
@@ -556,7 +549,7 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, usern
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"deleted":       true,
 		"username":      username,
 		"deletedTenant": req.DeleteTenant,

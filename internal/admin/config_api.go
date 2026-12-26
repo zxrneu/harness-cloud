@@ -10,6 +10,7 @@ import (
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
 	"github.com/deepseek-ai/dsh-cloud/internal/config"
+	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 )
 
 // StaticConfigView exposes read-only startup and node metadata (secrets strictly redacted).
@@ -111,7 +112,7 @@ func (h *Handler) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		snap := h.runtimeCfg.Snapshot()
-		writeJSON(w, http.StatusOK, h.buildConfigResponse(snap, nil))
+		httputil.WriteJSON(w, http.StatusOK, h.buildConfigResponse(snap, nil))
 	case http.MethodPut:
 		if auth.IsCrossSiteRequest(r) {
 			http.Error(w, "cross-site request rejected", http.StatusForbidden)
@@ -124,9 +125,8 @@ func (h *Handler) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 	var req updateConfigRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := httputil.DecodeJSON(w, r, 256<<10, &req); err != nil {
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -193,7 +193,7 @@ func (h *Handler) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request
 	}
 
 	affected := diffContainerFields(before.Effective, after.Effective)
-	writeJSON(w, http.StatusOK, h.buildConfigResponse(after, affected))
+	httputil.WriteJSON(w, http.StatusOK, h.buildConfigResponse(after, affected))
 }
 
 func (h *Handler) handleAdminConfigReload(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +220,7 @@ func (h *Handler) handleAdminConfigReload(w http.ResponseWriter, r *http.Request
 		return
 	}
 	affected := diffContainerFields(before.Effective, after.Effective)
-	writeJSON(w, http.StatusOK, h.buildConfigResponse(after, affected))
+	httputil.WriteJSON(w, http.StatusOK, h.buildConfigResponse(after, affected))
 }
 
 func (h *Handler) handleAdminConfigReset(w http.ResponseWriter, r *http.Request) {
@@ -241,9 +241,8 @@ func (h *Handler) handleAdminConfigReset(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req resetConfigRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := httputil.DecodeJSON(w, r, 64<<10, &req); err != nil {
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -275,7 +274,7 @@ func (h *Handler) handleAdminConfigReset(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	affected := diffContainerFields(before.Effective, after.Effective)
-	writeJSON(w, http.StatusOK, h.buildConfigResponse(after, affected))
+	httputil.WriteJSON(w, http.StatusOK, h.buildConfigResponse(after, affected))
 }
 
 func (h *Handler) buildConfigResponse(snap config.RuntimeSnapshot, affected []string) AdminConfigResponse {
@@ -372,13 +371,13 @@ func validateMasterKeyOrigin(cur config.RuntimeSnapshot, next config.DynamicOver
 	}
 	// If the effective key falls back to the startup baseline secret, the effective upstream URL
 	// MUST stay on the startup baseline's origin.
-	if next.MasterDeepSeekAPIKey == nil && !sameURLOrigin(previewMerged.UpstreamLLMBaseURL, cur.Base.UpstreamLLMBaseURL) {
+	if next.MasterDeepSeekAPIKey == nil && !httputil.SameOriginURL(previewMerged.UpstreamLLMBaseURL, cur.Base.UpstreamLLMBaseURL) {
 		return fmt.Errorf("cannot pair baseline masterDeepSeekApiKey with a different upstreamLlmBaseUrl origin; reset upstreamLlmBaseUrl or provide a new masterDeepSeekApiKey")
 	}
 	// If an existing effective key is preserved without supplying a new key, the upstream URL origin cannot change.
 	if cur.Effective.MasterDeepSeekAPIKey != "" &&
 		previewMerged.MasterDeepSeekAPIKey == cur.Effective.MasterDeepSeekAPIKey &&
-		!sameURLOrigin(previewMerged.UpstreamLLMBaseURL, cur.Effective.UpstreamLLMBaseURL) {
+		!httputil.SameOriginURL(previewMerged.UpstreamLLMBaseURL, cur.Effective.UpstreamLLMBaseURL) {
 		return fmt.Errorf("changing upstreamLlmBaseUrl origin requires providing a new masterDeepSeekApiKey or clearing it")
 	}
 	return nil

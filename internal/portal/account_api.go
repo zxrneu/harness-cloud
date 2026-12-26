@@ -2,7 +2,6 @@ package portal
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 )
 
 type profileView struct {
@@ -70,7 +70,7 @@ func (h *Handler) handleProfile(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{
 			"profile": profileView{
 				Username:           user.Username,
 				TenantID:           user.Username,
@@ -88,12 +88,11 @@ func (h *Handler) handleProfile(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "cross-site request rejected", http.StatusForbidden)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 		var req struct {
 			DisplayName string `json:"displayName"`
 			Email       string `json:"email"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
 			http.Error(w, "invalid json payload", http.StatusBadRequest)
 			return
 		}
@@ -116,7 +115,7 @@ func (h *Handler) handleProfile(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{
 			"profile": profileView{
 				Username:           updated.Username,
 				TenantID:           updated.Username,
@@ -154,13 +153,12 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	var req struct {
 		CurrentPassword string  `json:"currentPassword"`
 		NewPassword     string  `json:"newPassword"`
 		ConfirmPassword *string `json:"confirmPassword,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
 		http.Error(w, "invalid json payload", http.StatusBadRequest)
 		return
 	}
@@ -228,7 +226,7 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"updated":            true,
 		"mustChangePassword": false,
 		"workspaceUrl":       "/u/" + user.Username + "/",
@@ -268,7 +266,7 @@ func (h *Handler) handleSessionsRoot(w http.ResponseWriter, r *http.Request) {
 			ExpiresAt:  s.ExpiresAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"sessions": out})
 }
 
 func (h *Handler) handleSessionItem(w http.ResponseWriter, r *http.Request) {
@@ -301,7 +299,7 @@ func (h *Handler) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"revoked": revoked})
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"revoked": revoked})
 		return
 	}
 	if r.Method != http.MethodDelete {
@@ -319,7 +317,7 @@ func (h *Handler) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 	if rest == principal.SessionID {
 		h.auth.ClearSessionCookie(w)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "sessionId": rest})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "sessionId": rest})
 }
 
 func (h *Handler) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
@@ -340,5 +338,5 @@ func (h *Handler) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
 		_, _ = st.DeleteUserSessions(r.Context(), principal.TenantID, "")
 	}
 	h.auth.ClearSessionCookie(w)
-	writeJSON(w, http.StatusOK, map[string]any{"loggedOutAll": true})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"loggedOutAll": true})
 }

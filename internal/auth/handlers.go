@@ -2,12 +2,12 @@ package auth
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
@@ -26,13 +26,6 @@ func wantsJSON(r *http.Request) bool {
 	}
 	accept := strings.ToLower(r.Header.Get("Accept"))
 	return strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html")
-}
-
-func writeAuthJSON(w http.ResponseWriter, status int, body any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
 }
 
 func (a *Authenticator) postLoginRedirect(tenantID, rawNext string, mustChangePassword bool) string {
@@ -77,8 +70,8 @@ func (a *Authenticator) HandleLogin(w http.ResponseWriter, r *http.Request) {
 				RememberMe bool   `json:"rememberMe"`
 				Next       string `json:"next"`
 			}
-			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
-				writeAuthJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
+			if err := httputil.DecodeJSON(w, r, 16<<10, &body); err != nil {
+				httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
 				return
 			}
 			username = NormalizeUsername(body.Username)
@@ -100,7 +93,7 @@ func (a *Authenticator) HandleLogin(w http.ResponseWriter, r *http.Request) {
 
 		respondErr := func(status int, msg string) {
 			if isJSON || wantsJSON(r) {
-				writeAuthJSON(w, status, map[string]any{"error": msg})
+				httputil.WriteJSON(w, status, map[string]any{"error": msg})
 				return
 			}
 			a.serveLoginPage(w, status, msg, username, nextURL)
@@ -141,7 +134,7 @@ func (a *Authenticator) HandleLogin(w http.ResponseWriter, r *http.Request) {
 
 		dest := a.postLoginRedirect(user.Username, nextURL, user.MustChangePassword)
 		if isJSON || wantsJSON(r) {
-			writeAuthJSON(w, http.StatusOK, map[string]any{
+			httputil.WriteJSON(w, http.StatusOK, map[string]any{
 				"authenticated":      true,
 				"username":           user.Username,
 				"mustChangePassword": user.MustChangePassword,
@@ -190,8 +183,8 @@ func (a *Authenticator) HandleRegister(w http.ResponseWriter, r *http.Request) {
 				ConfirmPassword *string `json:"confirmPassword,omitempty"`
 				Next            string  `json:"next"`
 			}
-			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
-				writeAuthJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
+			if err := httputil.DecodeJSON(w, r, 16<<10, &body); err != nil {
+				httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
 				return
 			}
 			username = NormalizeUsername(body.Username)
@@ -221,7 +214,7 @@ func (a *Authenticator) HandleRegister(w http.ResponseWriter, r *http.Request) {
 
 		respondErr := func(status int, msg string) {
 			if isJSON || wantsJSON(r) {
-				writeAuthJSON(w, status, map[string]any{"error": msg})
+				httputil.WriteJSON(w, status, map[string]any{"error": msg})
 				return
 			}
 			a.serveRegisterPage(w, status, msg, username, displayName, email, nextURL)
@@ -313,7 +306,7 @@ func (a *Authenticator) HandleRegister(w http.ResponseWriter, r *http.Request) {
 
 		dest := a.postLoginRedirect(user.Username, nextURL, false)
 		if isJSON || wantsJSON(r) {
-			writeAuthJSON(w, http.StatusCreated, map[string]any{
+			httputil.WriteJSON(w, http.StatusCreated, map[string]any{
 				"registered": true,
 				"username":   user.Username,
 				"redirect":   dest,
@@ -343,7 +336,7 @@ func (a *Authenticator) HandleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 		a.ClearSessionCookie(w)
 		if wantsJSON(r) {
-			writeAuthJSON(w, http.StatusOK, map[string]any{"loggedOut": true})
+			httputil.WriteJSON(w, http.StatusOK, map[string]any{"loggedOut": true})
 			return
 		}
 		http.Redirect(w, r, "/auth/login", http.StatusFound)

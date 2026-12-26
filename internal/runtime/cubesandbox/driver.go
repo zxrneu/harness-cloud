@@ -243,7 +243,11 @@ chmod 0700 /run/dsh-cloud /run/dsh-cloud-llm
 		envs["DSH_CLOUD_NODE_MAX_OLD_SPACE_MB"] = strconv.Itoa(spec.NodeMaxOldSpaceMB)
 	}
 	if spec.Network.OutboundHTTPProxy != "" {
-		noProxy := buildNoProxyValue(spec.LLMProxyBaseURL, domain)
+		var extraNoProxy []string
+		if suffix := strings.TrimLeft(strings.TrimSpace(domain), "."); suffix != "" {
+			extraNoProxy = append(extraNoProxy, "."+suffix)
+		}
+		noProxy := runtime.BuildNoProxyValue(spec.LLMProxyBaseURL, extraNoProxy...)
 		envs["HTTP_PROXY"] = spec.Network.OutboundHTTPProxy
 		envs["HTTPS_PROXY"] = spec.Network.OutboundHTTPProxy
 		envs["NO_PROXY"] = noProxy
@@ -452,7 +456,7 @@ func (d *Driver) ExportDshHome(ctx context.Context, tenantID string, dst io.Writ
 
 	if st.SandboxID == "" {
 		// Tenant has never booted; emit an empty valid tar.gz archive.
-		return writeEmptyTarGz(dst)
+		return runtime.WriteEmptyTarGz(dst)
 	}
 
 	const tmpArchive = "/tmp/dsh-home-export.tar.gz"
@@ -498,7 +502,7 @@ fi
 // ImportDshHome validates the incoming Desktop-compatible .dsh tar.gz archive on the control plane,
 // uploads it to the quiesced sandbox via envd, atomically swaps /home/dsh/.dsh, and re-pauses the sandbox.
 func (d *Driver) ImportDshHome(ctx context.Context, tenantID string, src io.Reader, maxUncompressedBytes int64) error {
-	verifiedArchive, err := validateAndBufferTarGz(src, maxUncompressedBytes)
+	verifiedArchive, err := runtime.ValidateAndBufferTarGz(src, maxUncompressedBytes)
 	if err != nil {
 		return err
 	}
@@ -906,28 +910,6 @@ func backfillStateFromInfo(st *TenantState, info SandboxInfo) {
 	if strings.TrimSpace(st.EnvdAccessToken) == "" && strings.TrimSpace(info.EnvdAccessToken) != "" {
 		st.EnvdAccessToken = strings.TrimSpace(info.EnvdAccessToken)
 	}
-}
-
-func buildNoProxyValue(llmProxyBaseURL, domain string) string {
-	entries := []string{"localhost", "127.0.0.1", "host.containers.internal"}
-	if domain != "" {
-		entries = append(entries, "."+strings.TrimPrefix(domain, "."))
-	}
-	if u, err := url.Parse(strings.TrimSpace(llmProxyBaseURL)); err == nil {
-		if host := strings.TrimSpace(u.Hostname()); host != "" {
-			seen := false
-			for _, e := range entries {
-				if strings.EqualFold(e, host) {
-					seen = true
-					break
-				}
-			}
-			if !seen {
-				entries = append(entries, host)
-			}
-		}
-	}
-	return strings.Join(entries, ",")
 }
 
 // buildSandboxNetworkConfig builds a least-privilege CubeSandbox egress policy that blocks RFC1918

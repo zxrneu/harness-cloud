@@ -15,6 +15,7 @@ import (
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
 	"github.com/deepseek-ai/dsh-cloud/internal/config"
+	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 	"github.com/deepseek-ai/dsh-cloud/internal/llmproxy"
 	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
@@ -138,7 +139,7 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 				Username string `json:"username"`
 				Password string `json:"password"`
 			}
-			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+			if err := httputil.DecodeJSON(w, r, 16<<10, &body); err != nil {
 				http.Error(w, "invalid json", http.StatusBadRequest)
 				return
 			}
@@ -166,7 +167,7 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		h.auth.SetAdminCookie(w, tok, exp)
 		if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
-			writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "username": strings.TrimSpace(username)})
+			httputil.WriteJSON(w, http.StatusOK, map[string]any{"authenticated": true, "username": strings.TrimSpace(username)})
 			return
 		}
 		http.Redirect(w, r, "/admin", http.StatusFound)
@@ -211,7 +212,7 @@ func (h *Handler) handleProvidersRoot(w http.ResponseWriter, r *http.Request) {
 	for _, rec := range list {
 		views = append(views, toProviderView(rec))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"providers": views})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"providers": views})
 }
 
 func (h *Handler) handleProviderItem(w http.ResponseWriter, r *http.Request) {
@@ -260,9 +261,8 @@ func (h *Handler) handleProviderItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleUpsertProvider(w http.ResponseWriter, r *http.Request, providerID string) {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req upsertProviderRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := httputil.DecodeJSON(w, r, 1<<20, &req); err != nil {
 		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -273,7 +273,7 @@ func (h *Handler) handleUpsertProvider(w http.ResponseWriter, r *http.Request, p
 	}
 	if rec.APIKey == "" {
 		if existing, gErr := h.store.GetLLMProvider(r.Context(), providerID); gErr == nil && existing.APIKey != "" {
-			if !sameURLOrigin(rec.BaseURL, existing.BaseURL) {
+			if !httputil.SameOriginURL(rec.BaseURL, existing.BaseURL) {
 				http.Error(w, "changing baseUrl origin requires providing apiKey again", http.StatusBadRequest)
 				return
 			}
@@ -288,7 +288,7 @@ func (h *Handler) handleUpsertProvider(w http.ResponseWriter, r *http.Request, p
 	if h.llmProxy != nil {
 		_ = h.llmProxy.ReloadProviders(r.Context())
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"provider": toProviderView(saved)})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"provider": toProviderView(saved)})
 }
 
 func (h *Handler) handleDeleteProvider(w http.ResponseWriter, r *http.Request, providerID string) {
@@ -303,7 +303,7 @@ func (h *Handler) handleDeleteProvider(w http.ResponseWriter, r *http.Request, p
 	if h.llmProxy != nil {
 		_ = h.llmProxy.ReloadProviders(r.Context())
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "providerId": providerID})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "providerId": providerID})
 }
 
 func (h *Handler) handleTestProvider(w http.ResponseWriter, r *http.Request, providerID string) {
@@ -320,17 +320,17 @@ func (h *Handler) handleTestProvider(w http.ResponseWriter, r *http.Request, pro
 	defer cancel()
 	req, probeURL, err := buildModelsProbeRequest(ctx, prov.Protocol, prov.BaseURL, prov.APIKey)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": err.Error()})
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"ok": false, "message": err.Error()})
 		return
 	}
 	resp, err := h.client.Do(req)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": "connection failed: " + err.Error()})
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"ok": false, "message": "connection failed: " + err.Error()})
 		return
 	}
 	defer resp.Body.Close()
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 500 && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden
-	writeJSON(w, http.StatusOK, map[string]any{
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":      ok,
 		"status":  resp.StatusCode,
 		"message": fmt.Sprintf("GET %s -> HTTP %d", probeURL, resp.StatusCode),
@@ -350,14 +350,13 @@ func (h *Handler) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 	var req struct {
 		ProviderID string `json:"providerId,omitempty"`
 		Protocol   string `json:"protocol"`
 		BaseURL    string `json:"baseUrl"`
 		APIKey     string `json:"apiKey,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := httputil.DecodeJSON(w, r, 256<<10, &req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -370,7 +369,7 @@ func (h *Handler) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 	apiKey := strings.TrimSpace(req.APIKey)
 	if apiKey == "" && strings.TrimSpace(req.ProviderID) != "" {
 		if existing, gErr := h.store.GetLLMProvider(r.Context(), strings.TrimSpace(req.ProviderID)); gErr == nil && existing.APIKey != "" {
-			if !sameURLOrigin(baseURL, existing.BaseURL) {
+			if !httputil.SameOriginURL(baseURL, existing.BaseURL) {
 				http.Error(w, "cannot reuse stored apiKey for a different baseUrl origin", http.StatusBadRequest)
 				return
 			}
@@ -441,7 +440,7 @@ func (h *Handler) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 			Input:         []string{"text"},
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
 func (h *Handler) handleRefreshInstances(w http.ResponseWriter, r *http.Request) {
@@ -459,7 +458,7 @@ func (h *Handler) handleRefreshInstances(w http.ResponseWriter, r *http.Request)
 	}
 	force := r.URL.Query().Get("force") == "1"
 	summary := h.manager.RefreshRunningInstances(r.Context(), force)
-	writeJSON(w, http.StatusOK, summary)
+	httputil.WriteJSON(w, http.StatusOK, summary)
 }
 
 func toProviderView(rec store.LLMProviderRecord) ProviderView {
@@ -513,20 +512,4 @@ func buildModelsProbeRequest(ctx context.Context, protocol, baseURL, apiKey stri
 		}
 	}
 	return req, probeURL, nil
-}
-
-func sameURLOrigin(a, b string) bool {
-	ua, errA := url.Parse(strings.TrimSpace(a))
-	ub, errB := url.Parse(strings.TrimSpace(b))
-	if errA != nil || errB != nil {
-		return false
-	}
-	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
-}
-
-func writeJSON(w http.ResponseWriter, status int, body any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
 }

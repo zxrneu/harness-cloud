@@ -91,13 +91,13 @@ func TestSymlinkHardeningAndNoProxyHelper(t *testing.T) {
 		t.Fatalf("write victim: %v", err)
 	}
 
-	// writeFileNoFollow must never overwrite the target of a pre-existing symlink.
+	// WriteFileNoFollow must never overwrite the target of a pre-existing symlink.
 	linkPath := filepath.Join(dir, "gateway-secret")
 	if err := os.Symlink(victim, linkPath); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-	if err := writeFileNoFollow(linkPath, []byte("new-secret"), 0o600); err != nil {
-		t.Fatalf("writeFileNoFollow: %v", err)
+	if err := WriteFileNoFollow(linkPath, []byte("new-secret"), 0o600); err != nil {
+		t.Fatalf("WriteFileNoFollow: %v", err)
 	}
 	gotVictim, _ := os.ReadFile(victim)
 	if string(gotVictim) != "original-secret" {
@@ -115,8 +115,8 @@ func TestSymlinkHardeningAndNoProxyHelper(t *testing.T) {
 		t.Fatal("expected ensureContainedDirPath to reject symlinked .dsh component")
 	}
 
-	// buildNoProxyValue must include custom LLM proxy hostnames alongside defaults.
-	noProxy := buildNoProxyValue("http://host.docker.internal:18091/internal/llm")
+	// BuildNoProxyValue must include custom LLM proxy hostnames alongside defaults.
+	noProxy := BuildNoProxyValue("http://host.docker.internal:18091/internal/llm")
 	if !strings.Contains(noProxy, "host.docker.internal") || !strings.Contains(noProxy, "host.containers.internal") {
 		t.Fatalf("unexpected NO_PROXY value: %q", noProxy)
 	}
