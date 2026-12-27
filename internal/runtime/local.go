@@ -56,33 +56,7 @@ func (d *LocalProcessDriver) Name() string { return "local" }
 // EnsureVolume creates the tenant's isolated /home/dsh equivalent directory with 0700 permissions.
 func (d *LocalProcessDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
 	tenantDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID)
-	if err := os.MkdirAll(tenantDir, 0o700); err != nil {
-		return "", fmt.Errorf("local: ensure tenant dir %s: %w", tenantDir, err)
-	}
-	homeDir := filepath.Join(tenantDir, "home")
-	homeReal, err := ensureVolumeSubdirNoFollow(tenantDir, "home", nil)
-	if err != nil {
-		return "", fmt.Errorf("local: ensure tenant dir %s: %w", homeDir, err)
-	}
-	if !homeReal {
-		return "", fmt.Errorf("local: tenant home dir %s is not a real directory", homeDir)
-	}
-	// Create direct child directories component-by-component without following symlinks so
-	// tenant-controlled symlinks (.dsh or workspaces) never escape homeDir or break EnsureVolume.
-	if _, err := ensureVolumeSubdirNoFollow(homeDir, ".dsh", nil); err != nil {
-		return "", fmt.Errorf("local: ensure tenant dir %s: %w", filepath.Join(homeDir, ".dsh"), err)
-	}
-	wsReal, err := ensureVolumeSubdirNoFollow(homeDir, "workspaces", nil)
-	if err != nil {
-		return "", fmt.Errorf("local: ensure tenant dir %s: %w", filepath.Join(homeDir, "workspaces"), err)
-	}
-	if wsReal {
-		wsDir := filepath.Join(homeDir, "workspaces")
-		if _, err := ensureVolumeSubdirNoFollow(wsDir, "default", nil); err != nil {
-			return "", fmt.Errorf("local: ensure tenant dir %s: %w", filepath.Join(wsDir, "default"), err)
-		}
-	}
-	return homeDir, nil
+	return ensureTenantVolumeTree("local", tenantDir, nil)
 }
 
 // Start spawns one standard `dsh --profile web --no-open` child process isolated to spec.VolumePath.

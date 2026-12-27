@@ -40,6 +40,7 @@ type PodmanDriver struct {
 	execCmd  func(ctx context.Context, combineStderr bool, name string, args ...string) (string, error)
 	pickPort func() (int, error)
 	chown    func(path string, uid, gid int) error
+	fchown   func(fd int, uid, gid int) error
 
 	probeMu             sync.Mutex
 	remoteRootlessKnown bool
@@ -64,40 +65,8 @@ func (d *PodmanDriver) Name() string { return "podman" }
 
 // EnsureVolume creates the tenant's persistent /home/dsh directory hierarchy with 0700 permissions.
 func (d *PodmanDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
-	var chownFn func(string)
-	if d.uid() == 0 {
-		chownFn = func(p string) {
-			_ = d.lchownPath(p, guestContainerUID, guestContainerGID)
-		}
-	}
 	tenantDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID)
-	if err := os.MkdirAll(tenantDir, 0o700); err != nil {
-		return "", fmt.Errorf("podman: ensure tenant dir %s: %w", tenantDir, err)
-	}
-	homeDir := filepath.Join(tenantDir, "home")
-	homeReal, err := ensureVolumeSubdirNoFollow(tenantDir, "home", chownFn)
-	if err != nil {
-		return "", fmt.Errorf("podman: ensure tenant dir %s: %w", homeDir, err)
-	}
-	if !homeReal {
-		return "", fmt.Errorf("podman: tenant home dir %s is not a real directory", homeDir)
-	}
-	// Create/chown direct child directories component-by-component without following symlinks
-	// so tenant-controlled symlinks (.dsh or workspaces) never escape homeDir or get chowned.
-	if _, err := ensureVolumeSubdirNoFollow(homeDir, ".dsh", chownFn); err != nil {
-		return "", fmt.Errorf("podman: ensure tenant dir %s: %w", filepath.Join(homeDir, ".dsh"), err)
-	}
-	wsReal, err := ensureVolumeSubdirNoFollow(homeDir, "workspaces", chownFn)
-	if err != nil {
-		return "", fmt.Errorf("podman: ensure tenant dir %s: %w", filepath.Join(homeDir, "workspaces"), err)
-	}
-	if wsReal {
-		wsDir := filepath.Join(homeDir, "workspaces")
-		if _, err := ensureVolumeSubdirNoFollow(wsDir, "default", chownFn); err != nil {
-			return "", fmt.Errorf("podman: ensure tenant dir %s: %w", filepath.Join(wsDir, "default"), err)
-		}
-	}
-	return homeDir, nil
+	return ensureTenantVolumeTree("podman", tenantDir, d.volumeChownFunc())
 }
 
 type podmanStartMounts struct {
@@ -615,6 +584,28 @@ func (d *PodmanDriver) lchownPath(path string, uid, gid int) error {
 		return d.chown(path, uid, gid)
 	}
 	return os.Lchown(path, uid, gid)
+}
+
+func (d *PodmanDriver) volumeChownFunc() volumeDirChownFunc {
+	if d.uid() != 0 {
+		return nil
+	}
+	return func(fd int, path string) {
+		_ = d.chownVolumeDir(fd, path, guestContainerUID, guestContainerGID)
+	}
+}
+
+func (d *PodmanDriver) chownVolumeDir(fd int, path string, uid, gid int) error {
+	if fd >= 0 {
+		if d.fchown != nil {
+			return d.fchown(fd, uid, gid)
+		}
+		if d.chown != nil {
+			return d.chown(path, uid, gid)
+		}
+		return fchownDirFD(fd, uid, gid)
+	}
+	return d.lchownPath(path, uid, gid)
 }
 
 // chownTreeNoFollow recursively adjusts ownership of root and every non-symlink file or directory
