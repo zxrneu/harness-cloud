@@ -269,3 +269,37 @@ func TestSameOriginURL(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizeLogs(t *testing.T) {
+	raw := strings.Join([]string{
+		"boot ok path=/srv/secret-data/tenants/alice",
+		"key=sk-demo-redaction-test-1234567890",
+		"tok=dsh_vt_abc123XYZ",
+		"Authorization: Bearer superSecretBearerToken12345",
+		"x-dsh-cloud-gateway-secret: gwsec_12345",
+		"DEEPSEEK_API_KEY=plain_env_secret",
+	}, "\n")
+
+	// Without hostDirs (admin logs): secrets redacted, host path preserved.
+	adminClean := SanitizeLogs(raw)
+	for _, secret := range []string{
+		"sk-demo-redaction-test-1234567890",
+		"dsh_vt_abc123XYZ",
+		"superSecretBearerToken12345",
+		"gwsec_12345",
+		"plain_env_secret",
+	} {
+		if strings.Contains(adminClean, secret) {
+			t.Fatalf("SanitizeLogs leaked secret %q in:\n%s", secret, adminClean)
+		}
+	}
+	if !strings.Contains(adminClean, "/srv/secret-data/tenants/alice") {
+		t.Fatalf("expected host path preserved when no hostDirs passed, got:\n%s", adminClean)
+	}
+
+	// With hostDirs (portal logs): host path also masked.
+	portalClean := SanitizeLogs(raw, "/srv/secret-data")
+	if strings.Contains(portalClean, "/srv/secret-data") || !strings.Contains(portalClean, "<data-dir>/tenants/alice") {
+		t.Fatalf("expected host dir masked in portal logs, got:\n%s", portalClean)
+	}
+}

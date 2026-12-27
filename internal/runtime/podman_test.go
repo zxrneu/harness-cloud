@@ -559,3 +559,58 @@ func TestPodmanDriverEnsureVolumeWorkspacesAndHomeSymlinkSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestPodmanDriverPastaMapHostLoopbackFallback(t *testing.T) {
+	tests := []struct {
+		name      string
+		supported bool
+		wantArg   string
+	}{
+		{"modern pasta supports map-host-loopback", true, "--network=pasta:--map-host-loopback,169.254.1.2"},
+		{"older pasta falls back to plain pasta", false, "--network=pasta"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			d := NewPodmanDriver(PodmanConfig{
+				Binary:  "podman",
+				Image:   "localhost/dsh-cloud-guest:latest",
+				DataDir: dataDir,
+			})
+			d.goos = "linux"
+			d.getuid = func() int { return 1001 }
+			d.getgid = func() int { return 1001 }
+			d.getenv = func(string) string { return "" }
+			d.pickPort = func() (int, error) { return 43211, nil }
+			probeCalls := 0
+			d.probePastaLoopback = func(context.Context) bool {
+				probeCalls++
+				return tc.supported
+			}
+			var runArgs []string
+			d.execCmd = func(_ context.Context, _ bool, _ string, args ...string) (string, error) {
+				if len(args) > 0 && args[0] == "run" {
+					runArgs = append([]string(nil), args...)
+					return "cid-pasta-test\n", nil
+				}
+				return "", nil
+			}
+
+			spec := makeTestStartSpec(t, dataDir, "alice", false)
+			if _, err := d.Start(context.Background(), spec); err != nil {
+				t.Fatalf("Start failed: %v", err)
+			}
+			if !slices.Contains(runArgs, tc.wantArg) {
+				t.Fatalf("expected %q in run args, got %v", tc.wantArg, runArgs)
+			}
+			// Second call must reuse cached probe result.
+			if _, err := d.Start(context.Background(), spec); err != nil {
+				t.Fatalf("second Start failed: %v", err)
+			}
+			if probeCalls != 1 {
+				t.Fatalf("expected pasta probe to be cached after 1 call, got %d", probeCalls)
+			}
+		})
+	}
+}

@@ -214,6 +214,9 @@ func (h *Handler) handleInstanceLogs(w http.ResponseWriter, r *http.Request, ten
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if logs.Logs != "" {
+		logs.Logs = httputil.SanitizeLogs(logs.Logs)
+	}
 	httputil.WriteJSON(w, http.StatusOK, logs)
 }
 

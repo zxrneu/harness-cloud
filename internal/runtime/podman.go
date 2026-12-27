@@ -33,18 +33,21 @@ type PodmanDriver struct {
 	cfg PodmanConfig
 
 	// Injectable hooks for deterministic unit tests; zero values fall back to real OS/exec calls.
-	goos     string
-	getuid   func() int
-	getgid   func() int
-	getenv   func(string) string
-	execCmd  func(ctx context.Context, combineStderr bool, name string, args ...string) (string, error)
-	pickPort func() (int, error)
-	chown    func(path string, uid, gid int) error
-	fchown   func(fd int, uid, gid int) error
+	goos               string
+	getuid             func() int
+	getgid             func() int
+	getenv             func(string) string
+	execCmd            func(ctx context.Context, combineStderr bool, name string, args ...string) (string, error)
+	pickPort           func() (int, error)
+	chown              func(path string, uid, gid int) error
+	fchown             func(fd int, uid, gid int) error
+	probePastaLoopback func(ctx context.Context) bool
 
-	probeMu             sync.Mutex
-	remoteRootlessKnown bool
-	remoteRootless      bool
+	probeMu               sync.Mutex
+	remoteRootlessKnown   bool
+	remoteRootless        bool
+	pastaMapLoopbackKnown bool
+	pastaMapLoopback      bool
 }
 
 // NewPodmanDriver constructs a Podman-backed RuntimeDriver.
@@ -291,7 +294,11 @@ func (d *PodmanDriver) appendLinuxRunArgs(ctx context.Context, args []string, us
 	if d.isRootlessPodman(ctx) {
 		args = append(args, "--userns=keep-id:uid=1000,gid=1000")
 		if !useSharedNet {
-			args = append(args, "--network=pasta:--map-host-loopback,169.254.1.2")
+			if d.supportsPastaMapHostLoopback(ctx) {
+				args = append(args, "--network=pasta:--map-host-loopback,169.254.1.2")
+			} else {
+				args = append(args, "--network=pasta")
+			}
 		}
 		return args
 	}
@@ -371,6 +378,41 @@ func (d *PodmanDriver) isRootlessPodman(ctx context.Context) bool {
 		return val
 	}
 	return d.uid() != 0
+}
+
+// supportsPastaMapHostLoopback reports whether the local pasta binary accepts
+// `--map-host-loopback`. Older passt packages (such as Ubuntu 24.04's 20240220
+// build) reject that option, so local rootless Podman falls back to `--network=pasta`.
+// For remote Podman daemons (where local pasta is unrelated), this defaults to true.
+func (d *PodmanDriver) supportsPastaMapHostLoopback(ctx context.Context) bool {
+	if d.isRemotePodman() {
+		return true
+	}
+	d.probeMu.Lock()
+	if d.pastaMapLoopbackKnown {
+		val := d.pastaMapLoopback
+		d.probeMu.Unlock()
+		return val
+	}
+	d.probeMu.Unlock()
+
+	supported := true
+	if d.probePastaLoopback != nil {
+		supported = d.probePastaLoopback(ctx)
+	} else if _, err := exec.LookPath("pasta"); err == nil {
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(probeCtx, "pasta", "--help").CombinedOutput()
+		if err == nil && len(out) > 0 {
+			supported = strings.Contains(string(out), "--map-host-loopback")
+		}
+	}
+
+	d.probeMu.Lock()
+	d.pastaMapLoopback = supported
+	d.pastaMapLoopbackKnown = true
+	d.probeMu.Unlock()
+	return supported
 }
 
 func (d *PodmanDriver) buildCmdArgs(args ...string) []string {

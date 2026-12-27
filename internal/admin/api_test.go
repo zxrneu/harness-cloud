@@ -574,7 +574,7 @@ func (d *adminTestDriver) ListManaged(_ context.Context) ([]runtime.ManagedInsta
 }
 
 func (d *adminTestDriver) ReadLogs(_ context.Context, tenantID, _ string, _ int) (string, error) {
-	return "2026-12-22T00:00:00Z boot ok " + tenantID, nil
+	return "2026-12-22T00:00:00Z boot ok " + tenantID + " key=sk-admin-redaction-check-1234567890", nil
 }
 
 func TestAdminInstancesAPI(t *testing.T) {
@@ -688,6 +688,9 @@ func TestAdminInstancesAPI(t *testing.T) {
 	logsRec := doReq(http.MethodGet, "/cloud-api/v1/admin/instances/alice/logs?tail=100", "", nil)
 	if logsRec.Code != http.StatusOK || !strings.Contains(logsRec.Body.String(), "boot ok alice") {
 		t.Fatalf("GET logs unexpected: code=%d body=%s", logsRec.Code, logsRec.Body.String())
+	}
+	if strings.Contains(logsRec.Body.String(), "sk-admin-redaction-check-1234567890") || !strings.Contains(logsRec.Body.String(), "[REDACTED]") {
+		t.Fatalf("GET logs failed to redact secret: body=%s", logsRec.Body.String())
 	}
 
 	// 6. Delete with deleteVolume=true requires matching confirmTenantId (400 if mismatch).
