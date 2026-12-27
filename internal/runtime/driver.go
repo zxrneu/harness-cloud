@@ -39,14 +39,14 @@ func DefaultNetworkPolicy(llmProxyPort int, outboundProxy string) NetworkPolicy 
 
 // StartSpec describes all inputs required by a RuntimeDriver to launch one tenant's standard DSH instance.
 type StartSpec struct {
-	TenantID         string
-	VolumePath       string // Host path mounted as /home/dsh (contains .dsh and workspaces)
-	PublicBaseURL    string // e.g. https://cloud.example.com/u/alice/
-	TrustedAuthority string // e.g. cloud.example.com
-	GatewaySecret    string // Per-boot 256-bit base64url secret passed via ephemeral file
-	LLMVirtualToken  string // Per-boot dsh_vt_* token accepted only by the host LLM proxy
-	LLMProxyBaseURL  string // Internal LLM proxy URL reachable from inside the instance
-	LLMPatchFile     string // Optional host path of generated cloud-llm.patch.yml for admin-managed LLMs
+	TenantID          string
+	VolumePath        string // Host path mounted as /home/dsh (contains .dsh and workspaces)
+	PublicBaseURL     string // e.g. https://cloud.example.com/u/alice/
+	TrustedAuthority  string // e.g. cloud.example.com
+	GatewaySecret     string // Per-boot 256-bit base64url secret passed via ephemeral file
+	LLMVirtualToken   string // Per-boot dsh_vt_* token accepted only by the host LLM proxy
+	LLMProxyBaseURL   string // Internal LLM proxy URL reachable from inside the instance
+	LLMPatchFile      string // Optional host path of generated cloud-llm.patch.yml for admin-managed LLMs
 	Network           NetworkPolicy
 	ContainerImage    string // Optional runtime override for container-based drivers (defaults to driver config)
 	CubeTemplateID    string // Optional runtime override for CubeSandbox driver (defaults to driver config)
