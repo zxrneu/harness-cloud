@@ -80,6 +80,14 @@ export function showToast(msg: string, ok: boolean): void {
   }, ok ? 5500 : 8000);
 }
 
+export function hideToast(): void {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  byId<HTMLDivElement>('toast').hidden = true;
+}
+
 export function askConfirm(opts: ConfirmOptions): Promise<ConfirmResult> {
   return new Promise((resolve) => {
     const confirmDialog = byId<HTMLDialogElement>('confirm-dialog');

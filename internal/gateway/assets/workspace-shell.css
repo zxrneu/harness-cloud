@@ -537,7 +537,8 @@ dialog.drawer[open] {
   font-size: 11.5px;
   line-height: 1.45;
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
   max-height: 300px;
   overflow: auto;
   color: var(--text);

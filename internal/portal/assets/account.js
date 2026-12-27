@@ -157,9 +157,7 @@
     byId('import-limit-hint').textContent = `支持 .tar.gz / .tgz 归档，单次最大 ${Common.formatBytes(maxBytes)}`;
 
     // Buttons
-    byId('btn-ws-start').disabled = s.state === 'running' || s.state === 'starting';
-    byId('btn-ws-stop').disabled = s.state === 'stopped' || s.state === 'stopping';
-    byId('btn-ws-restart').disabled = s.state === 'starting' || s.state === 'stopping';
+    syncLifecycleButtons(s);
 
     // Logs availability banner
     const ln = byId('logs-notice');
@@ -349,12 +347,25 @@
   }
 
   // ---------- Lifecycle Actions ----------
+  function syncLifecycleButtons(s) {
+    if (!s) {
+      byId('btn-ws-start').disabled = false;
+      byId('btn-ws-stop').disabled = false;
+      byId('btn-ws-restart').disabled = false;
+      return;
+    }
+    byId('btn-ws-start').disabled = s.state === 'running' || s.state === 'starting';
+    byId('btn-ws-stop').disabled = s.state === 'stopped' || s.state === 'stopping';
+    byId('btn-ws-restart').disabled = s.state === 'starting' || s.state === 'stopping';
+  }
+
   async function runLifecycle(action, force) {
     const labels = { start: '启动', stop: '停止', restart: '重启' };
     const label = labels[action] || action;
     byId('btn-ws-start').disabled = true;
     byId('btn-ws-stop').disabled = true;
     byId('btn-ws-restart').disabled = true;
+    let retrying = false;
     try {
       const url = `/cloud-api/v1/me/${action}` + (force ? '?force=1' : '');
       const r = await fetch(url, { method: 'POST', credentials: 'same-origin' });
@@ -369,7 +380,10 @@
           `强制${label}`,
           true
         );
-        if (ok) return runLifecycle(action, true);
+        if (ok) {
+          retrying = true;
+          return await runLifecycle(action, true);
+        }
         await loadStatus();
         return;
       }
@@ -377,12 +391,21 @@
         showToast('ok', `工作区已${label}`);
         await loadStatus();
       } else {
-        showToast('err', (await r.text()).trim() || `${label}失败`);
+        const errText = (await r.text()).trim();
+        showToast('err', errText || (r.status === 401 ? '登录会话已过期，请重新登录' : `${label}失败`));
         await loadStatus();
       }
     } catch (e) {
       showToast('err', `${label}请求失败：` + (e && e.message ? e.message : String(e)));
-      await loadStatus();
+      try {
+        await loadStatus();
+      } catch (_) {
+        // Restore buttons in finally using cached statusData.
+      }
+    } finally {
+      if (!retrying) {
+        syncLifecycleButtons(statusData);
+      }
     }
   }
 

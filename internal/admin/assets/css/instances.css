@@ -640,7 +640,8 @@ dialog.drawer-dialog[open] {
   font-size: 0.74rem;
   line-height: 1.5;
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
   min-height: 280px;
   max-height: calc(100dvh - 260px);
   overflow: auto;
@@ -681,12 +682,21 @@ dialog.drawer-dialog[open] {
   border-radius: var(--radius-sm);
   background: var(--danger-bg);
   border: 1px solid var(--danger-border);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .delete-confirm-box label {
   font-size: 0.77rem;
   color: var(--danger);
   font-weight: 550;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.delete-confirm-box code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .modal-wide {

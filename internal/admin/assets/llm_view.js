@@ -85,6 +85,8 @@ export function initLLMView() {
         syncDefaultModelSelect();
     }
     function fillProviderForm(p) {
+        // Calling reset() clears browser :user-invalid state so empty required fields do not render red prematurely.
+        providerForm.reset();
         const idInput = byId('f-id');
         idInput.value = p ? p.providerId : '';
         idInput.readOnly = Boolean(p);
@@ -461,7 +463,7 @@ export function initLLMView() {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload),
                 });
-                showToast(`已保存 ${id}（上游 Key/URL 已热生效；模型目录变更可点击右上角“应用到运行中实例”）`, true);
+                showToast(`已保存 ${id}（上游 Key/URL 已热生效；模型目录变更可点击“刷新运行中实例”）`, true);
                 fillProviderForm(null);
                 await loadProviders();
             }

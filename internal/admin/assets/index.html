@@ -13,6 +13,7 @@
     })();
   </script>
   <title>dsh-cloud — 管理控制台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234f46e5' stroke-width='2'%3E%3Cpath d='M12 2L2 7l10 5 10-5-10-5z'/%3E%3Cpath d='M2 17l10 5 10-5'/%3E%3Cpath d='M2 12l10 5 10-5'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/admin/assets/css/tokens.css" />
   <link rel="stylesheet" href="/admin/assets/css/layout.css" />
   <link rel="stylesheet" href="/admin/assets/css/config.css" />
@@ -797,6 +798,28 @@
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost btn-sm" id="cu-cancel-btn">取消</button>
         <button type="submit" class="btn btn-primary btn-sm" id="cu-submit-btn">创建用户</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Edit User Profile Dialog -->
+  <dialog id="edit-user-dialog" class="modal-dialog" aria-labelledby="eu-title">
+    <form id="edit-user-form" class="modal-form">
+      <div class="modal-head">
+        <h2 id="eu-title">编辑用户资料 · <code id="eu-username"></code></h2>
+      </div>
+      <div id="eu-error" class="alert alert-danger" style="margin-bottom:0;" hidden></div>
+      <div class="field">
+        <label for="eu-display-name">昵称（显示名称）</label>
+        <input id="eu-display-name" type="text" maxlength="64" placeholder="Alice" />
+      </div>
+      <div class="field">
+        <label for="eu-email">邮箱</label>
+        <input id="eu-email" type="email" maxlength="120" placeholder="alice@example.com" />
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="eu-cancel-btn">取消</button>
+        <button type="submit" class="btn btn-primary btn-sm" id="eu-submit-btn">保存资料</button>
       </div>
     </form>
   </dialog>

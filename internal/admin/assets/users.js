@@ -42,6 +42,7 @@ function renderUserRow(u) {
         `<td data-label="活跃会话"><strong>${u.activeSessionCount}</strong> 个活跃会话</td>` +
         `<td data-label="最近登录 / 创建时间"><div>${esc(formatAbsoluteTime(u.lastLoginAt, '从未登录'))}</div><div class="muted-text">创建于 ${esc(formatAbsoluteTime(u.createdAt, '—'))}</div></td>` +
         `<td data-label="操作" class="col-actions"><div class="row-actions">` +
+        `<button type="button" class="btn btn-ghost btn-xs" data-user-action="edit" data-username="${esc(u.username)}">编辑</button>` +
         `<button type="button" class="btn btn-ghost btn-xs" data-user-action="reset-pwd" data-username="${esc(u.username)}">重置密码</button>` +
         `<button type="button" class="btn btn-ghost btn-xs" data-user-action="kick" data-username="${esc(u.username)}" ${u.activeSessionCount === 0 ? 'disabled' : ''}>踢下线</button>` +
         `<button type="button" class="btn btn-ghost btn-xs" data-user-action="toggle-status" data-username="${esc(u.username)}" data-status="${esc(u.status)}">${isActive ? '停用' : '启用'}</button>` +
@@ -54,9 +55,11 @@ export function initUsersModule(deps = {}) {
     let data = null;
     let activeFilter = 'all';
     let searchQuery = '';
+    let editTargetUsername = '';
     let resetTargetUsername = '';
     let deleteTargetUsername = '';
     const createDialog = byId('create-user-dialog');
+    const editDialog = byId('edit-user-dialog');
     const resetDialog = byId('reset-password-dialog');
     const deleteDialog = byId('delete-user-dialog');
     function render() {
@@ -125,6 +128,20 @@ export function initUsersModule(deps = {}) {
             unameInput.focus();
         }
     }
+    function openEditDialog(username) {
+        const target = data?.users.find((u) => u.username === username);
+        if (!target)
+            return;
+        editTargetUsername = username;
+        byId('edit-user-form').reset();
+        byId('eu-error').hidden = true;
+        byId('eu-username').textContent = username;
+        const displayInput = byId('eu-display-name');
+        displayInput.value = target.displayName || '';
+        byId('eu-email').value = target.email || '';
+        editDialog.showModal();
+        displayInput.focus();
+    }
     function openResetDialog(username) {
         resetTargetUsername = username;
         byId('reset-password-form').reset();
@@ -136,6 +153,17 @@ export function initUsersModule(deps = {}) {
         resetDialog.showModal();
         pwdInput.focus();
     }
+    function syncDeleteSubmitState() {
+        const duVolumeCheck = byId('du-delete-volume');
+        const duConfirmInput = byId('du-confirm-input');
+        const submitBtn = byId('du-submit-btn');
+        if (duVolumeCheck.checked) {
+            submitBtn.disabled = duConfirmInput.value.trim() !== deleteTargetUsername;
+        }
+        else {
+            submitBtn.disabled = false;
+        }
+    }
     function openDeleteDialog(username) {
         deleteTargetUsername = username;
         byId('delete-user-form').reset();
@@ -143,6 +171,7 @@ export function initUsersModule(deps = {}) {
         byId('du-username').textContent = username;
         byId('du-confirm-target').textContent = username;
         byId('du-confirm-wrap').hidden = true;
+        syncDeleteSubmitState();
         deleteDialog.showModal();
     }
     function bindToolbarAndTableEvents() {
@@ -182,6 +211,10 @@ export function initUsersModule(deps = {}) {
             const username = btn.dataset.username || '';
             if (!username)
                 return;
+            if (action === 'edit') {
+                openEditDialog(username);
+                return;
+            }
             if (action === 'reset-pwd') {
                 openResetDialog(username);
                 return;
@@ -319,21 +352,57 @@ export function initUsersModule(deps = {}) {
             }
         });
     }
+    function bindEditDialog() {
+        byId('eu-cancel-btn').addEventListener('click', () => editDialog.close());
+        byId('edit-user-form').addEventListener('submit', async (ev) => {
+            ev.preventDefault();
+            const errEl = byId('eu-error');
+            errEl.hidden = true;
+            const submitBtn = byId('eu-submit-btn');
+            submitBtn.disabled = true;
+            try {
+                await fetchJSON(`/cloud-api/v1/admin/users/${encodeURIComponent(editTargetUsername)}`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        displayName: byId('eu-display-name').value.trim(),
+                        email: byId('eu-email').value.trim(),
+                    }),
+                });
+                editDialog.close();
+                showToast(`已更新用户 ${editTargetUsername} 的资料`, true);
+                await loadUsers();
+            }
+            catch (err) {
+                errEl.textContent = errorMessage(err);
+                errEl.hidden = false;
+            }
+            finally {
+                submitBtn.disabled = false;
+            }
+        });
+    }
     function bindDeleteDialog() {
         const duTenantCheck = byId('du-delete-tenant');
         const duVolumeCheck = byId('du-delete-volume');
         const duConfirmWrap = byId('du-confirm-wrap');
+        const duConfirmInput = byId('du-confirm-input');
         duVolumeCheck.addEventListener('change', () => {
             if (duVolumeCheck.checked)
                 duTenantCheck.checked = true;
             duConfirmWrap.hidden = !duVolumeCheck.checked;
+            syncDeleteSubmitState();
+            if (duVolumeCheck.checked)
+                duConfirmInput.focus();
         });
         duTenantCheck.addEventListener('change', () => {
             if (!duTenantCheck.checked) {
                 duVolumeCheck.checked = false;
                 duConfirmWrap.hidden = true;
             }
+            syncDeleteSubmitState();
         });
+        duConfirmInput.addEventListener('input', syncDeleteSubmitState);
         byId('du-cancel-btn').addEventListener('click', () => deleteDialog.close());
         byId('delete-user-form').addEventListener('submit', async (ev) => {
             ev.preventDefault();
@@ -349,7 +418,7 @@ export function initUsersModule(deps = {}) {
                         deleteTenant: duTenantCheck.checked,
                         deleteVolume: duVolumeCheck.checked,
                         force: byId('du-force').checked,
-                        confirmUsername: byId('du-confirm-input').value.trim(),
+                        confirmUsername: duConfirmInput.value.trim(),
                     }),
                 });
                 deleteDialog.close();
@@ -362,12 +431,13 @@ export function initUsersModule(deps = {}) {
                 errEl.hidden = false;
             }
             finally {
-                submitBtn.disabled = false;
+                syncDeleteSubmitState();
             }
         });
     }
     bindToolbarAndTableEvents();
     bindCreateDialog();
+    bindEditDialog();
     bindResetDialog();
     bindDeleteDialog();
     return {

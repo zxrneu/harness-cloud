@@ -1,5 +1,5 @@
 import { initConfigView } from './config_view.js';
-import { bindSecretToggleDelegation, byId, initTheme, onAuthExpired, showToast } from './dom.js';
+import { bindSecretToggleDelegation, byId, hideToast, initTheme, onAuthExpired, showToast } from './dom.js';
 import { initInstancesModule } from './instances.js';
 import { initLLMView } from './llm_view.js';
 import { initUsersModule } from './users.js';
@@ -66,6 +66,9 @@ const configCtrl = initConfigView({
 const llmCtrl = initLLMView();
 
 function switchView(view: ViewId, updateHash = true): void {
+  if (view !== activeView) {
+    hideToast();
+  }
   activeView = view;
   byId<HTMLHeadingElement>('page-title').textContent = VIEW_META[view].title;
   byId<HTMLParagraphElement>('page-subtitle').textContent = VIEW_META[view].subtitle;

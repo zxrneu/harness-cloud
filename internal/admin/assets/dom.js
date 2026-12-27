@@ -70,6 +70,13 @@ export function showToast(msg, ok) {
         toastEl.hidden = true;
     }, ok ? 5500 : 8000);
 }
+export function hideToast() {
+    if (toastTimer !== null) {
+        window.clearTimeout(toastTimer);
+        toastTimer = null;
+    }
+    byId('toast').hidden = true;
+}
 export function askConfirm(opts) {
     return new Promise((resolve) => {
         const confirmDialog = byId('confirm-dialog');

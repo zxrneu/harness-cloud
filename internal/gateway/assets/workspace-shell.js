@@ -785,15 +785,19 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
         if (res.status === 409) {
           this.pendingForceAction = action;
           this.$('force-text').textContent = '当前工作区存在运行中的 Agent、Job 或终端任务，直接' + map[action] + '将中断它们。确认要强制执行吗？';
-          this.$('force-box').hidden = false;
+          const forceBox = this.$('force-box');
+          forceBox.hidden = false;
           this.$('action-msg').hidden = true;
-          this.pollStatus(true);
+          if (typeof forceBox.scrollIntoView === 'function') {
+            requestAnimationFrame(() => forceBox.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+          }
+          await this.pollStatus(true);
           return;
         }
         if (!res.ok) {
           const msg = (await res.text()).trim();
           this.setActionMsg('danger', msg || (map[action] + '失败'));
-          this.pollStatus(true);
+          await this.pollStatus(true);
           return;
         }
         if (action === 'stop') {
@@ -805,10 +809,21 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
             setTimeout(() => window.location.reload(), 600);
           }
         }
-        this.pollStatus(true);
+        await this.pollStatus(true);
       } catch (e) {
         this.setActionMsg('danger', '请求失败：' + (e && e.message ? e.message : String(e)));
-        this.pollStatus(true);
+        await this.pollStatus(true);
+      } finally {
+        if (this.statusData) {
+          const st = this.statusData.state || 'stopped';
+          this.$('btn-start').disabled = st === 'running' || st === 'starting';
+          this.$('btn-stop').disabled = st === 'stopped' || st === 'stopping';
+          this.$('btn-restart').disabled = st === 'starting' || st === 'stopping';
+        } else {
+          this.$('btn-start').disabled = false;
+          this.$('btn-stop').disabled = false;
+          this.$('btn-restart').disabled = false;
+        }
       }
     }
 
