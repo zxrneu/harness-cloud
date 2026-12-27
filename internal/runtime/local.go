@@ -3,7 +3,6 @@ package runtime
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -56,21 +55,31 @@ func (d *LocalProcessDriver) Name() string { return "local" }
 
 // EnsureVolume creates the tenant's isolated /home/dsh equivalent directory with 0700 permissions.
 func (d *LocalProcessDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
-	homeDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID, "home")
-	for _, sub := range []string{homeDir, filepath.Join(homeDir, "workspaces"), filepath.Join(homeDir, "workspaces", "default")} {
-		if err := os.MkdirAll(sub, 0o700); err != nil {
-			return "", fmt.Errorf("local: ensure tenant dir %s: %w", sub, err)
-		}
+	tenantDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID)
+	if err := os.MkdirAll(tenantDir, 0o700); err != nil {
+		return "", fmt.Errorf("local: ensure tenant dir %s: %w", tenantDir, err)
 	}
-	// Only create .dsh when absent; leave symlinks/existing entries untouched so callers
-	// (such as import atomic swap, export symlink rejection, or Start containment checks) handle them safely.
-	dshDir := filepath.Join(homeDir, ".dsh")
-	if _, err := os.Lstat(dshDir); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("local: stat tenant dir %s: %w", dshDir, err)
-		}
-		if err := os.MkdirAll(dshDir, 0o700); err != nil {
-			return "", fmt.Errorf("local: ensure tenant dir %s: %w", dshDir, err)
+	homeDir := filepath.Join(tenantDir, "home")
+	homeReal, err := ensureVolumeSubdirNoFollow(tenantDir, "home", nil)
+	if err != nil {
+		return "", fmt.Errorf("local: ensure tenant dir %s: %w", homeDir, err)
+	}
+	if !homeReal {
+		return "", fmt.Errorf("local: tenant home dir %s is not a real directory", homeDir)
+	}
+	// Create direct child directories component-by-component without following symlinks so
+	// tenant-controlled symlinks (.dsh or workspaces) never escape homeDir or break EnsureVolume.
+	if _, err := ensureVolumeSubdirNoFollow(homeDir, ".dsh", nil); err != nil {
+		return "", fmt.Errorf("local: ensure tenant dir %s: %w", filepath.Join(homeDir, ".dsh"), err)
+	}
+	wsReal, err := ensureVolumeSubdirNoFollow(homeDir, "workspaces", nil)
+	if err != nil {
+		return "", fmt.Errorf("local: ensure tenant dir %s: %w", filepath.Join(homeDir, "workspaces"), err)
+	}
+	if wsReal {
+		wsDir := filepath.Join(homeDir, "workspaces")
+		if _, err := ensureVolumeSubdirNoFollow(wsDir, "default", nil); err != nil {
+			return "", fmt.Errorf("local: ensure tenant dir %s: %w", filepath.Join(wsDir, "default"), err)
 		}
 	}
 	return homeDir, nil

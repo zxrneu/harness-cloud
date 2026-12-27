@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -65,37 +64,38 @@ func (d *PodmanDriver) Name() string { return "podman" }
 
 // EnsureVolume creates the tenant's persistent /home/dsh directory hierarchy with 0700 permissions.
 func (d *PodmanDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
-	homeDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID, "home")
-	dirs := []string{
-		homeDir,
-		filepath.Join(homeDir, "workspaces"),
-		filepath.Join(homeDir, "workspaces", "default"),
-	}
-	for _, sub := range dirs {
-		if err := os.MkdirAll(sub, 0o700); err != nil {
-			return "", fmt.Errorf("podman: ensure tenant dir %s: %w", sub, err)
-		}
-		if d.uid() == 0 {
-			if fi, lstatErr := os.Lstat(sub); lstatErr == nil && fi.Mode()&os.ModeSymlink == 0 {
-				_ = d.lchownPath(sub, guestContainerUID, guestContainerGID)
-			}
+	var chownFn func(string)
+	if d.uid() == 0 {
+		chownFn = func(p string) {
+			_ = d.lchownPath(p, guestContainerUID, guestContainerGID)
 		}
 	}
-	// Only create .dsh when absent; leave symlinks untouched (never follow or chown them) so
-	// callers handle them safely (import replaces atomically, export/Start reject symlinks).
-	dshDir := filepath.Join(homeDir, ".dsh")
-	if fi, err := os.Lstat(dshDir); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("podman: stat tenant dir %s: %w", dshDir, err)
+	tenantDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID)
+	if err := os.MkdirAll(tenantDir, 0o700); err != nil {
+		return "", fmt.Errorf("podman: ensure tenant dir %s: %w", tenantDir, err)
+	}
+	homeDir := filepath.Join(tenantDir, "home")
+	homeReal, err := ensureVolumeSubdirNoFollow(tenantDir, "home", chownFn)
+	if err != nil {
+		return "", fmt.Errorf("podman: ensure tenant dir %s: %w", homeDir, err)
+	}
+	if !homeReal {
+		return "", fmt.Errorf("podman: tenant home dir %s is not a real directory", homeDir)
+	}
+	// Create/chown direct child directories component-by-component without following symlinks
+	// so tenant-controlled symlinks (.dsh or workspaces) never escape homeDir or get chowned.
+	if _, err := ensureVolumeSubdirNoFollow(homeDir, ".dsh", chownFn); err != nil {
+		return "", fmt.Errorf("podman: ensure tenant dir %s: %w", filepath.Join(homeDir, ".dsh"), err)
+	}
+	wsReal, err := ensureVolumeSubdirNoFollow(homeDir, "workspaces", chownFn)
+	if err != nil {
+		return "", fmt.Errorf("podman: ensure tenant dir %s: %w", filepath.Join(homeDir, "workspaces"), err)
+	}
+	if wsReal {
+		wsDir := filepath.Join(homeDir, "workspaces")
+		if _, err := ensureVolumeSubdirNoFollow(wsDir, "default", chownFn); err != nil {
+			return "", fmt.Errorf("podman: ensure tenant dir %s: %w", filepath.Join(wsDir, "default"), err)
 		}
-		if err := os.MkdirAll(dshDir, 0o700); err != nil {
-			return "", fmt.Errorf("podman: ensure tenant dir %s: %w", dshDir, err)
-		}
-		if d.uid() == 0 {
-			_ = d.lchownPath(dshDir, guestContainerUID, guestContainerGID)
-		}
-	} else if d.uid() == 0 && fi.Mode()&os.ModeSymlink == 0 {
-		_ = d.lchownPath(dshDir, guestContainerUID, guestContainerGID)
 	}
 	return homeDir, nil
 }

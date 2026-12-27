@@ -2,11 +2,13 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -53,6 +55,41 @@ func WriteFileNoFollow(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	return f.Close()
+}
+
+// ensureVolumeSubdirNoFollow ensures a single direct child directory under parent
+// without ever following symlinks. Returns isRealDir=true only when the child is
+// a real (non-symlink) directory. Existing symlinks or non-directories are left
+// untouched (returning isRealDir=false, err=nil) so callers never descend into or
+// chown through tenant-controlled symlinks.
+func ensureVolumeSubdirNoFollow(parent, name string, chownFn func(string)) (isRealDir bool, err error) {
+	child := filepath.Join(parent, name)
+	fi, err := os.Lstat(child)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.Mkdir(child, 0o700); mkErr != nil {
+			if !errors.Is(mkErr, os.ErrExist) {
+				return false, mkErr
+			}
+			fi, err = os.Lstat(child)
+			if err != nil {
+				return false, err
+			}
+		} else {
+			if chownFn != nil {
+				chownFn(child)
+			}
+			return true, nil
+		}
+	} else if err != nil {
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return false, nil
+	}
+	if chownFn != nil {
+		chownFn(child)
+	}
+	return true, nil
 }
 
 func resetCleanDir(dir string) error {

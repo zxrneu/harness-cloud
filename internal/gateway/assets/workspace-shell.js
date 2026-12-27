@@ -204,7 +204,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
         window.addEventListener('pointercancel', endDrag);
       };
 
-      const endDrag = (e) => {
+      const endDrag = (e, commit = true) => {
         if (!pointerDown) {
           detachDragWindowListeners();
           return;
@@ -221,16 +221,18 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
         this.dragActive = false;
         wrap.classList.remove('dragging');
         if (didMove) {
-          suppressNextClick = true;
-          setTimeout(() => { suppressNextClick = false; }, 0);
           try { if (typeof pid === 'number') pill.releasePointerCapture(pid); } catch (_) {}
-          const rect = wrap.getBoundingClientRect();
-          const vw = window.innerWidth || 1280;
-          const vh = window.innerHeight || 720;
-          this.posState.side = rect.left + rect.width / 2 >= vw / 2 ? 'right' : 'left';
-          this.posState.yRatio = (rect.top + rect.height / 2) / vh;
-          this.savePosition();
-          this.applyPosition();
+          if (commit) {
+            suppressNextClick = true;
+            setTimeout(() => { suppressNextClick = false; }, 0);
+            const rect = wrap.getBoundingClientRect();
+            const vw = window.innerWidth || 1280;
+            const vh = window.innerHeight || 720;
+            this.posState.side = rect.left + rect.width / 2 >= vw / 2 ? 'right' : 'left';
+            this.posState.yRatio = (rect.top + rect.height / 2) / vh;
+            this.savePosition();
+            this.applyPosition();
+          }
         }
       };
 
@@ -261,7 +263,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
 
       this._cancelDrag = () => {
         if (pointerDown) {
-          endDrag();
+          endDrag(null, false);
         } else {
           detachDragWindowListeners();
         }

@@ -404,3 +404,158 @@ func TestPodmanDriverEnsureVolumeDanglingAndValidSymlinkSafety(t *testing.T) {
 		t.Fatalf("symlinked .dsh and its host target must never be chowned: %v", chowned)
 	}
 }
+
+func TestPodmanDriverEnsureVolumeWorkspacesAndHomeSymlinkSafety(t *testing.T) {
+	dataDir := t.TempDir()
+	d := NewPodmanDriver(PodmanConfig{
+		Binary:  "docker",
+		Image:   "localhost/dsh-cloud-guest:latest",
+		DataDir: dataDir,
+	})
+	d.goos = "linux"
+	d.getuid = func() int { return 0 }
+	d.getgid = func() int { return 0 }
+
+	chowned := make(map[string]bool)
+	d.chown = func(p string, uid, gid int) error {
+		if uid != guestContainerUID || gid != guestContainerGID {
+			t.Fatalf("unexpected chown %d:%d on %s", uid, gid, p)
+		}
+		chowned[p] = true
+		return nil
+	}
+
+	// 1. Fresh volume creates all 4 real directories with 0700 perms and chowns all 4 to 1000:1000.
+	homeDir, err := d.EnsureVolume(context.Background(), "grace", 0)
+	if err != nil {
+		t.Fatalf("initial EnsureVolume: %v", err)
+	}
+	wsDir := filepath.Join(homeDir, "workspaces")
+	wsDefault := filepath.Join(wsDir, "default")
+	dshDir := filepath.Join(homeDir, ".dsh")
+	for _, want := range []string{homeDir, dshDir, wsDir, wsDefault} {
+		fi, err := os.Lstat(want)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", want, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			t.Fatalf("expected real directory at %s, got mode=%v", want, fi.Mode())
+		}
+		if perm := fi.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("expected %s mode 0700, got %04o", want, perm)
+		}
+		if !chowned[want] {
+			t.Errorf("expected initial EnsureVolume to chown %s", want)
+		}
+	}
+
+	// 2. workspaces -> hostDirWithDefault (containing pre-existing default/):
+	//    must NEVER lchown workspaces, workspaces/default, hostDirWithDefault, or hostDirWithDefault/default.
+	hostWithDefault := t.TempDir()
+	hostDefault := filepath.Join(hostWithDefault, "default")
+	if err := os.Mkdir(hostDefault, 0o700); err != nil {
+		t.Fatalf("mkdir hostDefault: %v", err)
+	}
+	if err := os.RemoveAll(wsDir); err != nil {
+		t.Fatalf("remove workspaces: %v", err)
+	}
+	if err := os.Symlink(hostWithDefault, wsDir); err != nil {
+		t.Fatalf("symlink workspaces -> hostWithDefault: %v", err)
+	}
+	clear(chowned)
+	if _, err := d.EnsureVolume(context.Background(), "grace", 0); err != nil {
+		t.Fatalf("EnsureVolume with workspaces -> hostWithDefault failed: %v", err)
+	}
+	for _, forbidden := range []string{wsDir, wsDefault, hostWithDefault, hostDefault} {
+		if chowned[forbidden] {
+			t.Fatalf("EnsureVolume must NEVER lchown %s through symlinked workspaces; chowned=%v", forbidden, chowned)
+		}
+	}
+
+	// 3. workspaces -> hostDirWithoutDefault:
+	//    must NEVER create hostDirWithoutDefault/default and must NEVER lchown workspaces or workspaces/default.
+	hostWithoutDefault := t.TempDir()
+	if err := os.Remove(wsDir); err != nil {
+		t.Fatalf("remove workspaces symlink: %v", err)
+	}
+	if err := os.Symlink(hostWithoutDefault, wsDir); err != nil {
+		t.Fatalf("symlink workspaces -> hostWithoutDefault: %v", err)
+	}
+	clear(chowned)
+	if _, err := d.EnsureVolume(context.Background(), "grace", 0); err != nil {
+		t.Fatalf("EnsureVolume with workspaces -> hostWithoutDefault failed: %v", err)
+	}
+	escapedDefault := filepath.Join(hostWithoutDefault, "default")
+	if _, err := os.Lstat(escapedDefault); !os.IsNotExist(err) {
+		t.Fatalf("EnsureVolume must not create %s through symlinked workspaces (err=%v)", escapedDefault, err)
+	}
+	for _, forbidden := range []string{wsDir, wsDefault, hostWithoutDefault, escapedDefault} {
+		if chowned[forbidden] {
+			t.Fatalf("EnsureVolume must NEVER lchown %s; chowned=%v", forbidden, chowned)
+		}
+	}
+
+	// 4. Dangling workspaces symlink must succeed without EEXIST and must NOT lchown workspaces or workspaces/default.
+	if err := os.Remove(wsDir); err != nil {
+		t.Fatalf("remove workspaces symlink: %v", err)
+	}
+	const danglingTarget = "/nonexistent/workspaces/target"
+	if err := os.Symlink(danglingTarget, wsDir); err != nil {
+		t.Fatalf("create dangling workspaces symlink: %v", err)
+	}
+	clear(chowned)
+	if _, err := d.EnsureVolume(context.Background(), "grace", 0); err != nil {
+		t.Fatalf("EnsureVolume with dangling workspaces symlink failed: %v", err)
+	}
+	if chowned[wsDir] || chowned[wsDefault] {
+		t.Fatalf("dangling workspaces symlink must not be chowned: %v", chowned)
+	}
+	if target, err := os.Readlink(wsDir); err != nil || target != danglingTarget {
+		t.Fatalf("expected dangling workspaces symlink to remain %q, got target=%q err=%v", danglingTarget, target, err)
+	}
+
+	// 5. Real workspaces dir with symlinked default child must chown workspaces but never default or its target.
+	hostDefaultTarget := t.TempDir()
+	if err := os.Remove(wsDir); err != nil {
+		t.Fatalf("remove dangling workspaces symlink: %v", err)
+	}
+	if err := os.Mkdir(wsDir, 0o700); err != nil {
+		t.Fatalf("mkdir workspaces: %v", err)
+	}
+	if err := os.Symlink(hostDefaultTarget, wsDefault); err != nil {
+		t.Fatalf("symlink workspaces/default: %v", err)
+	}
+	clear(chowned)
+	if _, err := d.EnsureVolume(context.Background(), "grace", 0); err != nil {
+		t.Fatalf("EnsureVolume with symlinked workspaces/default failed: %v", err)
+	}
+	if !chowned[wsDir] {
+		t.Fatalf("expected real workspaces dir to be chowned; chowned=%v", chowned)
+	}
+	if chowned[wsDefault] || chowned[hostDefaultTarget] {
+		t.Fatalf("symlinked workspaces/default and its target must never be chowned: %v", chowned)
+	}
+
+	// 6. Symlinked homeDir itself must fail closed without creating or chowning anything in the target.
+	outsideHome := t.TempDir()
+	evilTenantDir := filepath.Join(dataDir, "tenants", "mallory")
+	if err := os.MkdirAll(evilTenantDir, 0o700); err != nil {
+		t.Fatalf("mkdir mallory tenant dir: %v", err)
+	}
+	evilHome := filepath.Join(evilTenantDir, "home")
+	if err := os.Symlink(outsideHome, evilHome); err != nil {
+		t.Fatalf("symlink mallory home: %v", err)
+	}
+	clear(chowned)
+	if _, err := d.EnsureVolume(context.Background(), "mallory", 0); err == nil {
+		t.Fatal("expected EnsureVolume to reject symlinked homeDir")
+	}
+	if len(chowned) != 0 {
+		t.Fatalf("expected zero chown calls for symlinked homeDir, got %v", chowned)
+	}
+	for _, unexpected := range []string{".dsh", "workspaces"} {
+		if _, err := os.Lstat(filepath.Join(outsideHome, unexpected)); !os.IsNotExist(err) {
+			t.Fatalf("EnsureVolume created %s inside symlinked homeDir target (err=%v)", unexpected, err)
+		}
+	}
+}

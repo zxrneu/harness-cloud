@@ -260,3 +260,93 @@ func TestLocalProcessDriverEnsureVolumePreservesSymlinkedDsh(t *testing.T) {
 		t.Fatalf("expected valid .dsh symlink to remain %q, got target=%q err=%v", outside, target, err)
 	}
 }
+
+func TestLocalProcessDriverEnsureVolumeWorkspacesAndHomeSymlinkSafety(t *testing.T) {
+	dataDir := t.TempDir()
+	drv := NewLocalProcessDriver(LocalConfig{DataDir: dataDir})
+
+	// 1. Fresh volume creates home, .dsh, workspaces, and workspaces/default as real 0700 directories.
+	homeDir, err := drv.EnsureVolume(context.Background(), "alice", 0)
+	if err != nil {
+		t.Fatalf("initial EnsureVolume: %v", err)
+	}
+	for _, dir := range []string{
+		homeDir,
+		filepath.Join(homeDir, ".dsh"),
+		filepath.Join(homeDir, "workspaces"),
+		filepath.Join(homeDir, "workspaces", "default"),
+	} {
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", dir, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			t.Fatalf("expected %s to be a real directory, got mode=%v", dir, fi.Mode())
+		}
+		if perm := fi.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("expected %s mode 0700, got %04o", dir, perm)
+		}
+	}
+
+	wsDir := filepath.Join(homeDir, "workspaces")
+
+	// 2. workspaces -> hostDirWithoutDefault must NEVER create hostDirWithoutDefault/default.
+	hostWithoutDefault := t.TempDir()
+	if err := os.RemoveAll(wsDir); err != nil {
+		t.Fatalf("remove workspaces: %v", err)
+	}
+	if err := os.Symlink(hostWithoutDefault, wsDir); err != nil {
+		t.Fatalf("symlink workspaces -> hostWithoutDefault: %v", err)
+	}
+	if _, err := drv.EnsureVolume(context.Background(), "alice", 0); err != nil {
+		t.Fatalf("EnsureVolume with workspaces -> hostWithoutDefault failed: %v", err)
+	}
+	escapedDefault := filepath.Join(hostWithoutDefault, "default")
+	if _, err := os.Lstat(escapedDefault); !os.IsNotExist(err) {
+		t.Fatalf("EnsureVolume must not create %s through symlinked workspaces (lstat err=%v)", escapedDefault, err)
+	}
+
+	// 3. Dangling workspaces symlink must succeed without EEXIST and remain untouched.
+	if err := os.Remove(wsDir); err != nil {
+		t.Fatalf("remove workspaces symlink: %v", err)
+	}
+	const danglingTarget = "/nonexistent/workspaces/target"
+	if err := os.Symlink(danglingTarget, wsDir); err != nil {
+		t.Fatalf("create dangling workspaces symlink: %v", err)
+	}
+	if _, err := drv.EnsureVolume(context.Background(), "alice", 0); err != nil {
+		t.Fatalf("EnsureVolume with dangling workspaces symlink failed: %v", err)
+	}
+	if target, err := os.Readlink(wsDir); err != nil || target != danglingTarget {
+		t.Fatalf("expected dangling workspaces symlink to remain %q, got target=%q err=%v", danglingTarget, target, err)
+	}
+
+	// 4. Regular file at workspaces must not fail with ENOTDIR when checking workspaces/default.
+	if err := os.Remove(wsDir); err != nil {
+		t.Fatalf("remove dangling workspaces symlink: %v", err)
+	}
+	if err := os.WriteFile(wsDir, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatalf("write workspaces file: %v", err)
+	}
+	if _, err := drv.EnsureVolume(context.Background(), "alice", 0); err != nil {
+		t.Fatalf("EnsureVolume with non-dir workspaces failed: %v", err)
+	}
+
+	// 5. Symlinked homeDir itself must fail closed without creating children in the target.
+	outsideHome := t.TempDir()
+	evilTenantDir := filepath.Join(dataDir, "tenants", "mallory")
+	if err := os.MkdirAll(evilTenantDir, 0o700); err != nil {
+		t.Fatalf("mkdir mallory tenant dir: %v", err)
+	}
+	if err := os.Symlink(outsideHome, filepath.Join(evilTenantDir, "home")); err != nil {
+		t.Fatalf("symlink mallory home: %v", err)
+	}
+	if _, err := drv.EnsureVolume(context.Background(), "mallory", 0); err == nil {
+		t.Fatal("expected EnsureVolume to reject symlinked homeDir")
+	}
+	for _, unexpected := range []string{".dsh", "workspaces"} {
+		if _, err := os.Lstat(filepath.Join(outsideHome, unexpected)); !os.IsNotExist(err) {
+			t.Fatalf("EnsureVolume created %s inside symlinked homeDir target (err=%v)", unexpected, err)
+		}
+	}
+}
