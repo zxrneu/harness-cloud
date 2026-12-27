@@ -238,6 +238,7 @@ func (p *Proxy) serveManagedProvider(w http.ResponseWriter, r *http.Request, ten
 		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("invalid upstream base URL for provider %q", providerID))
 		return
 	}
+	targetQuery := target.RawQuery
 
 	rp := &httputil.ReverseProxy{
 		FlushInterval: -1,
@@ -246,6 +247,11 @@ func (p *Proxy) serveManagedProvider(w http.ResponseWriter, r *http.Request, ten
 			req.URL.Host = target.Host
 			req.URL.Path = joinURLPath(target.Path, cleanSubpath(suffix))
 			req.URL.RawPath = ""
+			if targetQuery == "" || req.URL.RawQuery == "" {
+				req.URL.RawQuery = targetQuery + req.URL.RawQuery
+			} else {
+				req.URL.RawQuery = targetQuery + "&" + req.URL.RawQuery
+			}
 			req.Host = target.Host
 			req.Header.Del("Accept-Encoding")
 			scrubAuthHeaders(req)
@@ -426,11 +432,16 @@ func (w *usageTapResponseWriter) observeChunk(chunk []byte) {
 
 	if !w.sseMode {
 		ct := strings.ToLower(w.Header().Get("Content-Type"))
-		if strings.Contains(ct, "text/event-stream") || bytes.HasPrefix(bytes.TrimSpace(chunk), []byte("event:")) || bytes.HasPrefix(bytes.TrimSpace(chunk), []byte("data:")) {
+		if strings.Contains(ct, "text/event-stream") {
 			w.sseMode = true
 			if len(w.jsonBuf) > 0 {
 				w.lineBuf = append(w.lineBuf, w.jsonBuf...)
 				w.jsonBuf = nil
+			}
+		} else if len(w.jsonBuf) == 0 && !w.jsonLimit && !strings.Contains(ct, "application/json") {
+			trimmed := bytes.TrimSpace(chunk)
+			if bytes.HasPrefix(trimmed, []byte("event:")) || bytes.HasPrefix(trimmed, []byte("data:")) {
+				w.sseMode = true
 			}
 		}
 	}

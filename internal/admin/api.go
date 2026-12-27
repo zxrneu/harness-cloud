@@ -46,9 +46,9 @@ func (h *Handler) SetRuntimeConfig(rc *config.RuntimeStore) {
 
 // Register mounts admin UI, static assets, dedicated admin login/logout, and API routes on mux.
 func (h *Handler) Register(mux *http.ServeMux) {
-	// Admin UI, static assets, and login/logout (all method-qualified to avoid ServeMux conflicts with GET /admin/).
+	// Admin UI, static assets, and login/logout (exact /admin/{$} prevents swallowing unknown /admin/* paths).
 	mux.HandleFunc("GET /admin", h.handleAdminPage)
-	mux.HandleFunc("GET /admin/", h.handleAdminPage)
+	mux.HandleFunc("GET /admin/{$}", h.handleAdminPage)
 	mux.HandleFunc("GET /admin/login", h.handleAdminLoginPage)
 	mux.HandleFunc("POST /admin/login", h.handleAdminLoginSubmit)
 	mux.HandleFunc("GET /admin/logout", h.handleAdminLogout)
@@ -84,13 +84,13 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /cloud-api/v1/admin/users/{username}/revoke-sessions", h.requireAdminMutate(h.requireStore(h.withUsername(h.handleRevokeUserSessions))))
 
 	// Unified LLM catalog & proxy management API.
-	mux.HandleFunc("GET /cloud-api/v1/admin/llm/providers", h.requireAdmin(h.handleListProviders))
-	mux.HandleFunc("PUT /cloud-api/v1/admin/llm/providers/{providerId}", h.requireAdminMutate(h.withProviderID(h.handleUpsertProvider)))
-	mux.HandleFunc("DELETE /cloud-api/v1/admin/llm/providers/{providerId}", h.requireAdminMutate(h.withProviderID(h.handleDeleteProvider)))
-	mux.HandleFunc("POST /cloud-api/v1/admin/llm/providers/{providerId}/test", h.requireAdminMutate(h.handleTestProvider))
-	mux.HandleFunc("POST /cloud-api/v1/admin/llm/export", h.requireAdminMutate(h.handleExportLLMProviders))
-	mux.HandleFunc("POST /cloud-api/v1/admin/llm/import", h.requireAdminMutate(h.handleImportLLMProviders))
-	mux.HandleFunc("POST /cloud-api/v1/admin/llm/discover-models", h.requireAdminMutate(h.handleDiscoverModels))
+	mux.HandleFunc("GET /cloud-api/v1/admin/llm/providers", h.requireAdmin(h.requireStore(h.handleListProviders)))
+	mux.HandleFunc("PUT /cloud-api/v1/admin/llm/providers/{providerId}", h.requireAdminMutate(h.requireStore(h.withProviderID(h.handleUpsertProvider))))
+	mux.HandleFunc("DELETE /cloud-api/v1/admin/llm/providers/{providerId}", h.requireAdminMutate(h.requireStore(h.withProviderID(h.handleDeleteProvider))))
+	mux.HandleFunc("POST /cloud-api/v1/admin/llm/providers/{providerId}/test", h.requireAdminMutate(h.requireStore(h.withProviderID(h.handleTestProvider))))
+	mux.HandleFunc("POST /cloud-api/v1/admin/llm/export", h.requireAdminMutate(h.requireStore(h.handleExportLLMProviders)))
+	mux.HandleFunc("POST /cloud-api/v1/admin/llm/import", h.requireAdminMutate(h.requireStore(h.handleImportLLMProviders)))
+	mux.HandleFunc("POST /cloud-api/v1/admin/llm/discover-models", h.requireAdminMutate(h.requireStore(h.handleDiscoverModels)))
 	mux.HandleFunc("POST /cloud-api/v1/admin/llm/refresh-instances", h.requireAdminMutate(h.requireManager(h.handleRefreshInstances)))
 }
 
@@ -103,6 +103,10 @@ func (h *Handler) handleAdminLoginPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAdminLoginSubmit(w http.ResponseWriter, r *http.Request) {
+	if auth.IsCrossSiteRequest(r) {
+		http.Error(w, "cross-site request rejected", http.StatusForbidden)
+		return
+	}
 	isJSON := strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json")
 	var username, password string
 	if isJSON {
@@ -116,6 +120,7 @@ func (h *Handler) handleAdminLoginSubmit(w http.ResponseWriter, r *http.Request)
 		}
 		username, password = body.Username, body.Password
 	} else {
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 		if err := r.ParseForm(); err != nil {
 			serveAdminLoginPage(w, http.StatusBadRequest, "表单解析失败")
 			return
@@ -145,6 +150,10 @@ func (h *Handler) handleAdminLoginSubmit(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && auth.IsCrossSiteRequest(r) {
+		http.Error(w, "cross-site request rejected", http.StatusForbidden)
+		return
+	}
 	h.auth.ClearAdminCookie(w)
 	http.Redirect(w, r, "/admin/login", http.StatusFound)
 }

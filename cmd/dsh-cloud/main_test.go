@@ -7,6 +7,7 @@ import (
 	"flag"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -616,5 +617,46 @@ func TestCombinedPublicMuxRoutingAndStatusMatrix(t *testing.T) {
 	recTenant := do(http.MethodGet, "/u/alice/", nil, map[string]string{"Accept": "text/html"})
 	if recTenant.Code != http.StatusFound || !strings.HasPrefix(recTenant.Header().Get("Location"), "/auth/login?next=%2Fu%2Falice%2F") {
 		t.Fatalf("unauthed GET /u/alice/: got %d loc=%q", recTenant.Code, recTenant.Header().Get("Location"))
+	}
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		if rec := do(method, "/", userCookie, nil); rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s /: got %d, want 405", method, rec.Code)
+		}
+	}
+}
+
+func TestServeAndShutdownReturnsErrorOnOccupiedPort(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer occupied.Close()
+
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.ListenAddr = occupied.Addr().String()
+	cfg.LLMProxyListenAddr = "127.0.0.1:0"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "bind.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	lp, err := llmproxy.New(cfg.UpstreamLLMBaseURL, "", st)
+	if err != nil {
+		t.Fatalf("llmproxy.New: %v", err)
+	}
+	mgr := orchestrator.NewManager(cfg, st, nil, lp, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	serveErr := serveAndShutdown(ctx, cancel, cfg, "local", http.NewServeMux(), lp, mgr, logger)
+	if serveErr == nil {
+		t.Fatal("expected serveAndShutdown to return non-nil error when ListenAddr is already in use")
 	}
 }

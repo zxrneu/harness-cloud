@@ -292,13 +292,20 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 		return
 	}
 
-	updated := cur
+	var (
+		updateProfile bool
+		nextDisplay   string
+		nextEmail     string
+		updateStatus  bool
+		nextStatus    store.UserStatus
+	)
 	if req.DisplayName != nil || req.Email != nil {
-		nextDisplay := cur.DisplayName
+		updateProfile = true
+		nextDisplay = cur.DisplayName
 		if req.DisplayName != nil {
 			nextDisplay = strings.TrimSpace(*req.DisplayName)
 		}
-		nextEmail := cur.Email
+		nextEmail = cur.Email
 		if req.Email != nil {
 			nextEmail = strings.TrimSpace(*req.Email)
 		}
@@ -310,6 +317,18 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+	}
+	if req.Status != nil {
+		updateStatus = true
+		nextStatus = store.UserStatus(strings.ToLower(strings.TrimSpace(*req.Status)))
+		if nextStatus != store.UserActive && nextStatus != store.UserDisabled {
+			http.Error(w, "status must be active or disabled", http.StatusBadRequest)
+			return
+		}
+	}
+
+	updated := cur
+	if updateProfile {
 		updated, err = h.store.UpdateUserProfile(r.Context(), username, nextDisplay, nextEmail)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -319,12 +338,7 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 
 	var instanceStopped bool
 	var stopInstanceErr string
-	if req.Status != nil {
-		nextStatus := store.UserStatus(strings.ToLower(strings.TrimSpace(*req.Status)))
-		if nextStatus != store.UserActive && nextStatus != store.UserDisabled {
-			http.Error(w, "status must be active or disabled", http.StatusBadRequest)
-			return
-		}
+	if updateStatus {
 		updated, err = h.store.UpdateUserStatus(r.Context(), username, nextStatus)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -414,7 +428,6 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, usern
 		}
 		if body.DeleteVolume {
 			req.DeleteVolume = true
-			req.DeleteTenant = true
 		}
 		if body.Force {
 			req.Force = true
@@ -423,9 +436,16 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, usern
 			req.ConfirmUsername = auth.NormalizeUsername(body.ConfirmUsername)
 		}
 	}
+	if req.DeleteVolume {
+		req.DeleteTenant = true
+	}
 
 	if req.DeleteVolume && req.ConfirmUsername != username {
 		http.Error(w, "deleting host volume requires confirmUsername matching username", http.StatusBadRequest)
+		return
+	}
+	if req.DeleteTenant && h.manager == nil {
+		http.Error(w, "orchestrator manager is not configured", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -438,14 +458,21 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, usern
 		return
 	}
 
-	if req.DeleteTenant && h.manager != nil {
-		if err := h.manager.DeleteTenant(r.Context(), username, req.Force, req.DeleteVolume); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) || errors.Is(err, orchestrator.ErrTenantMaintenanceBusy) {
-				http.Error(w, err.Error(), http.StatusConflict)
+	deletedTenant := false
+	deletedVolume := false
+	if req.DeleteTenant {
+		delErr := h.manager.DeleteTenant(r.Context(), username, req.Force, req.DeleteVolume)
+		if delErr != nil && !errors.Is(delErr, sql.ErrNoRows) {
+			if errors.Is(delErr, orchestrator.ErrActiveTasksBlockStop) || errors.Is(delErr, orchestrator.ErrTenantMaintenanceBusy) {
+				http.Error(w, delErr.Error(), http.StatusConflict)
 				return
 			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, delErr.Error(), http.StatusInternalServerError)
 			return
+		}
+		if delErr == nil {
+			deletedTenant = true
+			deletedVolume = req.DeleteVolume
 		}
 	}
 
@@ -456,7 +483,7 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, usern
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"deleted":       true,
 		"username":      username,
-		"deletedTenant": req.DeleteTenant,
-		"deletedVolume": req.DeleteVolume,
+		"deletedTenant": deletedTenant,
+		"deletedVolume": deletedVolume,
 	})
 }

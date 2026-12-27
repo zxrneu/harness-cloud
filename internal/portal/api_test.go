@@ -1140,3 +1140,55 @@ func TestPortalImportCollisionsDanglingSymlinkAndSanitized500(t *testing.T) {
 		t.Fatalf("500 import response leaked host path %q in %q", dir, rec500.Body.String())
 	}
 }
+
+func TestPortalExportPreWriteErrorReturns500Not200EmptyGzip(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "export-err.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "", st)
+	drv := &fakeHomeArchiverDriver{
+		noopDriver: noopDriver{dataDir: dir},
+		exportErr:  errors.New("cubesandbox: envd unavailable"),
+	}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
+	tok, _, err := authenticator.IssueSessionToken("alice", "alice")
+	if err != nil {
+		t.Fatalf("IssueSessionToken: %v", err)
+	}
+	mux := http.NewServeMux()
+	NewHandler(authenticator, mgr, 1<<20).Register(mux)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/dsh-home/export", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when ExportDshHome fails before writing, got %d ct=%q bodyLen=%d",
+			rec.Code, rec.Header().Get("Content-Type"), rec.Body.Len())
+	}
+	if strings.Contains(rec.Header().Get("Content-Type"), "application/gzip") {
+		t.Fatalf("error response must not have application/gzip Content-Type: %q", rec.Header().Get("Content-Type"))
+	}
+	if rec.Header().Get("Content-Disposition") != "" {
+		t.Fatalf("error response must not have Content-Disposition: %q", rec.Header().Get("Content-Disposition"))
+	}
+
+	// Verify runtime.ArchiveDir writes 0 bytes on walk error (nonexistent directory).
+	var buf bytes.Buffer
+	if err := runtime.ArchiveDir(filepath.Join(dir, "does-not-exist"), &buf, nil); err == nil {
+		t.Fatal("expected ArchiveDir to error on nonexistent directory")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("expected ArchiveDir to write 0 bytes on pre-write walk error, got %d bytes", buf.Len())
+	}
+}

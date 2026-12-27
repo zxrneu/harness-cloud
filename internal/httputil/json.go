@@ -15,7 +15,8 @@ func WriteJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-// DecodeJSON limits r.Body to maxBytes (when > 0) via http.MaxBytesReader and JSON-decodes into dst.
+// DecodeJSON limits r.Body to maxBytes (when > 0) via http.MaxBytesReader, JSON-decodes a single
+// value into dst, and rejects any trailing tokens or garbage after the first JSON value.
 func DecodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
 	if r == nil || r.Body == nil {
 		return io.EOF
@@ -23,7 +24,18 @@ func DecodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any)
 	if maxBytes > 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	}
-	return json.NewDecoder(r.Body).Decode(dst)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("unexpected trailing JSON token")
+	}
+	return nil
 }
 
 // DecodeOptionalJSON decodes an optional JSON request body limited to maxBytes.

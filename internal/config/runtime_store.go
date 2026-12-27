@@ -22,13 +22,13 @@ const RuntimeConfigFilename = "runtime-config.json"
 // DynamicOverrides holds optional runtime overrides persisted to <DataDir>/runtime-config.json.
 // Nil pointer fields inherit the immutable startup CLI/environment baseline.
 type DynamicOverrides struct {
-	IdleTimeout           *string `json:"idleTimeout,omitempty"`
-	IdleCheckInterval     *string `json:"idleCheckInterval,omitempty"`
-	ScheduleWakeLead      *string `json:"scheduleWakeLead,omitempty"`
-	ScheduleMinAwake      *string `json:"scheduleMinAwake,omitempty"`
-	BootTimeout           *string `json:"bootTimeout,omitempty"`
-	WakeHoldTimeout       *string `json:"wakeHoldTimeout,omitempty"`
-	StopGracePeriod       *string `json:"stopGracePeriod,omitempty"`
+	IdleTimeout            *string `json:"idleTimeout,omitempty"`
+	IdleCheckInterval      *string `json:"idleCheckInterval,omitempty"`
+	ScheduleWakeLead       *string `json:"scheduleWakeLead,omitempty"`
+	ScheduleMinAwake       *string `json:"scheduleMinAwake,omitempty"`
+	BootTimeout            *string `json:"bootTimeout,omitempty"`
+	WakeHoldTimeout        *string `json:"wakeHoldTimeout,omitempty"`
+	StopGracePeriod        *string `json:"stopGracePeriod,omitempty"`
 	DefaultCPUMilli        *int    `json:"defaultCpuMilli,omitempty"`
 	DefaultMemoryBytes     *int64  `json:"defaultMemoryBytes,omitempty"`
 	NodeMaxOldSpacePercent *int    `json:"nodeMaxOldSpacePercent,omitempty"`
@@ -40,15 +40,15 @@ type DynamicOverrides struct {
 	ContainerImage         *string `json:"containerImage,omitempty"`
 	CubeSandboxTemplateID  *string `json:"cubeSandboxTemplateId,omitempty"`
 	LLMProxyContainerHost  *string `json:"llmProxyContainerHost,omitempty"`
-	AllowSelfRegistration *bool   `json:"allowSelfRegistration,omitempty"`
-	WorkspaceShellEnabled *bool   `json:"workspaceShellEnabled,omitempty"`
-	AllowUserLogs         *bool   `json:"allowUserLogs,omitempty"`
-	SessionTTL            *string `json:"sessionTtl,omitempty"`
-	RememberSessionTTL    *string `json:"rememberSessionTtl,omitempty"`
-	OIDCIssuer            *string `json:"oidcIssuer,omitempty"`
-	OIDCJWKSURL           *string `json:"oidcJwksUrl,omitempty"`
-	UpstreamLLMBaseURL    *string `json:"upstreamLlmBaseUrl,omitempty"`
-	MasterDeepSeekAPIKey  *string `json:"masterDeepSeekApiKey,omitempty"`
+	AllowSelfRegistration  *bool   `json:"allowSelfRegistration,omitempty"`
+	WorkspaceShellEnabled  *bool   `json:"workspaceShellEnabled,omitempty"`
+	AllowUserLogs          *bool   `json:"allowUserLogs,omitempty"`
+	SessionTTL             *string `json:"sessionTtl,omitempty"`
+	RememberSessionTTL     *string `json:"rememberSessionTtl,omitempty"`
+	OIDCIssuer             *string `json:"oidcIssuer,omitempty"`
+	OIDCJWKSURL            *string `json:"oidcJwksUrl,omitempty"`
+	UpstreamLLMBaseURL     *string `json:"upstreamLlmBaseUrl,omitempty"`
+	MasterDeepSeekAPIKey   *string `json:"masterDeepSeekApiKey,omitempty"`
 }
 
 type overrideFieldKind uint8
@@ -325,17 +325,25 @@ func (s *RuntimeStore) ReloadFromDiskWithDiff() (before RuntimeSnapshot, after R
 	var parsed DynamicOverrides
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) > 0 {
-		// Gracefully ignore deprecated allowDevLogin key from older runtime-config.json files.
-		trimmed = stripDeprecatedOverrideKeys(trimmed)
 		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&parsed); err != nil {
+		var rawObj map[string]json.RawMessage
+		if err := dec.Decode(&rawObj); err != nil {
 			return before, RuntimeSnapshot{}, fmt.Errorf("config: parse %s: %w", RuntimeConfigFilename, err)
+		}
+		if rawObj == nil {
+			return before, RuntimeSnapshot{}, fmt.Errorf("config: parse %s: root JSON value must be an object", RuntimeConfigFilename)
 		}
 		// Reject trailing garbage after the root JSON object.
 		var extra any
 		if err := dec.Decode(&extra); err != io.EOF {
 			return before, RuntimeSnapshot{}, fmt.Errorf("config: unexpected trailing content in %s", RuntimeConfigFilename)
+		}
+		// Gracefully ignore deprecated allowDevLogin key from older runtime-config.json files.
+		delete(rawObj, "allowDevLogin")
+		for k, v := range rawObj {
+			if err := parsed.SetFieldJSON(k, v); err != nil {
+				return before, RuntimeSnapshot{}, fmt.Errorf("config: parse %s: %w", RuntimeConfigFilename, err)
+			}
 		}
 	}
 
@@ -511,7 +519,7 @@ func applyURL(src *string, dst *string, allowEmpty, trimTrailingSlash bool, sche
 	}
 	if v != "" || !allowEmpty {
 		u, err := url.Parse(v)
-		if err != nil || u.Host == "" || !slices.Contains(schemes, u.Scheme) {
+		if err != nil || u.Hostname() == "" || !slices.Contains(schemes, u.Scheme) {
 			return errors.New(errMsg)
 		}
 	}
@@ -716,27 +724,4 @@ func clonePtr[T any](p *T) *T {
 	}
 	v := *p
 	return &v
-}
-
-// stripDeprecatedOverrideKeys removes legacy allowDevLogin from a single JSON object while
-// leaving malformed JSON or trailing tokens intact for the strict decoder to reject.
-func stripDeprecatedOverrideKeys(raw []byte) []byte {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	var obj map[string]json.RawMessage
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return raw
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return raw
-	}
-	if _, hasLegacy := obj["allowDevLogin"]; !hasLegacy {
-		return raw
-	}
-	delete(obj, "allowDevLogin")
-	cleaned, err := json.Marshal(obj)
-	if err != nil {
-		return raw
-	}
-	return cleaned
 }

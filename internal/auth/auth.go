@@ -583,25 +583,35 @@ func ClientIP(r *http.Request) string {
 	return strings.TrimSpace(r.RemoteAddr)
 }
 
-// IsCrossSiteRequest reports whether a browser marked the request as cross-site via Fetch Metadata
-// or sent a cross-origin Origin header (covering plain HTTP deployments where browsers omit Sec-Fetch-Site
-// and sibling-subdomain requests where Sec-Fetch-Site is "same-site").
+// IsCrossSiteRequest reports whether a browser marked the request as cross-site via Fetch Metadata,
+// sent a cross-origin Origin header, or (when both Sec-Fetch-Site and Origin are absent) sent a
+// cross-origin Referer header.
 func IsCrossSiteRequest(r *http.Request) bool {
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+	secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+	if strings.EqualFold(secFetchSite, "cross-site") {
 		return true
 	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
-		return false
+	if origin != "" {
+		if strings.EqualFold(origin, "null") {
+			return true
+		}
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return true
+		}
+		return !strings.EqualFold(u.Host, strings.TrimSpace(r.Host))
 	}
-	if strings.EqualFold(origin, "null") {
-		return true
+	if secFetchSite == "" {
+		if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+			u, err := url.Parse(ref)
+			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+				return true
+			}
+			return !strings.EqualFold(u.Host, strings.TrimSpace(r.Host))
+		}
 	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return true
-	}
-	return !strings.EqualFold(u.Host, strings.TrimSpace(r.Host))
+	return false
 }
 
 type jwksDocument struct {
@@ -665,6 +675,10 @@ func (a *Authenticator) lookupRSAKey(kid string) (*rsa.PublicKey, error) {
 	}
 
 	a.mu.Lock()
+	if a.jwksURL != jwksURL {
+		a.mu.Unlock()
+		return nil, errors.New("jwks url changed during fetch")
+	}
 	a.rsaKeys = parsed
 	a.jwksAt = time.Now()
 	a.mu.Unlock()

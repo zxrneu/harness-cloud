@@ -116,7 +116,9 @@ func main() {
 	subscribeRuntimeConfig(runtimeCfg, manager, cubeDriver, proxy, portalHandler, authenticator, llmProxy, logger)
 
 	mux := buildPublicMux(authenticator, adminHandler, portalHandler, proxy)
-	serveAndShutdown(rootCtx, stopSignals, effective, driver.Name(), mux, llmProxy, manager, logger)
+	if err := serveAndShutdown(rootCtx, stopSignals, effective, driver.Name(), mux, llmProxy, manager, logger); err != nil {
+		os.Exit(1)
+	}
 }
 
 func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
@@ -275,7 +277,7 @@ func buildPublicMux(
 	portalHandler.Register(mux)
 	proxy.RegisterAssets(mux)
 	mux.HandleFunc("/u/", proxy.ServeTenant)
-	mux.HandleFunc("/{$}", proxy.ServeRoot)
+	mux.HandleFunc("GET /{$}", proxy.ServeRoot)
 	return mux
 }
 
@@ -288,7 +290,7 @@ func serveAndShutdown(
 	llmProxy http.Handler,
 	manager *orchestrator.Manager,
 	logger *slog.Logger,
-) {
+) error {
 	publicSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           mux,
@@ -300,10 +302,12 @@ func serveAndShutdown(
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	errCh := make(chan error, 2)
 	go func() {
 		logger.Info("dsh-cloud LLM egress proxy listening", "addr", cfg.LLMProxyListenAddr, "upstream", cfg.UpstreamLLMBaseURL)
 		if err := llmSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("LLM proxy server failed", "error", err)
+			errCh <- fmt.Errorf("llm proxy server: %w", err)
 			stopSignals()
 		}
 	}()
@@ -312,6 +316,7 @@ func serveAndShutdown(
 		logger.Info("dsh-cloud gateway listening", "addr", cfg.ListenAddr, "publicUrl", cfg.PublicBaseURL, "driver", driverName, "dataDir", cfg.DataDir)
 		if err := publicSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("public gateway server failed", "error", err)
+			errCh <- fmt.Errorf("public gateway server: %w", err)
 			stopSignals()
 		}
 	}()
@@ -333,6 +338,13 @@ func serveAndShutdown(
 	_ = llmSrv.Shutdown(llmCtx)
 	llmCancel()
 	logger.Info("dsh-cloud shutdown complete")
+
+	select {
+	case err := <-errCh:
+		return err
+	default:
+		return nil
+	}
 }
 
 // resolveDefaultRepoRoot locates the unmodified deepseek-harness checkout for local driver mode.

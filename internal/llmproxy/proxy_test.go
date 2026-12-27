@@ -417,3 +417,68 @@ func TestLLMProxyBlocksPathTraversalAndScrubsMultiKeyQuery(t *testing.T) {
 		t.Fatalf("expected virtual token scrubbed and safe key preserved, got query=%q", seenRawQuery)
 	}
 }
+
+func TestManagedProviderQueryMergeAndMultiChunkJSONUsageTap(t *testing.T) {
+	var seenPath, seenQuery string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		seenQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		// Flush two chunks where chunk 2 starts with "data:" inside a JSON string.
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"example\n`)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		_, _ = io.WriteString(w, `data: hello"}}],"usage":{"prompt_tokens":12,"completion_tokens":30,"total_tokens":42}}`)
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "query-tap.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	_, _ = st.EnsureTenant(context.Background(), store.TenantRecord{
+		TenantID: "azure-user", NodeID: "n1", Driver: "local", VolumePath: t.TempDir(),
+	})
+	_, _ = st.UpsertLLMProvider(context.Background(), store.LLMProviderRecord{
+		ProviderID:  "azure",
+		DisplayName: "Azure OpenAI",
+		Protocol:    "openai-completions",
+		BaseURL:     upstream.URL + "/openai/deployments/gpt4?api-version=2024-06-01",
+		APIKey:      "sk-azure-real",
+		Enabled:     true,
+		Models:      []store.LLMModelSpec{{ID: "gpt-4o"}},
+	})
+
+	proxy, err := New(upstream.URL, "sk-master", st)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = proxy.ReloadProviders(context.Background())
+	vtok, _ := proxy.IssueVirtualToken("azure-user", time.Hour)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/internal/llm/p/azure/chat/completions?foo=bar", strings.NewReader(`{"model":"gpt-4o"}`))
+	req.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("managed azure call: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if seenPath != "/openai/deployments/gpt4/chat/completions" {
+		t.Fatalf("upstream path = %q, want /openai/deployments/gpt4/chat/completions", seenPath)
+	}
+	if seenQuery != "api-version=2024-06-01&foo=bar" {
+		t.Fatalf("upstream query = %q, want api-version=2024-06-01&foo=bar", seenQuery)
+	}
+
+	tenant, err := st.GetTenant(context.Background(), "azure-user")
+	if err != nil {
+		t.Fatalf("GetTenant: %v", err)
+	}
+	if tenant.LLMTokensUsed != 42 {
+		t.Fatalf("LLMTokensUsed = %d, want 42 (multi-chunk JSON containing data: must not switch to SSE mode)", tenant.LLMTokensUsed)
+	}
+}

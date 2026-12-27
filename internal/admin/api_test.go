@@ -1445,9 +1445,8 @@ func TestAdminRoutingMethodAuthCSRFAndPreconditions(t *testing.T) {
 	if rec := doAdmin(http.MethodDelete, "/cloud-api/v1/admin/llm/providers/BAD_ID", ""); rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "invalid provider id" {
 		t.Fatalf("DELETE /providers/BAD_ID: got %d %q", rec.Code, rec.Body.String())
 	}
-	// /test intentionally skips providerIDPattern and returns 404 from store.
-	if rec := doAdmin(http.MethodPost, "/cloud-api/v1/admin/llm/providers/BAD_ID/test", ""); rec.Code != http.StatusNotFound || strings.TrimSpace(rec.Body.String()) != "provider not found" {
-		t.Fatalf("POST /providers/BAD_ID/test: got %d %q, want 404 provider not found", rec.Code, rec.Body.String())
+	if rec := doAdmin(http.MethodPost, "/cloud-api/v1/admin/llm/providers/BAD_ID/test", ""); rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "invalid provider id" {
+		t.Fatalf("POST /providers/BAD_ID/test: got %d %q, want 400 invalid provider id", rec.Code, rec.Body.String())
 	}
 	if rec := doAdmin(http.MethodPut, "/cloud-api/v1/admin/llm/providers/a/b", `{}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("PUT /providers/a/b: got %d, want 404", rec.Code)
@@ -1754,5 +1753,205 @@ func TestAdminConfigMasterKeyActionAndResetEdgeCases(t *testing.T) {
 	}
 	if cur := rs.Current(); cur.UpstreamLLMBaseURL != "https://custom-llm.example.com" || cur.MasterDeepSeekAPIKey != "sk-direct-override-key" {
 		t.Fatalf("direct override did not update live config: upstream=%q key=%q", cur.UpstreamLLMBaseURL, cur.MasterDeepSeekAPIKey)
+	}
+}
+
+func TestAdminBatch1SecurityAndIntegrityRegressions(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	cfg.AdminUsername = "admin"
+	cfg.AdminPassword = "AdminPass123!"
+	cfg.AdminToken = "adm-secret-token"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "b1.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	lp, err := llmproxy.New("https://api.deepseek.com", "sk-master", st)
+	if err != nil {
+		t.Fatalf("llmproxy.New: %v", err)
+	}
+	drv := runtime.NewLocalProcessDriver(runtime.LocalConfig{DataDir: dir})
+	mgr := orchestrator.NewManager(cfg, st, drv, lp, nil)
+	defer mgr.Shutdown(context.Background())
+
+	authenticator := auth.New(auth.Options{
+		SigningSecret: cfg.AuthSigningSecret,
+		AdminUsername: cfg.AdminUsername,
+		AdminPassword: cfg.AdminPassword,
+		AdminToken:    cfg.AdminToken,
+		Store:         st,
+	})
+	mux := http.NewServeMux()
+	NewHandler(authenticator, st, lp, mgr).Register(mux)
+
+	doAdmin := func(method, target, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// B1-10: DELETE /admin/users/{u}?deleteVolume=1&confirmUsername={u} (without deleteTenant=1)
+	// MUST imply deleteTenant=true and actually remove both tenant row and host volume.
+	if rec := doAdmin(http.MethodPost, "/cloud-api/v1/admin/users", `{"username":"volbug","password":"Password123!"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create volbug: got %d %s", rec.Code, rec.Body.String())
+	}
+	volDir := filepath.Join(dir, "tenants", "volbug")
+	if _, err := os.Stat(volDir); err != nil {
+		t.Fatalf("expected volbug volume dir to exist before delete: %v", err)
+	}
+	recDel := doAdmin(http.MethodDelete, "/cloud-api/v1/admin/users/volbug?deleteVolume=1&confirmUsername=volbug", "")
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("DELETE volbug?deleteVolume=1: got %d %s", recDel.Code, recDel.Body.String())
+	}
+	var delResp struct {
+		Deleted       bool `json:"deleted"`
+		DeletedTenant bool `json:"deletedTenant"`
+		DeletedVolume bool `json:"deletedVolume"`
+	}
+	if err := json.Unmarshal(recDel.Body.Bytes(), &delResp); err != nil {
+		t.Fatalf("decode delete response: %v", err)
+	}
+	if !delResp.Deleted || !delResp.DeletedTenant || !delResp.DeletedVolume {
+		t.Fatalf("expected deleted/deletedTenant/deletedVolume all true, got %+v", delResp)
+	}
+	if _, err := st.GetTenant(context.Background(), "volbug"); err == nil {
+		t.Fatal("expected volbug tenant row to be deleted from SQLite")
+	}
+	if _, err := os.Stat(volDir); !os.IsNotExist(err) {
+		t.Fatalf("expected volbug host volume %s to be deleted, stat err=%v", volDir, err)
+	}
+
+	// B1-10: DELETE with deleteTenant=1 when manager == nil returns 503 without deleting user.
+	muxNoMgr := http.NewServeMux()
+	NewHandler(authenticator, st, lp, nil).Register(muxNoMgr)
+	if rec := doAdmin(http.MethodPost, "/cloud-api/v1/admin/users", `{"username":"nomgr","password":"Password123!"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create nomgr: got %d %s", rec.Code, rec.Body.String())
+	}
+	recNoMgr := httptest.NewRecorder()
+	reqNoMgr := httptest.NewRequest(http.MethodDelete, "/cloud-api/v1/admin/users/nomgr?deleteTenant=1", nil)
+	reqNoMgr.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	muxNoMgr.ServeHTTP(recNoMgr, reqNoMgr)
+	if recNoMgr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("DELETE with nil manager & deleteTenant=1: got %d, want 503", recNoMgr.Code)
+	}
+	if _, err := st.GetUser(context.Background(), "nomgr"); err != nil {
+		t.Fatalf("user nomgr should remain intact after 503, got err=%v", err)
+	}
+
+	// B1-15: handleUpdateUser validates req.Status BEFORE committing UpdateUserProfile.
+	if rec := doAdmin(http.MethodPatch, "/cloud-api/v1/admin/users/nomgr", `{"displayName":"ShouldNotCommit","status":"bogus"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("PATCH invalid status: got %d, want 400", rec.Code)
+	}
+	afterBadStatus, err := st.GetUser(context.Background(), "nomgr")
+	if err != nil {
+		t.Fatalf("GetUser nomgr: %v", err)
+	}
+	if afterBadStatus.DisplayName == "ShouldNotCommit" {
+		t.Fatal("invalid status caused partial UpdateUserProfile commit to SQLite")
+	}
+
+	// B1-13: POST /admin/login and POST /admin/logout enforce CSRF; form login enforces 16 KiB limit; GET /admin/logout stays working.
+	reqCSRFLogin := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(`{"username":"admin","password":"AdminPass123!"}`))
+	reqCSRFLogin.Header.Set("Content-Type", "application/json")
+	reqCSRFLogin.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqCSRFLogin.Header.Set("Origin", "https://evil.example")
+	recCSRFLogin := httptest.NewRecorder()
+	mux.ServeHTTP(recCSRFLogin, reqCSRFLogin)
+	if recCSRFLogin.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST /admin/login: got %d, want 403", recCSRFLogin.Code)
+	}
+
+	reqCSRFLogout := httptest.NewRequest(http.MethodPost, "/admin/logout", nil)
+	reqCSRFLogout.Header.Set("Sec-Fetch-Site", "cross-site")
+	recCSRFLogout := httptest.NewRecorder()
+	mux.ServeHTTP(recCSRFLogout, reqCSRFLogout)
+	if recCSRFLogout.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST /admin/logout: got %d, want 403", recCSRFLogout.Code)
+	}
+
+	// Oversized (>16 KiB) form POST /admin/login must be rejected with 400.
+	bigForm := "username=admin&password=" + strings.Repeat("a", 20*1024)
+	reqBigForm := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader(bigForm))
+	reqBigForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recBigForm := httptest.NewRecorder()
+	mux.ServeHTTP(recBigForm, reqBigForm)
+	if recBigForm.Code != http.StatusBadRequest {
+		t.Fatalf("oversized form POST /admin/login: got %d, want 400", recBigForm.Code)
+	}
+
+	// B1-14: buildModelsProbeRequest preserves query parameters (e.g. Azure ?api-version=...) when appending /models.
+	var probedPath, probedQuery string
+	azureSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probedPath = r.URL.Path
+		probedQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o"}]}`))
+	}))
+	defer azureSrv.Close()
+	azureBase := azureSrv.URL + "/openai?api-version=2024-06-01"
+	if rec := doAdmin(http.MethodPut, "/cloud-api/v1/admin/llm/providers/azure-probe",
+		`{"displayName":"Azure","protocol":"openai-completions","baseUrl":"`+azureBase+`","apiKey":"sk-az","models":[{"id":"gpt-4o"}],"enabled":true}`); rec.Code != http.StatusOK {
+		t.Fatalf("upsert azure-probe: got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAdmin(http.MethodPost, "/cloud-api/v1/admin/llm/providers/azure-probe/test", ""); rec.Code != http.StatusOK {
+		t.Fatalf("test azure-probe: got %d %s", rec.Code, rec.Body.String())
+	}
+	if probedPath != "/openai/models" || probedQuery != "api-version=2024-06-01" {
+		t.Fatalf("azure probe got path=%q query=%q, want /openai/models & api-version=2024-06-01", probedPath, probedQuery)
+	}
+
+	// B1-15: Empty-hostname URLs rejected on LLM provider upsert and discover-models.
+	if rec := doAdmin(http.MethodPut, "/cloud-api/v1/admin/llm/providers/badhost",
+		`{"displayName":"Bad","protocol":"openai-completions","baseUrl":"http://:8080/v1","apiKey":"k","models":[{"id":"m1"}],"enabled":true}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty hostname upsert: got %d, want 400", rec.Code)
+	}
+	if rec := doAdmin(http.MethodPost, "/cloud-api/v1/admin/llm/discover-models",
+		`{"protocol":"openai-completions","baseUrl":"http://:8080/v1"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty hostname discover-models: got %d, want 400", rec.Code)
+	}
+
+	// B1-16: Exact /admin/{$} returns 404 for unknown /admin/* paths on GET and POST.
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		rec := doAdmin(method, "/admin/nonexistent/path", "")
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s /admin/nonexistent/path: got %d, want 404", method, rec.Code)
+		}
+	}
+
+	// B1-16: All 7 store-backed /admin/llm/* routes return 503 (never panic) when store == nil.
+	muxNoStore := http.NewServeMux()
+	NewHandler(authenticator, nil, nil, nil).Register(muxNoStore)
+	llmRoutes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/cloud-api/v1/admin/llm/providers", ""},
+		{http.MethodPut, "/cloud-api/v1/admin/llm/providers/p1", `{}`},
+		{http.MethodDelete, "/cloud-api/v1/admin/llm/providers/p1", ""},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/providers/p1/test", ""},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/export", ""},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/import", `{}`},
+		{http.MethodPost, "/cloud-api/v1/admin/llm/discover-models", `{}`},
+	}
+	for _, tc := range llmRoutes {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+		muxNoStore.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil-store %s %s: got %d, want 503", tc.method, tc.path, rec.Code)
+		}
 	}
 }

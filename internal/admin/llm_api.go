@@ -126,8 +126,7 @@ func (h *Handler) handleDeleteProvider(w http.ResponseWriter, r *http.Request, p
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "providerId": providerID})
 }
 
-func (h *Handler) handleTestProvider(w http.ResponseWriter, r *http.Request) {
-	providerID := r.PathValue("providerId")
+func (h *Handler) handleTestProvider(w http.ResponseWriter, r *http.Request, providerID string) {
 	prov, err := h.store.GetLLMProvider(r.Context(), providerID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -171,7 +170,7 @@ func (h *Handler) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 	}
 	baseURL := strings.TrimSpace(req.BaseURL)
 	parsedURL, err := url.Parse(baseURL)
-	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Hostname() == "" {
 		http.Error(w, "baseUrl must be a valid http:// or https:// URL", http.StatusBadRequest)
 		return
 	}
@@ -275,11 +274,18 @@ func toProviderView(rec store.LLMProviderRecord) ProviderView {
 }
 
 func buildModelsProbeRequest(ctx context.Context, protocol, baseURL, apiKey string) (*http.Request, string, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	probeURL := trimmed + "/models"
-	if protocol == "anthropic-messages" && !strings.HasSuffix(trimmed, "/v1") {
-		probeURL = trimmed + "/v1/models"
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, "", errors.New("baseUrl must be a valid http:// or https:// URL")
 	}
+	cleanPath := strings.TrimRight(u.Path, "/")
+	if protocol == "anthropic-messages" && !strings.HasSuffix(cleanPath, "/v1") {
+		u.Path = cleanPath + "/v1/models"
+	} else {
+		u.Path = cleanPath + "/models"
+	}
+	u.RawPath = ""
+	probeURL := u.String()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 	if err != nil {
 		return nil, "", err

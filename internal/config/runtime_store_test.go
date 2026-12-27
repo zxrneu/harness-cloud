@@ -877,7 +877,35 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 		if _, err := rs.ReloadFromDisk(); err == nil {
 			t.Fatal("expected ReloadFromDisk to reject unknown JSON keys")
 		}
+
+		// B1-16: top-level null and case-mismatched keys must be rejected consistently with SetFieldJSON.
+		if err := os.WriteFile(filePath, []byte(`null`), 0o600); err != nil {
+			t.Fatalf("write null json: %v", err)
+		}
+		if _, err := rs.ReloadFromDisk(); err == nil {
+			t.Fatal("expected ReloadFromDisk to reject top-level null")
+		}
+
+		if err := os.WriteFile(filePath, []byte(`{"IDLETIMEOUT":"42m"}`), 0o600); err != nil {
+			t.Fatalf("write case-mismatched json: %v", err)
+		}
+		if _, err := rs.ReloadFromDisk(); err == nil {
+			t.Fatal("expected ReloadFromDisk to reject case-mismatched key IDLETIMEOUT")
+		}
+
+		// B1-15: URL validators must reject empty-hostname URLs like http://:8080 and https://:443/jwks.
+		for field, badURL := range map[string]string{
+			"outboundHttpProxy":  `"http://:8080"`,
+			"oidcJwksUrl":        `"https://:443/jwks"`,
+			"upstreamLlmBaseUrl": `"http://:18091/v1"`,
+		} {
+			var ov DynamicOverrides
+			if err := ov.SetFieldJSON(field, []byte(badURL)); err != nil {
+				t.Fatalf("SetFieldJSON(%s): %v", field, err)
+			}
+			if _, _, err := MergeAndValidate(base, ov); err == nil {
+				t.Fatalf("expected MergeAndValidate to reject empty-hostname URL %s for %s", badURL, field)
+			}
+		}
 	})
 }
-
-

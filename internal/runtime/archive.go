@@ -340,12 +340,11 @@ func ArchiveDir(srcDir string, dst io.Writer, skip func(slashRel string, info os
 		return err
 	})
 	if walkErr != nil {
-		_ = tw.Close()
-		_ = gz.Close()
+		// Do not close tw/gz on failure so callers with lazy response headers do not receive
+		// a misleadingly valid empty gzip stream when archiving failed before writing data.
 		return walkErr
 	}
 	if err := tw.Close(); err != nil {
-		_ = gz.Close()
 		return err
 	}
 	return gz.Close()

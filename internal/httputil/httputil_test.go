@@ -206,6 +206,35 @@ func TestDecodeOptionalJSON(t *testing.T) {
 			t.Fatalf("got decoded=%v err=%T(%v), want false, *http.MaxBytesError", decoded, err, err)
 		}
 	})
+
+	t.Run("trailing garbage and second json object rejected", func(t *testing.T) {
+		for _, body := range []string{`{"force":true}garbage`, `{"force":true}{"force":false}`} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			var dst payload
+			if err := DecodeJSON(rec, req, 1024, &dst); err == nil {
+				t.Fatalf("DecodeJSON(%q) returned nil, want error", body)
+			}
+			rec2 := httptest.NewRecorder()
+			req2 := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			var dst2 payload
+			if decoded, err := DecodeOptionalJSON(rec2, req2, 1024, &dst2); decoded || err == nil {
+				t.Fatalf("DecodeOptionalJSON(%q) = (%v, %v), want (false, err)", body, decoded, err)
+			}
+		}
+	})
+
+	t.Run("trailing bytes exceeding maxBytes preserves MaxBytesError", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		body := `{"force":true}` + strings.Repeat(" ", 64) + `garbage`
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		var dst payload
+		err := DecodeJSON(rec, req, 32, &dst)
+		var maxErr *http.MaxBytesError
+		if !errors.As(err, &maxErr) {
+			t.Fatalf("DecodeJSON oversized trailing: got %T(%v), want *http.MaxBytesError", err, err)
+		}
+	})
 }
 
 func TestSameOriginURL(t *testing.T) {

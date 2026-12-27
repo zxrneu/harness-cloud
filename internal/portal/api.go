@@ -268,17 +268,34 @@ func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request, principa
 	httputil.WriteJSON(w, http.StatusOK, status)
 }
 
+// lazyArchiveWriter defers setting download response headers until the first byte of the
+// archive stream is actually written, allowing pre-write export failures to return proper HTTP error codes.
+type lazyArchiveWriter struct {
+	w        http.ResponseWriter
+	filename string
+	wrote    bool
+}
+
+func (lw *lazyArchiveWriter) Write(p []byte) (int, error) {
+	if !lw.wrote {
+		lw.w.Header().Set("Content-Type", "application/gzip")
+		lw.w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", lw.filename))
+		lw.w.Header().Set("Cache-Control", "no-store")
+		lw.wrote = true
+	}
+	return lw.w.Write(p)
+}
+
 // handleExportHome stops the tenant instance cleanly and streams a Desktop-compatible .dsh tar.gz archive.
 func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	force := r.URL.Query().Get("force") == "1"
-	headersWritten := false
+	lw := &lazyArchiveWriter{
+		w:        w,
+		filename: "dsh-home-" + principal.TenantID + ".tar.gz",
+	}
 	err := h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
 		if archiver, ok := h.manager.Driver().(runtime.HomeArchiver); ok {
-			w.Header().Set("Content-Type", "application/gzip")
-			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "dsh-home-"+principal.TenantID+".tar.gz"))
-			w.Header().Set("Cache-Control", "no-store")
-			headersWritten = true
-			return archiver.ExportDshHome(r.Context(), principal.TenantID, w)
+			return archiver.ExportDshHome(r.Context(), principal.TenantID, lw)
 		}
 		dshHome := filepath.Join(volumePath, ".dsh")
 		if fi, statErr := os.Lstat(dshHome); statErr == nil {
@@ -295,13 +312,9 @@ func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request, princ
 		} else {
 			return statErr
 		}
-		w.Header().Set("Content-Type", "application/gzip")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "dsh-home-"+principal.TenantID+".tar.gz"))
-		w.Header().Set("Cache-Control", "no-store")
-		headersWritten = true
-		return archiveDshHome(dshHome, w)
+		return archiveDshHome(dshHome, lw)
 	})
-	if err != nil && !headersWritten {
+	if err != nil && !lw.wrote {
 		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return

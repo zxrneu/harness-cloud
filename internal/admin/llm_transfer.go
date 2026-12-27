@@ -134,7 +134,7 @@ func validateAndNormalizeProvider(providerID string, req upsertProviderRequest) 
 	}
 	rawBaseURL := strings.TrimSpace(req.BaseURL)
 	parsedURL, err := url.Parse(rawBaseURL)
-	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Hostname() == "" {
 		return store.LLMProviderRecord{}, errors.New("baseUrl must be a valid http:// or https:// URL")
 	}
 

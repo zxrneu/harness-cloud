@@ -769,3 +769,115 @@ func TestAuthExportedHandlersDirectInvocation(t *testing.T) {
 		t.Fatalf("direct HandleLogout DELETE: got %d, want 405", recLogoutDel.Code)
 	}
 }
+
+func TestIsCrossSiteRequestRefererFallback(t *testing.T) {
+	cases := []struct {
+		name         string
+		host         string
+		secFetchSite string
+		origin       string
+		referer      string
+		want         bool
+	}{
+		{"cross_origin_referer_when_origin_and_fetch_absent", "cloud.example.com", "", "", "http://evil.example/page", true},
+		{"malformed_referer_rejected", "cloud.example.com", "", "", "://bad-url", true},
+		{"non_http_referer_rejected", "cloud.example.com", "", "", "javascript:alert(1)", true},
+		{"same_origin_referer_allowed", "cloud.example.com", "", "", "http://cloud.example.com/account", false},
+		{"same_origin_referer_case_insensitive", "Cloud.Example.COM", "", "", "https://cloud.example.com/account", false},
+		{"empty_referer_allowed", "cloud.example.com", "", "", "", false},
+		{"same_origin_sec_fetch_does_not_fail_on_empty_origin", "cloud.example.com", "same-origin", "", "http://other.example/", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/cloud-api/v1/me/dsh-home/export", nil)
+			req.Host = tc.host
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.referer != "" {
+				req.Header.Set("Referer", tc.referer)
+			}
+			if got := IsCrossSiteRequest(req); got != tc.want {
+				t.Fatalf("IsCrossSiteRequest(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLookupRSAKeyDiscardsStaleJWKSOnConcurrentURLChange(t *testing.T) {
+	oldKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey old: %v", err)
+	}
+	newKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey new: %v", err)
+	}
+
+	encodeJWKS := func(kid string, pub *rsa.PublicKey) []byte {
+		eBytes := big.NewInt(int64(pub.E)).Bytes()
+		payload := map[string]any{
+			"keys": []map[string]string{{
+				"kty": "RSA",
+				"kid": kid,
+				"n":   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(eBytes),
+			}},
+		}
+		b, _ := json.Marshal(payload)
+		return b
+	}
+
+	oldFetchStarted := make(chan struct{})
+	releaseOldFetch := make(chan struct{})
+	oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(oldFetchStarted)
+		<-releaseOldFetch
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(encodeJWKS("kid-old", &oldKey.PublicKey))
+	}))
+	defer oldSrv.Close()
+
+	newSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(encodeJWKS("kid-new", &newKey.PublicKey))
+	}))
+	defer newSrv.Close()
+
+	a := New(Options{
+		SigningSecret: "test-secret",
+		OIDCIssuer:    "https://idp.example",
+		OIDCJWKSURL:   oldSrv.URL,
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := a.lookupRSAKey("kid-old")
+		errCh <- err
+	}()
+
+	select {
+	case <-oldFetchStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for old JWKS fetch to start")
+	}
+
+	// Switch to the new IdP while the old JWKS HTTP GET is in flight.
+	a.UpdateDynamicAuth(false, 24*time.Hour, 7*24*time.Hour, "https://idp.example", newSrv.URL)
+	close(releaseOldFetch)
+
+	if err := <-errCh; err == nil {
+		t.Fatal("expected in-flight stale JWKS lookup to fail after jwksURL changed")
+	}
+
+	// Cache must NOT have been poisoned with kid-old; kid-new must resolve immediately and kid-old must fail.
+	if _, err := a.lookupRSAKey("kid-new"); err != nil {
+		t.Fatalf("expected new IdP key kid-new to resolve immediately, got %v", err)
+	}
+	if _, err := a.lookupRSAKey("kid-old"); err == nil {
+		t.Fatal("expected revoked/old key kid-old to be rejected after IdP switch")
+	}
+}
