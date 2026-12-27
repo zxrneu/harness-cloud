@@ -118,6 +118,65 @@ func ensureTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirCho
 	return homeDir, nil
 }
 
+// ensurePiTenantVolumeTree creates and optionally chowns tenantDir/pi-home/{.pi/agent,.config/pi/server/default,workspaces/default}
+// using kernel-pinned directory FDs (O_DIRECTORY|O_NOFOLLOW) matching ensureTenantVolumeTree's TOCTOU guarantees.
+func ensurePiTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirChownFunc) (string, error) {
+	if err := os.MkdirAll(tenantDir, 0o700); err != nil {
+		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
+	}
+	tenantFD, err := openNoEINTR(tenantDir, dirOpenFlags, 0)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
+	}
+	defer syscall.Close(tenantFD)
+
+	homeDir := filepath.Join(tenantDir, "pi-home")
+	homeFD, homeReal, err := ensureVolumeSubdirFD(tenantFD, tenantDir, "pi-home", chownDir)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure pi tenant dir %s: %w", driverLabel, homeDir, err)
+	}
+	if !homeReal {
+		return "", fmt.Errorf("%s: pi tenant home dir %s is not a real directory", driverLabel, homeDir)
+	}
+	defer syscall.Close(homeFD)
+
+	ensureNested := func(segs ...string) error {
+		curFD := homeFD
+		curPath := homeDir
+		var openFDs []int
+		defer func() {
+			for i := len(openFDs) - 1; i >= 0; i-- {
+				_ = syscall.Close(openFDs[i])
+			}
+		}()
+		for _, seg := range segs {
+			nextPath := filepath.Join(curPath, seg)
+			nextFD, isReal, subErr := ensureVolumeSubdirFD(curFD, curPath, seg, chownDir)
+			if subErr != nil {
+				return fmt.Errorf("%s: ensure pi tenant dir %s: %w", driverLabel, nextPath, subErr)
+			}
+			if !isReal {
+				return nil
+			}
+			openFDs = append(openFDs, nextFD)
+			curFD = nextFD
+			curPath = nextPath
+		}
+		return nil
+	}
+
+	if err := ensureNested(".pi", "agent"); err != nil {
+		return "", err
+	}
+	if err := ensureNested(".config", "pi", "server", "default"); err != nil {
+		return "", err
+	}
+	if err := ensureNested("workspaces", "default"); err != nil {
+		return "", err
+	}
+	return homeDir, nil
+}
+
 // ensureVolumeSubdirFD ensures a single direct child directory under parentFD without ever
 // following symlinks. On success with a real directory, it returns an open O_DIRECTORY|O_NOFOLLOW
 // file descriptor (caller must close it) and isRealDir=true after invoking chownDir(fd, childPath).

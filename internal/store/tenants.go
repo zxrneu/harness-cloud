@@ -31,9 +31,10 @@ type TenantRecord struct {
 	UpdatedAt      time.Time
 }
 
-// InstanceRecord stores durable runtime state and next scheduled wake instant for a tenant.
+// InstanceRecord stores durable runtime state and next scheduled wake instant for one tenant + agent engine.
 type InstanceRecord struct {
 	TenantID        string
+	AgentType       AgentType
 	State           InstanceState
 	RuntimeID       string
 	Endpoint        string
@@ -51,8 +52,14 @@ type TenantInstanceRecord struct {
 // ErrTenantAlreadyExists indicates a tenant_id already exists when performing an exclusive create.
 var ErrTenantAlreadyExists = errors.New("store: tenant already exists")
 
-// EnsureTenant creates a tenant and stopped instance record if absent, or returns the existing tenant.
+// EnsureTenant creates a tenant and stopped default (dsh) instance record if absent, or returns the existing tenant.
 func (s *Store) EnsureTenant(ctx context.Context, rec TenantRecord) (TenantRecord, error) {
+	return s.EnsureTenantForAgent(ctx, rec, AgentDSH)
+}
+
+// EnsureTenantForAgent creates a tenant and stopped instance record for agentType if absent, or returns the existing tenant.
+func (s *Store) EnsureTenantForAgent(ctx context.Context, rec TenantRecord, agentType AgentType) (TenantRecord, error) {
+	agent := NormalizeAgentTypeOrDefault(string(agentType))
 	now := formatTime(time.Now())
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -70,10 +77,10 @@ ON CONFLICT(tenant_id) DO NOTHING
 	}
 
 	_, err = tx.ExecContext(ctx, `
-INSERT INTO instances (tenant_id, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at)
-VALUES (?, ?, '', '', ?, NULL, ?)
-ON CONFLICT(tenant_id) DO NOTHING
-`, rec.TenantID, string(StateStopped), now, now)
+INSERT INTO instances (tenant_id, agent_type, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at)
+VALUES (?, ?, ?, '', '', ?, NULL, ?)
+ON CONFLICT(tenant_id, agent_type) DO NOTHING
+`, rec.TenantID, string(agent), string(StateStopped), now, now)
 	if err != nil {
 		return TenantRecord{}, fmt.Errorf("store: upsert instance: %w", err)
 	}
@@ -88,8 +95,29 @@ ON CONFLICT(tenant_id) DO NOTHING
 	return out, nil
 }
 
-// CreateTenant atomically inserts a new tenant and stopped instance record, returning ErrTenantAlreadyExists if present.
+// EnsureInstance guarantees a stopped instance row exists for (tenantID, agentType) when the tenant already exists.
+func (s *Store) EnsureInstance(ctx context.Context, tenantID string, agentType AgentType) error {
+	agent := NormalizeAgentTypeOrDefault(string(agentType))
+	now := formatTime(time.Now())
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO instances (tenant_id, agent_type, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at)
+VALUES (?, ?, ?, '', '', ?, NULL, ?)
+ON CONFLICT(tenant_id, agent_type) DO NOTHING
+`, tenantID, string(agent), string(StateStopped), now, now)
+	if err != nil {
+		return fmt.Errorf("store: ensure instance (%s/%s): %w", tenantID, agent, err)
+	}
+	return nil
+}
+
+// CreateTenant atomically inserts a new tenant and stopped dsh instance record, returning ErrTenantAlreadyExists if present.
 func (s *Store) CreateTenant(ctx context.Context, rec TenantRecord) (TenantRecord, error) {
+	return s.CreateTenantForAgent(ctx, rec, AgentDSH)
+}
+
+// CreateTenantForAgent atomically inserts a new tenant and initial stopped instance row for agentType.
+func (s *Store) CreateTenantForAgent(ctx context.Context, rec TenantRecord, agentType AgentType) (TenantRecord, error) {
+	agent := NormalizeAgentTypeOrDefault(string(agentType))
 	now := formatTime(time.Now())
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -114,9 +142,9 @@ ON CONFLICT(tenant_id) DO NOTHING
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO instances (tenant_id, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at)
-VALUES (?, ?, '', '', ?, NULL, ?)
-`, rec.TenantID, string(StateStopped), now, now); err != nil {
+INSERT INTO instances (tenant_id, agent_type, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at)
+VALUES (?, ?, ?, '', '', ?, NULL, ?)
+`, rec.TenantID, string(agent), string(StateStopped), now, now); err != nil {
 		return TenantRecord{}, fmt.Errorf("store: create instance: %w", err)
 	}
 
@@ -158,18 +186,25 @@ FROM tenants WHERE tenant_id = ?
 	return rec, nil
 }
 
-// GetInstance returns the durable instance record for a tenant.
+// GetInstance returns the durable DSH instance record for a tenant.
 func (s *Store) GetInstance(ctx context.Context, tenantID string) (InstanceRecord, error) {
+	return s.GetInstanceForAgent(ctx, tenantID, AgentDSH)
+}
+
+// GetInstanceForAgent returns the durable instance record for (tenantID, agentType).
+func (s *Store) GetInstanceForAgent(ctx context.Context, tenantID string, agentType AgentType) (InstanceRecord, error) {
+	agent := NormalizeAgentTypeOrDefault(string(agentType))
 	var rec InstanceRecord
-	var stateStr, lastStr, updatedStr string
+	var agentStr, stateStr, lastStr, updatedStr string
 	var nextStr sql.NullString
 	err := s.db.QueryRowContext(ctx, `
-SELECT tenant_id, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at
-FROM instances WHERE tenant_id = ?
-`, tenantID).Scan(&rec.TenantID, &stateStr, &rec.RuntimeID, &rec.Endpoint, &lastStr, &nextStr, &updatedStr)
+SELECT tenant_id, agent_type, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at
+FROM instances WHERE tenant_id = ? AND agent_type = ?
+`, tenantID, string(agent)).Scan(&rec.TenantID, &agentStr, &stateStr, &rec.RuntimeID, &rec.Endpoint, &lastStr, &nextStr, &updatedStr)
 	if err != nil {
 		return InstanceRecord{}, err
 	}
+	rec.AgentType = NormalizeAgentTypeOrDefault(agentStr)
 	rec.State = InstanceState(stateStr)
 	rec.LastTrafficAt = parseTime(lastStr)
 	rec.UpdatedAt = parseTime(updatedStr)
@@ -179,6 +214,7 @@ FROM instances WHERE tenant_id = ?
 
 // UpdateInstance persists state, runtime metadata, traffic timestamp, and optional next schedule.
 func (s *Store) UpdateInstance(ctx context.Context, rec InstanceRecord) error {
+	agent := NormalizeAgentTypeOrDefault(string(rec.AgentType))
 	now := formatTime(time.Now())
 	lastStr := formatTime(rec.LastTrafficAt)
 	if rec.LastTrafficAt.IsZero() {
@@ -189,41 +225,77 @@ func (s *Store) UpdateInstance(ctx context.Context, rec InstanceRecord) error {
 		nextVal = formatTime(*rec.NextScheduledAt)
 	}
 	_, err := s.db.ExecContext(ctx, `
-UPDATE instances
-SET state = ?, runtime_id = ?, endpoint = ?, last_traffic_at = ?, next_scheduled_at = ?, updated_at = ?
-WHERE tenant_id = ?
-`, string(rec.State), rec.RuntimeID, rec.Endpoint, lastStr, nextVal, now, rec.TenantID)
+INSERT INTO instances (tenant_id, agent_type, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(tenant_id, agent_type) DO UPDATE SET
+	state = excluded.state,
+	runtime_id = excluded.runtime_id,
+	endpoint = excluded.endpoint,
+	last_traffic_at = excluded.last_traffic_at,
+	next_scheduled_at = excluded.next_scheduled_at,
+	updated_at = excluded.updated_at
+`, rec.TenantID, string(agent), string(rec.State), rec.RuntimeID, rec.Endpoint, lastStr, nextVal, now)
 	return err
 }
 
-// UpdateInstanceState updates instance lifecycle fields while preserving any existing next_scheduled_at.
+// UpdateInstanceState updates DSH instance lifecycle fields while preserving any existing next_scheduled_at.
 func (s *Store) UpdateInstanceState(ctx context.Context, tenantID string, state InstanceState, runtimeID, endpoint string, lastTrafficAt time.Time) error {
+	return s.UpdateInstanceStateForAgent(ctx, tenantID, AgentDSH, state, runtimeID, endpoint, lastTrafficAt)
+}
+
+// UpdateInstanceStateForAgent updates instance lifecycle fields for (tenantID, agentType) while preserving next_scheduled_at.
+func (s *Store) UpdateInstanceStateForAgent(ctx context.Context, tenantID string, agentType AgentType, state InstanceState, runtimeID, endpoint string, lastTrafficAt time.Time) error {
+	agent := NormalizeAgentTypeOrDefault(string(agentType))
 	now := formatTime(time.Now())
 	lastStr := formatTime(lastTrafficAt)
 	if lastTrafficAt.IsZero() {
 		lastStr = now
 	}
 	_, err := s.db.ExecContext(ctx, `
-UPDATE instances
-SET state = ?, runtime_id = ?, endpoint = ?, last_traffic_at = ?, updated_at = ?
-WHERE tenant_id = ?
-`, string(state), runtimeID, endpoint, lastStr, now, tenantID)
+INSERT INTO instances (tenant_id, agent_type, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+ON CONFLICT(tenant_id, agent_type) DO UPDATE SET
+	state = excluded.state,
+	runtime_id = excluded.runtime_id,
+	endpoint = excluded.endpoint,
+	last_traffic_at = excluded.last_traffic_at,
+	updated_at = excluded.updated_at
+`, tenantID, string(agent), string(state), runtimeID, endpoint, lastStr, now)
 	return err
 }
 
-// TouchTraffic updates a tenant instance's last_traffic_at timestamp.
+// TouchTraffic updates a tenant's DSH instance last_traffic_at timestamp.
 func (s *Store) TouchTraffic(ctx context.Context, tenantID string, at time.Time) error {
+	return s.TouchTrafficForAgent(ctx, tenantID, AgentDSH, at)
+}
+
+// TouchTrafficForAgent updates a tenant instance's last_traffic_at timestamp for agentType.
+func (s *Store) TouchTrafficForAgent(ctx context.Context, tenantID string, agentType AgentType, at time.Time) error {
+	agent := NormalizeAgentTypeOrDefault(string(agentType))
 	ts := formatTime(at)
 	_, err := s.db.ExecContext(ctx, `
-UPDATE instances SET last_traffic_at = ?, updated_at = ? WHERE tenant_id = ?
-`, ts, ts, tenantID)
+UPDATE instances SET last_traffic_at = ?, updated_at = ? WHERE tenant_id = ? AND agent_type = ?
+`, ts, ts, tenantID, string(agent))
 	return err
 }
 
-// ListDueScheduledTenants returns stopped tenants whose next_scheduled_at <= cutoff.
+// ListDueScheduledTenants returns stopped DSH tenants whose next_scheduled_at <= cutoff.
 func (s *Store) ListDueScheduledTenants(ctx context.Context, cutoff time.Time) ([]string, error) {
+	keys, err := s.ListDueScheduledInstances(ctx, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(keys))
+	for _, k := range keys {
+		ids = append(ids, k.TenantID)
+	}
+	return ids, nil
+}
+
+// ListDueScheduledInstances returns stopped (tenantID, agentType) instances whose next_scheduled_at <= cutoff.
+func (s *Store) ListDueScheduledInstances(ctx context.Context, cutoff time.Time) ([]InstanceKey, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT tenant_id FROM instances
+SELECT tenant_id, agent_type FROM instances
 WHERE state = ? AND next_scheduled_at IS NOT NULL AND next_scheduled_at <= ?
 ORDER BY next_scheduled_at ASC
 `, string(StateStopped), formatTime(cutoff))
@@ -231,15 +303,18 @@ ORDER BY next_scheduled_at ASC
 		return nil, err
 	}
 	defer rows.Close()
-	var ids []string
+	var keys []InstanceKey
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, agentStr string
+		if err := rows.Scan(&id, &agentStr); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		keys = append(keys, InstanceKey{
+			TenantID:  id,
+			AgentType: NormalizeAgentTypeOrDefault(agentStr),
+		})
 	}
-	return ids, rows.Err()
+	return keys, rows.Err()
 }
 
 // ResetTransientStates marks any starting/stopping/running instances from a prior process as stopped.
@@ -272,18 +347,18 @@ WHERE tenant_id = ?
 	return err
 }
 
-// ListTenantInstances returns all persisted tenants joined with their durable instance state,
-// ordered newest tenant first then lexicographically by tenant_id.
+// ListTenantInstances returns all persisted tenants joined with their durable instance rows across agent types,
+// ordered newest tenant first then lexicographically by tenant_id and agent_type.
 func (s *Store) ListTenantInstances(ctx context.Context) ([]TenantInstanceRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT
 	t.tenant_id, t.node_id, t.driver, t.volume_path, t.disk_quota_bytes,
 	t.llm_token_quota, t.llm_tokens_used, t.created_at, t.updated_at,
-	COALESCE(i.state, ?), COALESCE(i.runtime_id, ''), COALESCE(i.endpoint, ''),
+	COALESCE(i.agent_type, 'dsh'), COALESCE(i.state, ?), COALESCE(i.runtime_id, ''), COALESCE(i.endpoint, ''),
 	COALESCE(i.last_traffic_at, t.created_at), i.next_scheduled_at, COALESCE(i.updated_at, t.updated_at)
 FROM tenants t
 LEFT JOIN instances i ON t.tenant_id = i.tenant_id
-ORDER BY t.created_at DESC, t.tenant_id ASC
+ORDER BY t.created_at DESC, t.tenant_id ASC, COALESCE(i.agent_type, 'dsh') ASC
 `, string(StateStopped))
 	if err != nil {
 		return nil, err
@@ -300,18 +375,24 @@ ORDER BY t.created_at DESC, t.tenant_id ASC
 	return out, rows.Err()
 }
 
-// GetTenantInstance returns one tenant joined with its persisted instance state, or sql.ErrNoRows if absent.
+// GetTenantInstance returns one tenant joined with its persisted DSH instance state, or sql.ErrNoRows if absent.
 func (s *Store) GetTenantInstance(ctx context.Context, tenantID string) (TenantInstanceRecord, error) {
+	return s.GetTenantInstanceForAgent(ctx, tenantID, AgentDSH)
+}
+
+// GetTenantInstanceForAgent returns one tenant joined with its persisted instance state for agentType, or sql.ErrNoRows if tenant is absent.
+func (s *Store) GetTenantInstanceForAgent(ctx context.Context, tenantID string, agentType AgentType) (TenantInstanceRecord, error) {
+	agent := NormalizeAgentTypeOrDefault(string(agentType))
 	row := s.db.QueryRowContext(ctx, `
 SELECT
 	t.tenant_id, t.node_id, t.driver, t.volume_path, t.disk_quota_bytes,
 	t.llm_token_quota, t.llm_tokens_used, t.created_at, t.updated_at,
-	COALESCE(i.state, ?), COALESCE(i.runtime_id, ''), COALESCE(i.endpoint, ''),
+	COALESCE(i.agent_type, ?), COALESCE(i.state, ?), COALESCE(i.runtime_id, ''), COALESCE(i.endpoint, ''),
 	COALESCE(i.last_traffic_at, t.created_at), i.next_scheduled_at, COALESCE(i.updated_at, t.updated_at)
 FROM tenants t
-LEFT JOIN instances i ON t.tenant_id = i.tenant_id
+LEFT JOIN instances i ON t.tenant_id = i.tenant_id AND i.agent_type = ?
 WHERE t.tenant_id = ?
-`, string(StateStopped), tenantID)
+`, string(agent), string(StateStopped), string(agent), tenantID)
 	return scanTenantInstance(row)
 }
 
@@ -364,7 +445,7 @@ WHERE tenant_id = ?
 	return updated, nil
 }
 
-// DeleteTenant removes a tenant and cascades to its instances row, returning sql.ErrNoRows if absent.
+// DeleteTenant removes a tenant and cascades to its instances rows, returning sql.ErrNoRows if absent.
 func (s *Store) DeleteTenant(ctx context.Context, tenantID string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM tenants WHERE tenant_id = ?`, tenantID)
 	if err != nil {
@@ -380,13 +461,13 @@ func (s *Store) DeleteTenant(ctx context.Context, tenantID string) error {
 func scanTenantInstance(row scanner) (TenantInstanceRecord, error) {
 	var rec TenantInstanceRecord
 	var tCreatedStr, tUpdatedStr string
-	var iStateStr, iLastStr, iUpdatedStr string
+	var iAgentStr, iStateStr, iLastStr, iUpdatedStr string
 	var iNextStr sql.NullString
 	if err := row.Scan(
 		&rec.Tenant.TenantID, &rec.Tenant.NodeID, &rec.Tenant.Driver, &rec.Tenant.VolumePath,
 		&rec.Tenant.DiskQuotaBytes, &rec.Tenant.LLMTokenQuota, &rec.Tenant.LLMTokensUsed,
 		&tCreatedStr, &tUpdatedStr,
-		&iStateStr, &rec.Instance.RuntimeID, &rec.Instance.Endpoint,
+		&iAgentStr, &iStateStr, &rec.Instance.RuntimeID, &rec.Instance.Endpoint,
 		&iLastStr, &iNextStr, &iUpdatedStr,
 	); err != nil {
 		return TenantInstanceRecord{}, err
@@ -394,6 +475,7 @@ func scanTenantInstance(row scanner) (TenantInstanceRecord, error) {
 	rec.Tenant.CreatedAt = parseTime(tCreatedStr)
 	rec.Tenant.UpdatedAt = parseTime(tUpdatedStr)
 	rec.Instance.TenantID = rec.Tenant.TenantID
+	rec.Instance.AgentType = NormalizeAgentTypeOrDefault(iAgentStr)
 	rec.Instance.State = InstanceState(iStateStr)
 	rec.Instance.LastTrafficAt = parseTime(iLastStr)
 	rec.Instance.UpdatedAt = parseTime(iUpdatedStr)

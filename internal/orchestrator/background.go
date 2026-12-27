@@ -11,9 +11,10 @@ import (
 	"time"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
-// ReapIdleOnce checks all running instances once and stops any that are idle with no active tasks.
+// ReapIdleOnce checks all running instances across all agent types and stops any that are idle with no active tasks.
 func (m *Manager) ReapIdleOnce(ctx context.Context) {
 	idleTimeout := m.config().IdleTimeout
 	now := time.Now().UTC()
@@ -30,33 +31,33 @@ func (m *Manager) ReapIdleOnce(ctx context.Context) {
 	m.mu.Unlock()
 
 	for _, inst := range candidates {
-		err := m.stopInstance(ctx, inst.TenantID, false, idleTimeout)
+		err := m.stopInstance(ctx, inst.TenantID, inst.AgentType, false, idleTimeout)
 		if errors.Is(err, ErrActiveTasksBlockStop) {
-			m.logger.Debug("reaper: deferring stop because guest reports activeTasks", "tenant", inst.TenantID)
+			m.logger.Debug("reaper: deferring stop because guest reports activeTasks", "tenant", inst.TenantID, "agent", inst.AgentType)
 		} else if err != nil {
-			m.logger.Warn("reaper: stop idle instance failed", "tenant", inst.TenantID, "error", err)
+			m.logger.Warn("reaper: stop idle instance failed", "tenant", inst.TenantID, "agent", inst.AgentType, "error", err)
 		}
 	}
 }
 
-// WakeDueSchedulesOnce checks SQLite for stopped tenants whose nextScheduledAt is within ScheduleWakeLead.
+// WakeDueSchedulesOnce checks SQLite for stopped instances whose nextScheduledAt is within ScheduleWakeLead.
 func (m *Manager) WakeDueSchedulesOnce(ctx context.Context) {
 	cfg := m.config()
 	cutoff := time.Now().UTC().Add(cfg.ScheduleWakeLead)
-	due, err := m.store.ListDueScheduledTenants(ctx, cutoff)
+	due, err := m.store.ListDueScheduledInstances(ctx, cutoff)
 	if err != nil {
-		m.logger.Warn("schedule-wake: query due tenants failed", "error", err)
+		m.logger.Warn("schedule-wake: query due instances failed", "error", err)
 		return
 	}
-	for _, tenantID := range due {
-		m.logger.Info("schedule-wake: waking tenant for due dsh-schedule task", "tenant", tenantID)
-		go func(tid string) {
+	for _, k := range due {
+		m.logger.Info("schedule-wake: waking instance for due schedule", "tenant", k.TenantID, "agent", k.AgentType)
+		go func(key store.InstanceKey) {
 			wakeCtx, cancel := context.WithTimeout(ctx, cfg.BootTimeout)
 			defer cancel()
-			if _, err := m.ensureRunningWithAwakeWindow(wakeCtx, tid, cfg.ScheduleMinAwake); err != nil {
-				m.logger.Warn("schedule-wake: failed to wake tenant", "tenant", tid, "error", err)
+			if _, err := m.ensureRunningWithAwakeWindow(wakeCtx, key.TenantID, key.AgentType, cfg.ScheduleMinAwake); err != nil {
+				m.logger.Warn("schedule-wake: failed to wake instance", "tenant", key.TenantID, "agent", key.AgentType, "error", err)
 			}
-		}(tenantID)
+		}(k)
 	}
 }
 

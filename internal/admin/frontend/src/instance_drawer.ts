@@ -8,13 +8,17 @@ import {
   splitBytesDisplay,
 } from './format.js';
 import {
+  agentBadgeLabel,
   computeQuotaBar,
+  instanceKey,
+  normalizeAgentType,
   stateBadgeClass,
   stateLabel,
   validateQuotaUpdateInput,
 } from './instances_model.js';
 import type {
   AdminInstanceView,
+  AgentType,
   ByteUnit,
   DiskUsageView,
   DrawerTab,
@@ -22,11 +26,11 @@ import type {
 } from './types';
 
 export interface InstanceDrawerDeps {
-  getInstance: (tenantId: string) => AdminInstanceView | null;
+  getInstance: (tenantId: string, agentType: AgentType) => AdminInstanceView | null;
   getPublicBaseUrl: () => string;
-  isBusy: (tenantId: string) => boolean;
+  isBusy: (tenantId: string, agentType: AgentType) => boolean;
   onInstanceUpdated: (inst: AdminInstanceView) => void;
-  onLifecycleAction: (tenantId: string, action: 'start' | 'stop' | 'restart') => Promise<void>;
+  onLifecycleAction: (tenantId: string, agentType: AgentType, action: 'start' | 'stop' | 'restart') => Promise<void>;
   onRequestDelete: (inst: AdminInstanceView) => void;
   onReloadList: (opts?: { silent?: boolean }) => Promise<void>;
   onClosed: () => void;
@@ -34,17 +38,18 @@ export interface InstanceDrawerDeps {
 }
 
 export interface InstanceDrawerController {
-  open: (tenantId: string) => Promise<void>;
+  open: (tenantId: string, agentType?: AgentType) => Promise<void>;
   closeIfShowing: (tenantId: string) => void;
-  isOpenFor: (tenantId: string) => boolean;
+  isOpenFor: (tenantId: string, agentType?: AgentType) => boolean;
   syncFromList: () => void;
-  refreshRendering: (tenantId: string) => void;
+  refreshRendering: (tenantId: string, agentType?: AgentType) => void;
   invalidateDiskCache: (tenantId: string) => void;
   notify: (msg: string, ok: boolean) => void;
 }
 
 export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerController {
   let selectedTenantId: string | null = null;
+  let selectedAgent: AgentType = 'dsh';
   let drawerTab: DrawerTab = 'overview';
   let quotaDirty = false;
   let drawerFeedbackTimer: number | null = null;
@@ -80,12 +85,13 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
   }
 
   function getSelectedInstance(): AdminInstanceView | null {
-    return selectedTenantId ? deps.getInstance(selectedTenantId) : null;
+    return selectedTenantId ? deps.getInstance(selectedTenantId, selectedAgent) : null;
   }
 
   function renderDiskUsageSection(inst: AdminInstanceView): void {
     const body = byId<HTMLDivElement>('drawer-disk-body');
-    const cached = diskCache.get(inst.tenantId);
+    const agent = normalizeAgentType(inst.agentType);
+    const cached = diskCache.get(instanceKey(inst.tenantId, agent));
     const quotaLabel = inst.diskQuotaBytes > 0 ? formatBytesCompact(inst.diskQuotaBytes) : '不限制';
 
     if (!cached) {
@@ -115,15 +121,16 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
   }
 
   function renderDrawer(inst: AdminInstanceView, hydrateQuotaInputs: boolean): void {
-    byId<HTMLHeadingElement>('drawer-tenant-id').textContent = inst.tenantId;
+    const agent = normalizeAgentType(inst.agentType);
+    byId<HTMLHeadingElement>('drawer-tenant-id').textContent = `${inst.tenantId} (${agentBadgeLabel(agent)})`;
     const badge = byId<HTMLSpanElement>('drawer-state-badge');
     badge.className = stateBadgeClass(inst.state);
     badge.textContent = stateLabel(inst.state);
 
     byId<HTMLSpanElement>('drawer-active-badge').hidden = !inst.activeTasks;
-    byId<HTMLSpanElement>('drawer-subtitle').textContent = `${inst.driver} · 节点 ${inst.nodeId}`;
+    byId<HTMLSpanElement>('drawer-subtitle').textContent = `${agentBadgeLabel(agent)} · ${inst.driver} · 节点 ${inst.nodeId}`;
 
-    const busy = deps.isBusy(inst.tenantId) || Boolean(inst.quiesced);
+    const busy = deps.isBusy(inst.tenantId, agent) || Boolean(inst.quiesced);
     const btnStart = byId<HTMLButtonElement>('drawer-btn-start');
     const btnStop = byId<HTMLButtonElement>('drawer-btn-stop');
     const btnRestart = byId<HTMLButtonElement>('drawer-btn-restart');
@@ -171,9 +178,15 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
     const kvRow = (k: string, v: string): string =>
       `<div class="kv-row"><span class="kv-key">${esc(k)}</span><span class="kv-val">${esc(v)}</span></div>`;
 
-    const baseUrl = deps.getPublicBaseUrl();
-    const publicUrl = baseUrl ? `${baseUrl.replace(/\/$/, '')}/u/${inst.tenantId}/` : `/u/${inst.tenantId}/`;
+    const baseUrl = deps.getPublicBaseUrl().replace(/\/$/, '');
+    const publicUrl =
+      agent === 'pi'
+        ? `${baseUrl || ''}/w/pi-web  |  ${baseUrl || ''}/w/pi-roam`
+        : baseUrl
+          ? `${baseUrl}/u/${inst.tenantId}/`
+          : `/u/${inst.tenantId}/`;
     byId<HTMLDivElement>('drawer-meta-kv').innerHTML =
+      kvRow('引擎类型', agent === 'pi' ? 'Pi Agent (Pi Web / Pi Roam)' : 'DeepSeek Harness (DSH)') +
       kvRow('访问入口', publicUrl) +
       kvRow('Runtime ID', inst.runtimeId || '—') +
       kvRow('内部 Endpoint', inst.endpoint || '—') +
@@ -208,17 +221,17 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
     drawerOverviewPanel.hidden = tab !== 'overview';
     drawerLogsPanel.hidden = tab !== 'logs';
     if (tab === 'logs' && selectedTenantId) {
-      void loadLogs(selectedTenantId);
+      void loadLogs(selectedTenantId, selectedAgent);
     }
   }
 
-  async function refreshSingleDetail(tenantId: string, hydrateQuotaInputs: boolean): Promise<void> {
+  async function refreshSingleDetail(tenantId: string, agent: AgentType, hydrateQuotaInputs: boolean): Promise<void> {
     try {
       const res = await fetchJSON<{ instance: AdminInstanceView }>(
-        `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}`,
+        `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}?agent=${encodeURIComponent(agent)}`,
       );
       deps.onInstanceUpdated(res.instance);
-      if (selectedTenantId === tenantId && drawerDialog.open) {
+      if (selectedTenantId === tenantId && selectedAgent === agent && drawerDialog.open) {
         renderDrawer(res.instance, hydrateQuotaInputs);
       }
     } catch (err) {
@@ -226,15 +239,15 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
     }
   }
 
-  async function loadLogs(tenantId: string): Promise<void> {
+  async function loadLogs(tenantId: string, agent: AgentType): Promise<void> {
     const tail = Number(logsTailSelect.value) || 200;
     logsNoticeEl.hidden = true;
     logsViewerEl.textContent = '正在加载日志…';
     try {
       const res = await fetchJSON<InstanceLogsView>(
-        `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/logs?tail=${tail}`,
+        `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/logs?agent=${encodeURIComponent(agent)}&tail=${tail}`,
       );
-      if (selectedTenantId !== tenantId) return;
+      if (selectedTenantId !== tenantId || selectedAgent !== agent) return;
       if (!res.supported || res.message) {
         logsNoticeEl.hidden = false;
         logsNoticeTextEl.textContent = res.message || '当前驱动暂不支持在线日志查看。';
@@ -244,24 +257,24 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
       logsViewerEl.textContent = res.logs || (res.supported ? '（暂无日志输出）' : '（当前驱动不支持在线日志）');
       logsViewerEl.scrollTop = logsViewerEl.scrollHeight;
     } catch (err) {
-      if (selectedTenantId !== tenantId) return;
+      if (selectedTenantId !== tenantId || selectedAgent !== agent) return;
       logsNoticeEl.hidden = false;
       logsNoticeTextEl.textContent = `日志加载失败：${errorMessage(err)}`;
       logsViewerEl.textContent = '';
     }
   }
 
-  async function loadDiskUsage(tenantId: string): Promise<void> {
+  async function loadDiskUsage(tenantId: string, agent: AgentType): Promise<void> {
     const btn = byId<HTMLButtonElement>('drawer-btn-disk');
     btn.disabled = true;
     btn.textContent = '统计中…';
     try {
       const usage = await fetchJSON<DiskUsageView>(
-        `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/disk-usage`,
+        `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/disk-usage?agent=${encodeURIComponent(agent)}`,
       );
-      diskCache.set(tenantId, usage);
+      diskCache.set(instanceKey(tenantId, agent), usage);
       const inst = getSelectedInstance();
-      if (inst && inst.tenantId === tenantId) {
+      if (inst && inst.tenantId === tenantId && normalizeAgentType(inst.agentType) === agent) {
         renderDiskUsageSection(inst);
       }
     } catch (err) {
@@ -272,8 +285,10 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
     }
   }
 
-  async function open(tenantId: string): Promise<void> {
+  async function open(tenantId: string, agentType: AgentType = 'dsh'): Promise<void> {
+    const agent = normalizeAgentType(agentType);
     selectedTenantId = tenantId;
+    selectedAgent = agent;
     quotaDirty = false;
     drawerFeedbackEl.hidden = true;
     switchDrawerTab('overview');
@@ -285,7 +300,7 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
       drawerDialog.showModal();
     }
     deps.onSelectionChanged();
-    await refreshSingleDetail(tenantId, true);
+    await refreshSingleDetail(tenantId, agent, true);
   }
 
   function bindEvents(): void {
@@ -307,6 +322,7 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
 
     drawerDialog.addEventListener('close', () => {
       selectedTenantId = null;
+      selectedAgent = 'dsh';
       quotaDirty = false;
       deps.onSelectionChanged();
       deps.onClosed();
@@ -322,25 +338,25 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
     byId<HTMLButtonElement>('drawer-btn-refresh').addEventListener('click', () => {
       if (!selectedTenantId) return;
       if (drawerTab === 'logs') {
-        void loadLogs(selectedTenantId);
+        void loadLogs(selectedTenantId, selectedAgent);
       } else {
         quotaDirty = false;
-        void refreshSingleDetail(selectedTenantId, true);
+        void refreshSingleDetail(selectedTenantId, selectedAgent, true);
       }
     });
 
     byId<HTMLButtonElement>('drawer-btn-start').addEventListener('click', () => {
-      if (selectedTenantId) void deps.onLifecycleAction(selectedTenantId, 'start');
+      if (selectedTenantId) void deps.onLifecycleAction(selectedTenantId, selectedAgent, 'start');
     });
     byId<HTMLButtonElement>('drawer-btn-stop').addEventListener('click', () => {
-      if (selectedTenantId) void deps.onLifecycleAction(selectedTenantId, 'stop');
+      if (selectedTenantId) void deps.onLifecycleAction(selectedTenantId, selectedAgent, 'stop');
     });
     byId<HTMLButtonElement>('drawer-btn-restart').addEventListener('click', () => {
-      if (selectedTenantId) void deps.onLifecycleAction(selectedTenantId, 'restart');
+      if (selectedTenantId) void deps.onLifecycleAction(selectedTenantId, selectedAgent, 'restart');
     });
 
     byId<HTMLButtonElement>('drawer-btn-disk').addEventListener('click', () => {
-      if (selectedTenantId) void loadDiskUsage(selectedTenantId);
+      if (selectedTenantId) void loadDiskUsage(selectedTenantId, selectedAgent);
     });
 
     // Quota editor dirty tracking
@@ -357,6 +373,7 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
       ev.preventDefault();
       if (!selectedTenantId) return;
       const tenantId = selectedTenantId;
+      const agent = selectedAgent;
       const checked = validateQuotaUpdateInput(
         dqTokenInput.value,
         dqDiskNumInput.value,
@@ -383,10 +400,11 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
         );
         notify(`已更新租户 ${tenantId} 配额`, true);
         deps.onInstanceUpdated(res.instance);
-        if (selectedTenantId === tenantId && drawerDialog.open) {
+        if (selectedTenantId === tenantId && selectedAgent === agent && drawerDialog.open) {
           quotaDirty = false;
-          renderDrawer(res.instance, true);
+          await refreshSingleDetail(tenantId, agent, true);
         }
+        await deps.onReloadList({ silent: true });
       } catch (err) {
         notify(`保存配额失败：${errorMessage(err)}`, false);
       } finally {
@@ -397,6 +415,7 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
     byId<HTMLButtonElement>('drawer-btn-reset-tokens').addEventListener('click', async () => {
       if (!selectedTenantId) return;
       const tenantId = selectedTenantId;
+      const agent = selectedAgent;
       const res = await askConfirm({
         title: `重置租户 ${tenantId} 的已用 Token？`,
         message: '将累计已消耗的 LLM Token 计数归零，对运行中实例立即生效。',
@@ -414,8 +433,8 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
         );
         notify(`已将租户 ${tenantId} 的 Token 计数归零`, true);
         deps.onInstanceUpdated(updated.instance);
-        if (selectedTenantId === tenantId && drawerDialog.open) {
-          renderDrawer(updated.instance, !quotaDirty);
+        if (selectedTenantId === tenantId && selectedAgent === agent && drawerDialog.open) {
+          await refreshSingleDetail(tenantId, agent, !quotaDirty);
         }
         await deps.onReloadList({ silent: true });
       } catch (err) {
@@ -431,11 +450,11 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
     // Logs controls
     logsTailSelect.addEventListener('change', () => {
       if (selectedTenantId && drawerTab === 'logs') {
-        void loadLogs(selectedTenantId);
+        void loadLogs(selectedTenantId, selectedAgent);
       }
     });
     byId<HTMLButtonElement>('logs-btn-refresh').addEventListener('click', () => {
-      if (selectedTenantId) void loadLogs(selectedTenantId);
+      if (selectedTenantId) void loadLogs(selectedTenantId, selectedAgent);
     });
     byId<HTMLButtonElement>('logs-btn-copy').addEventListener('click', async () => {
       const txt = logsViewerEl.textContent ?? '';
@@ -457,8 +476,8 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
         drawerDialog.close();
       }
     },
-    isOpenFor(tenantId: string) {
-      return drawerDialog.open && selectedTenantId === tenantId;
+    isOpenFor(tenantId: string, agentType: AgentType = 'dsh') {
+      return drawerDialog.open && selectedTenantId === tenantId && selectedAgent === normalizeAgentType(agentType);
     },
     syncFromList() {
       if (!drawerDialog.open || !selectedTenantId) return;
@@ -470,14 +489,15 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
         selectedTenantId = null;
       }
     },
-    refreshRendering(tenantId: string) {
+    refreshRendering(tenantId: string, agentType: AgentType = 'dsh') {
       const cur = getSelectedInstance();
-      if (cur && cur.tenantId === tenantId && drawerDialog.open) {
+      if (cur && cur.tenantId === tenantId && normalizeAgentType(cur.agentType) === normalizeAgentType(agentType) && drawerDialog.open) {
         renderDrawer(cur, false);
       }
     },
     invalidateDiskCache(tenantId: string) {
-      diskCache.delete(tenantId);
+      diskCache.delete(instanceKey(tenantId, 'dsh'));
+      diskCache.delete(instanceKey(tenantId, 'pi'));
     },
     notify,
   };

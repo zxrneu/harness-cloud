@@ -22,13 +22,14 @@ const guestContainerGID = 1000
 type PodmanConfig struct {
 	Binary           string
 	Image            string
+	PiImage          string
 	DataDir          string
 	HostDataDir      string // optional host path corresponding to DataDir when dsh-cloud runs inside a container
 	ContainerNetwork string // optional shared container network (dials <containerName>:3080 instead of loopback -p)
-	DevRepoMount     string // optional read-only host repository path mounted at /opt/dsh for dev
+	DevRepoMount     string // optional read-only host repository path mounted at /opt/dsh for dev (DSH only)
 }
 
-// PodmanDriver runs unmodified standard `dsh --profile web` inside isolated Podman or Docker containers.
+// PodmanDriver runs isolated DSH or Pi Agent containers via Podman or Docker.
 type PodmanDriver struct {
 	cfg PodmanConfig
 
@@ -66,9 +67,23 @@ func NewPodmanDriver(cfg PodmanConfig) *PodmanDriver {
 // Name returns "podman".
 func (d *PodmanDriver) Name() string { return "podman" }
 
-// EnsureVolume creates the tenant's persistent /home/dsh directory hierarchy with 0700 permissions.
-func (d *PodmanDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
+// SupportsAgent reports whether PodmanDriver supports agentType ("dsh" and "pi").
+func (d *PodmanDriver) SupportsAgent(agentType string) bool {
+	a := normalizeRuntimeAgent(agentType)
+	return a == "dsh" || a == "pi"
+}
+
+// EnsureVolume creates the tenant's persistent DSH /home/dsh directory hierarchy with 0700 permissions.
+func (d *PodmanDriver) EnsureVolume(ctx context.Context, tenantID string, quotaBytes int64) (string, error) {
+	return d.EnsureAgentVolume(ctx, tenantID, "dsh", quotaBytes)
+}
+
+// EnsureAgentVolume creates the tenant's persistent home directory for agentType ("dsh" -> home, "pi" -> pi-home).
+func (d *PodmanDriver) EnsureAgentVolume(_ context.Context, tenantID string, agentType string, _ int64) (string, error) {
 	tenantDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID)
+	if normalizeRuntimeAgent(agentType) == "pi" {
+		return ensurePiTenantVolumeTree("podman", tenantDir, d.volumeChownFunc())
+	}
 	return ensureTenantVolumeTree("podman", tenantDir, d.volumeChownFunc())
 }
 
@@ -78,15 +93,17 @@ type podmanStartMounts struct {
 	secretMountSrc        string
 	llmMountSrc           string
 	llmPatchContainerPath string
+	piModelsContainerPath string
 }
 
-// Start launches an isolated Podman or Docker container for spec.TenantID and returns a reachable handle.
+// Start launches an isolated Podman or Docker container for (spec.TenantID, spec.AgentType) and returns a reachable handle.
 func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHandle, error) {
-	containerName := containerNameForTenant(spec.TenantID)
+	agentType := normalizeRuntimeAgent(spec.AgentType)
+	containerName := containerNameForTenantAgent(spec.TenantID, agentType)
 	// Clean up any stale exited container with the same deterministic name.
 	_ = d.runPodman(ctx, "rm", "-f", containerName)
 
-	mounts, err := d.prepareStartMounts(spec)
+	mounts, err := d.prepareStartMounts(spec, agentType)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +125,7 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 		endpointLabel = "http://" + addr
 	}
 
-	args := d.buildRunArgs(ctx, spec, containerName, mounts, endpointLabel, hostPort, useSharedNet)
+	args := d.buildRunArgs(ctx, spec, agentType, containerName, mounts, endpointLabel, hostPort, useSharedNet)
 	out, err := d.runPodmanOutput(ctx, args...)
 	if err != nil {
 		_ = os.RemoveAll(mounts.secretDir)
@@ -118,10 +135,18 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 	return newTCPHandle(runtimeID, addr), nil
 }
 
-func (d *PodmanDriver) prepareStartMounts(spec StartSpec) (podmanStartMounts, error) {
+func (d *PodmanDriver) secretsRootFor(tenantID, agentType string) string {
+	base := filepath.Join(d.cfg.DataDir, "runtime-secrets", tenantID)
+	if normalizeRuntimeAgent(agentType) == "pi" {
+		return filepath.Join(base, "pi")
+	}
+	return base
+}
+
+func (d *PodmanDriver) prepareStartMounts(spec StartSpec, agentType string) (podmanStartMounts, error) {
 	// Wipe and recreate per-boot secret/llm directories so a container cannot plant
 	// symlinks inside the :rw /run/dsh-cloud mount to overwrite host files on next boot.
-	tenantSecretsRoot := filepath.Join(d.cfg.DataDir, "runtime-secrets", spec.TenantID)
+	tenantSecretsRoot := d.secretsRootFor(spec.TenantID, agentType)
 	secretDir := filepath.Join(tenantSecretsRoot, "secret")
 	if err := resetCleanDir(secretDir); err != nil {
 		return podmanStartMounts{}, fmt.Errorf("podman: reset secret dir: %w", err)
@@ -138,7 +163,32 @@ func (d *PodmanDriver) prepareStartMounts(spec StartSpec) (podmanStartMounts, er
 
 	llmDir := filepath.Join(tenantSecretsRoot, "llm")
 	llmPatchContainerPath := ""
-	if spec.LLMPatchFile != "" {
+	piModelsContainerPath := ""
+	if agentType == "pi" {
+		if spec.PiModelsFile != "" {
+			if err := resetCleanDir(llmDir); err != nil {
+				_ = os.RemoveAll(secretDir)
+				return podmanStartMounts{}, fmt.Errorf("podman: reset pi llm dir: %w", err)
+			}
+			modelsBytes, err := os.ReadFile(spec.PiModelsFile)
+			if err != nil {
+				_ = os.RemoveAll(secretDir)
+				return podmanStartMounts{}, fmt.Errorf("podman: read pi models file: %w", err)
+			}
+			modelsDest := filepath.Join(llmDir, "models.json")
+			if err := WriteFileNoFollow(modelsDest, modelsBytes, 0o600); err != nil {
+				_ = os.RemoveAll(secretDir)
+				return podmanStartMounts{}, fmt.Errorf("podman: write pi models file: %w", err)
+			}
+			if d.uid() == 0 {
+				_ = d.chownPath(llmDir, guestContainerUID, guestContainerGID)
+				_ = d.chownPath(modelsDest, guestContainerUID, guestContainerGID)
+			}
+			piModelsContainerPath = "/run/dsh-cloud-llm/models.json"
+		} else {
+			_ = os.RemoveAll(llmDir)
+		}
+	} else if spec.LLMPatchFile != "" {
 		if err := resetCleanDir(llmDir); err != nil {
 			_ = os.RemoveAll(secretDir)
 			return podmanStartMounts{}, fmt.Errorf("podman: reset llm patch dir: %w", err)
@@ -173,7 +223,7 @@ func (d *PodmanDriver) prepareStartMounts(spec StartSpec) (podmanStartMounts, er
 		return podmanStartMounts{}, fmt.Errorf("podman: translate secret dir: %w", err)
 	}
 	llmMountSrc := ""
-	if llmPatchContainerPath != "" {
+	if llmPatchContainerPath != "" || piModelsContainerPath != "" {
 		llmMountSrc, err = d.translateMountPath(llmDir)
 		if err != nil {
 			_ = os.RemoveAll(secretDir)
@@ -182,7 +232,12 @@ func (d *PodmanDriver) prepareStartMounts(spec StartSpec) (podmanStartMounts, er
 	}
 
 	if d.uid() == 0 && strings.TrimSpace(spec.VolumePath) != "" {
-		d.chownTreeNoFollow(filepath.Join(spec.VolumePath, ".dsh"), guestContainerUID, guestContainerGID)
+		if agentType == "pi" {
+			d.chownTreeNoFollow(filepath.Join(spec.VolumePath, ".pi"), guestContainerUID, guestContainerGID)
+			d.chownTreeNoFollow(filepath.Join(spec.VolumePath, ".config"), guestContainerUID, guestContainerGID)
+		} else {
+			d.chownTreeNoFollow(filepath.Join(spec.VolumePath, ".dsh"), guestContainerUID, guestContainerGID)
+		}
 	}
 
 	return podmanStartMounts{
@@ -191,10 +246,11 @@ func (d *PodmanDriver) prepareStartMounts(spec StartSpec) (podmanStartMounts, er
 		secretMountSrc:        secretMountSrc,
 		llmMountSrc:           llmMountSrc,
 		llmPatchContainerPath: llmPatchContainerPath,
+		piModelsContainerPath: piModelsContainerPath,
 	}, nil
 }
 
-func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, containerName string, mounts podmanStartMounts, endpointLabel string, hostPort int, useSharedNet bool) []string {
+func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, agentType, containerName string, mounts podmanStartMounts, endpointLabel string, hostPort int, useSharedNet bool) []string {
 	cpuArg := fmt.Sprintf("%.2f", float64(spec.CPUMilli)/1000.0)
 	memArg := fmt.Sprintf("%d", spec.MemoryBytes)
 
@@ -203,6 +259,7 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, contain
 		"--name", containerName,
 		"--label", "dsh.cloud.managed=true",
 		"--label", "dsh.cloud.tenant=" + spec.TenantID,
+		"--label", "dsh.cloud.agent=" + agentType,
 		"--label", "dsh.cloud.endpoint=" + endpointLabel,
 	}
 	if !useSharedNet {
@@ -226,7 +283,6 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, contain
 		"-v", fmt.Sprintf("%s:/home/dsh:rw", mounts.volumeMountSrc),
 		"-v", fmt.Sprintf("%s:/run/dsh-cloud:rw", mounts.secretMountSrc),
 		"-e", "HOME=/home/dsh",
-		"-e", "DSH_HOME=/home/dsh/.dsh",
 		"-e", "DSH_CLOUD_SECRET_FILE=/run/dsh-cloud/gateway-secret",
 		"-e", "DSH_CLOUD_BIND_PORT=3080",
 		"-e", "DSH_CLOUD_PUBLIC_URL="+spec.PublicBaseURL,
@@ -235,11 +291,28 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, contain
 		"-e", "DEEPSEEK_BASE_URL="+spec.LLMProxyBaseURL,
 	)
 
-	if mounts.llmPatchContainerPath != "" {
-		args = append(args,
-			"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", mounts.llmMountSrc),
-			"-e", "DSH_CLOUD_LLM_PATCH="+mounts.llmPatchContainerPath,
-		)
+	if agentType == "pi" {
+		args = append(args, "-e", "PI_CODING_AGENT_DIR=/home/dsh/.pi/agent")
+		if mounts.piModelsContainerPath != "" {
+			args = append(args,
+				"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", mounts.llmMountSrc),
+				"-e", "DSH_CLOUD_LLM_MODELS_JSON="+mounts.piModelsContainerPath,
+			)
+		}
+		if strings.TrimSpace(spec.DefaultLLMProvider) != "" {
+			args = append(args, "-e", "DSH_CLOUD_DEFAULT_PROVIDER="+strings.TrimSpace(spec.DefaultLLMProvider))
+		}
+		if strings.TrimSpace(spec.DefaultLLMModel) != "" {
+			args = append(args, "-e", "DSH_CLOUD_DEFAULT_MODEL="+strings.TrimSpace(spec.DefaultLLMModel))
+		}
+	} else {
+		args = append(args, "-e", "DSH_HOME=/home/dsh/.dsh")
+		if mounts.llmPatchContainerPath != "" {
+			args = append(args,
+				"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", mounts.llmMountSrc),
+				"-e", "DSH_CLOUD_LLM_PATCH="+mounts.llmPatchContainerPath,
+			)
+		}
 	}
 
 	if spec.NodeMaxOldSpaceMB > 0 {
@@ -258,13 +331,20 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, contain
 
 	args = d.appendLinuxRunArgs(ctx, args, useSharedNet)
 
-	if d.cfg.DevRepoMount != "" {
+	if agentType != "pi" && d.cfg.DevRepoMount != "" {
 		args = append(args, "-v", fmt.Sprintf("%s:/opt/dsh:ro", d.cfg.DevRepoMount))
 	}
 
 	image := strings.TrimSpace(spec.ContainerImage)
 	if image == "" {
-		image = d.cfg.Image
+		if agentType == "pi" {
+			image = strings.TrimSpace(d.cfg.PiImage)
+			if image == "" {
+				image = "localhost/dsh-cloud-pi:latest"
+			}
+		} else {
+			image = strings.TrimSpace(d.cfg.Image)
+		}
 	}
 	return append(args, image)
 }
@@ -305,18 +385,25 @@ func (d *PodmanDriver) appendLinuxRunArgs(ctx context.Context, args []string, us
 	return append(args, "--user", fmt.Sprintf("%d:%d", guestContainerUID, guestContainerGID))
 }
 
-// Stop gracefully sends SIGTERM to the tenant's container and removes any residual secret file.
+// Stop gracefully sends SIGTERM to the tenant's DSH container and removes its residual secret file.
 func (d *PodmanDriver) Stop(ctx context.Context, tenantID string, runtimeID string, grace time.Duration) error {
-	target := runtimeID
+	return d.StopForAgent(ctx, tenantID, "dsh", runtimeID, grace)
+}
+
+// StopForAgent gracefully sends SIGTERM to the tenant's agent-specific container and removes only
+// that agent's residual secret directory (preventing cross-agent secret races between DSH and Pi).
+func (d *PodmanDriver) StopForAgent(ctx context.Context, tenantID string, agentType string, runtimeID string, grace time.Duration) error {
+	agent := normalizeRuntimeAgent(agentType)
+	target := strings.TrimSpace(runtimeID)
 	if target == "" {
-		target = containerNameForTenant(tenantID)
+		target = containerNameForTenantAgent(tenantID, agent)
 	}
 	sec := int(grace.Seconds())
 	if sec < 1 {
 		sec = 1
 	}
 	err := d.runPodman(ctx, "stop", "--time", strconv.Itoa(sec), target)
-	_ = os.RemoveAll(filepath.Join(d.cfg.DataDir, "runtime-secrets", tenantID, "secret"))
+	_ = os.RemoveAll(filepath.Join(d.secretsRootFor(tenantID, agent), "secret"))
 	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such container") {
 		return fmt.Errorf("podman: stop %s: %w", target, err)
 	}
@@ -477,6 +564,7 @@ func (d *PodmanDriver) ListManaged(ctx context.Context) ([]ManagedInstance, erro
 			}
 			result = append(result, ManagedInstance{
 				TenantID:  tenant,
+				AgentType: normalizeRuntimeAgent(labels["dsh.cloud.agent"]),
 				RuntimeID: row.ID,
 				Endpoint:  endpointFromLabels(labels),
 			})
@@ -495,6 +583,7 @@ func (d *PodmanDriver) ListManaged(ctx context.Context) ([]ManagedInstance, erro
 		}
 		result = append(result, ManagedInstance{
 			TenantID:  tenant,
+			AgentType: normalizeRuntimeAgent(row.Labels["dsh.cloud.agent"]),
 			RuntimeID: row.ID,
 			Endpoint:  endpointFromLabels(row.Labels),
 		})
@@ -523,17 +612,23 @@ func parseDockerLabels(raw string) map[string]string {
 	return labels
 }
 
-// ReadLogs returns the last tail lines of combined stdout/stderr from a running Podman or Docker container.
+// ReadLogs returns the last tail lines of combined stdout/stderr from a running Podman or Docker DSH container.
 func (d *PodmanDriver) ReadLogs(ctx context.Context, tenantID string, runtimeID string, tail int) (string, error) {
+	return d.ReadLogsForAgent(ctx, tenantID, "dsh", runtimeID, tail)
+}
+
+// ReadLogsForAgent returns the last tail lines of combined stdout/stderr from a tenant's agent-specific container.
+func (d *PodmanDriver) ReadLogsForAgent(ctx context.Context, tenantID string, agentType string, runtimeID string, tail int) (string, error) {
 	if tail <= 0 {
 		tail = 200
 	}
 	if tail > 2000 {
 		tail = 2000
 	}
+	agent := normalizeRuntimeAgent(agentType)
 	target := strings.TrimSpace(runtimeID)
 	if target == "" {
-		target = containerNameForTenant(tenantID)
+		target = containerNameForTenantAgent(tenantID, agent)
 	}
 	cmdArgs := d.buildCmdArgs("logs", "--timestamps", "--tail", strconv.Itoa(tail), target)
 	out, err := d.invokeCommand(ctx, true, d.cfg.Binary, cmdArgs...)
@@ -676,4 +771,18 @@ func (d *PodmanDriver) chownTreeNoFollow(root string, uid, gid int) {
 
 func containerNameForTenant(tenantID string) string {
 	return "dsh-cloud-" + tenantID
+}
+
+func containerNameForTenantAgent(tenantID, agentType string) string {
+	if normalizeRuntimeAgent(agentType) == "pi" {
+		return "dsh-cloud-" + tenantID + "-pi"
+	}
+	return containerNameForTenant(tenantID)
+}
+
+func normalizeRuntimeAgent(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "pi") {
+		return "pi"
+	}
+	return "dsh"
 }

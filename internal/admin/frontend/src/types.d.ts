@@ -1,5 +1,6 @@
 export type ThemePreference = 'dark' | 'light' | 'system';
 export type ViewId = 'instances' | 'users' | 'config' | 'llm' | 'overview';
+export type AgentType = 'dsh' | 'pi';
 export type InstanceState = 'stopped' | 'starting' | 'running' | 'stopping';
 export type InstanceFilter = 'all' | 'running' | 'stopped' | 'transitioning';
 export type DrawerTab = 'overview' | 'logs';
@@ -28,6 +29,9 @@ export type DynamicFieldKey =
   | 'maxImportArchiveBytes'
   | 'outboundHttpProxy'
   | 'containerImage'
+  | 'piEnabled'
+  | 'piContainerImage'
+  | 'defaultWorkspace'
   | 'cubeSandboxTemplateId'
   | 'llmProxyContainerHost'
   | 'allowSelfRegistration'
@@ -86,6 +90,9 @@ export interface DynamicConfigView {
   maxImportArchiveBytes: number;
   outboundHttpProxy: string;
   containerImage: string;
+  piEnabled: boolean;
+  piContainerImage: string;
+  defaultWorkspace: string;
   cubeSandboxTemplateId: string;
   llmProxyContainerHost: string;
   allowSelfRegistration: boolean;
@@ -121,6 +128,7 @@ export type FieldKind =
   | 'tokens'
   | 'count'
   | 'bool'
+  | 'select'
   | 'secret'
   | 'url_optional'
   | 'url_required'
@@ -141,6 +149,7 @@ export interface ConfigFieldDef {
   minBytes?: number;
   defaultUnit?: ByteUnit;
   placeholder?: string;
+  options?: ReadonlyArray<{ value: string; label: string }>;
 }
 
 export interface LLMModelSpec {
@@ -225,6 +234,7 @@ export interface GuestActivity {
 
 export interface AdminInstanceView {
   tenantId: string;
+  agentType?: AgentType;
   state: InstanceState;
   driver: string;
   nodeId: string;
@@ -260,6 +270,7 @@ export interface InstancesListResponse {
   publicBaseUrl: string;
   defaultLlmTokenQuota: number;
   defaultDiskQuotaBytes: number;
+  piAvailable?: boolean;
 }
 
 export interface DiskUsageView {

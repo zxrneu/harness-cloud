@@ -190,12 +190,12 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		initial.Static["firecrackerEnableSnap"] != true {
 		t.Fatalf("unexpected Firecracker static fields: %+v", initial.Static)
 	}
-	if len(initial.OverriddenFields) != 27 {
-		t.Fatalf("overriddenFields len=%d, want 27", len(initial.OverriddenFields))
+	if len(initial.OverriddenFields) != 30 {
+		t.Fatalf("overriddenFields len=%d, want 30", len(initial.OverriddenFields))
 	}
 
-	// 2. PUT /cloud-api/v1/admin/config exercising ALL 27 DynamicOverrides fields
-	all26 := map[string]any{
+	// 2. PUT /cloud-api/v1/admin/config exercising ALL 30 DynamicOverrides fields
+	all29 := map[string]any{
 		"idleTimeout":            "20m",
 		"idleCheckInterval":      "30s",
 		"scheduleWakeLead":       "25s",
@@ -212,6 +212,9 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		"maxImportArchiveBytes":  int64(2097152),
 		"outboundHttpProxy":      "http://proxy.internal:3128",
 		"containerImage":         "localhost/dsh-cloud-guest:v2",
+		"piEnabled":              true,
+		"piContainerImage":       "localhost/dsh-cloud-pi:v2",
+		"defaultWorkspace":       "pi-web",
 		"cubeSandboxTemplateId":  "tmpl-custom-v2",
 		"llmProxyContainerHost":  "llm-host.internal",
 		"allowSelfRegistration":  false,
@@ -225,7 +228,7 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 	}
 	newMasterKey := "sk-override-newkey-987654"
 	resp, body = s.doJSON(http.MethodPut, "/cloud-api/v1/admin/config", map[string]any{
-		"overrides":                  all26,
+		"overrides":                  all29,
 		"masterDeepSeekApiKeyAction": "set",
 		"masterDeepSeekApiKey":       newMasterKey,
 	}, hdrs)
@@ -239,10 +242,10 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 	}
 	for key, isOverridden := range updated.OverriddenFields {
 		if !isOverridden {
-			t.Fatalf("expected overriddenFields[%q]=true after setting all 27 fields", key)
+			t.Fatalf("expected overriddenFields[%q]=true after setting all 30 fields", key)
 		}
 	}
-	// Assert effective Dynamic values for EVERY ONE of the 26 non-secret fields
+	// Assert effective Dynamic values for EVERY ONE of the 29 non-secret fields
 	wantDynamic := map[string]any{
 		"idleTimeout":            "20m",
 		"idleCheckInterval":      "30s",
@@ -260,6 +263,9 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		"maxImportArchiveBytes":  float64(2097152),
 		"outboundHttpProxy":      "http://proxy.internal:3128",
 		"containerImage":         "localhost/dsh-cloud-guest:v2",
+		"piEnabled":              true,
+		"piContainerImage":       "localhost/dsh-cloud-pi:v2",
+		"defaultWorkspace":       "pi-web",
 		"cubeSandboxTemplateId":  "tmpl-custom-v2",
 		"llmProxyContainerHost":  "llm-host.internal",
 		"allowSelfRegistration":  false,
@@ -271,8 +277,8 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		"oidcJwksUrl":            "https://idp.example.com/.well-known/jwks.json",
 		"upstreamLlmBaseUrl":     "https://llm.override.example.com",
 	}
-	if len(wantDynamic) != len(all26) {
-		t.Fatalf("wantDynamic has %d entries, want %d", len(wantDynamic), len(all26))
+	if len(wantDynamic) != len(all29) {
+		t.Fatalf("wantDynamic has %d entries, want %d", len(wantDynamic), len(all29))
 	}
 	for k, want := range wantDynamic {
 		if got := updated.Dynamic[k]; got != want {
@@ -283,8 +289,8 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		t.Fatalf("unexpected masterDeepSeekApiKey redaction: has=%v preview=%v",
 			updated.Dynamic["hasMasterDeepSeekApiKey"], updated.Dynamic["masterDeepSeekApiKeyPreview"])
 	}
-	if len(updated.AffectedContainerFields) != 6 {
-		t.Fatalf("affectedContainerFields=%v, want all 6 container fields", updated.AffectedContainerFields)
+	if len(updated.AffectedContainerFields) != 7 {
+		t.Fatalf("affectedContainerFields=%v, want all 7 container fields", updated.AffectedContainerFields)
 	}
 
 	// Verify live RuntimeStore.Current() reflects all 27 effective fields
@@ -396,7 +402,7 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		t.Fatalf("DynamicOverrides.Count()=%d, want 2", ov.Count())
 	}
 	ovMap := ov.OverriddenMap()
-	if len(ovMap) != 27 || !ovMap["idleTimeout"] || !ovMap["allowUserLogs"] || ovMap["defaultCpuMilli"] {
+	if len(ovMap) != 30 || !ovMap["idleTimeout"] || !ovMap["allowUserLogs"] || ovMap["defaultCpuMilli"] {
 		t.Fatalf("unexpected OverriddenMap: len=%d idle=%v logs=%v cpu=%v",
 			len(ovMap), ovMap["idleTimeout"], ovMap["allowUserLogs"], ovMap["defaultCpuMilli"])
 	}
@@ -970,7 +976,7 @@ func TestTier1_GatewayProxyShellInjectionAndWakingPage(t *testing.T) {
 	}
 
 	// Running HTML workspace injects shell script with matching ?v=<etag>
-	wantTag := `<script id="dsh-cloud-shell-script" src="/cloud-assets/workspace-shell.js?v=` + ver + `" data-tenant="dave" defer></script>`
+	wantTag := `<script id="dsh-cloud-shell-script" src="/cloud-assets/workspace-shell.js?v=` + ver + `" data-tenant="dave" data-workspace="dsh" data-agent="dsh" defer></script>`
 	resp, body = s.doReq(http.MethodGet, "/u/dave/", nil, map[string]string{"Accept": "text/html"}, cookie)
 	requireStatus(t, resp, body, http.StatusOK)
 	if !strings.Contains(string(body), wantTag) {

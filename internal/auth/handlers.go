@@ -41,12 +41,16 @@ func wantsJSON(r *http.Request) bool {
 	return strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html")
 }
 
-func (a *Authenticator) postLoginRedirect(tenantID, rawNext string, mustChangePassword bool) string {
+func (a *Authenticator) postLoginRedirect(tenantID, defaultWorkspace, rawNext string, mustChangePassword bool) string {
 	if mustChangePassword {
 		return "/account?forcePasswordChange=1"
 	}
 	if safe := SanitizeNextURL(rawNext); safe != "" {
 		return safe
+	}
+	ws := store.NormalizeWorkspaceKindOrDefault(defaultWorkspace)
+	if ws != store.WorkspaceDSH && a.PiEnabled() {
+		return "/w/" + string(ws)
 	}
 	return "/u/" + tenantID + "/"
 }
@@ -66,7 +70,7 @@ func (a *Authenticator) HandleLogin(w http.ResponseWriter, r *http.Request) {
 func (a *Authenticator) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	nextURL := SanitizeNextURL(r.URL.Query().Get("next"))
 	if principal, err := a.AuthenticateRequestAndRenew(w, r); err == nil {
-		http.Redirect(w, r, a.postLoginRedirect(principal.TenantID, nextURL, principal.MustChangePassword), http.StatusFound)
+		http.Redirect(w, r, a.postLoginRedirect(principal.TenantID, string(principal.DefaultWorkspace), nextURL, principal.MustChangePassword), http.StatusFound)
 		return
 	}
 	a.serveLoginPage(w, http.StatusOK, "", "", nextURL)
@@ -151,11 +155,12 @@ func (a *Authenticator) handleLoginSubmit(w http.ResponseWriter, r *http.Request
 	_ = a.store.TouchUserLastLogin(r.Context(), user.Username, time.Now().UTC())
 	a.SetSessionCookie(w, rawToken, sess.ExpiresAt)
 
-	dest := a.postLoginRedirect(user.Username, nextURL, user.MustChangePassword)
+	dest := a.postLoginRedirect(user.Username, user.DefaultWorkspace, nextURL, user.MustChangePassword)
 	if isJSON || wantsJSON(r) {
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
 			"authenticated":      true,
 			"username":           user.Username,
+			"defaultWorkspace":   store.NormalizeWorkspaceKindOrDefault(user.DefaultWorkspace),
 			"mustChangePassword": user.MustChangePassword,
 			"redirect":           dest,
 		})
@@ -179,10 +184,10 @@ func (a *Authenticator) HandleRegister(w http.ResponseWriter, r *http.Request) {
 func (a *Authenticator) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
 	nextURL := SanitizeNextURL(r.URL.Query().Get("next"))
 	if principal, err := a.AuthenticateRequestAndRenew(w, r); err == nil {
-		http.Redirect(w, r, a.postLoginRedirect(principal.TenantID, nextURL, principal.MustChangePassword), http.StatusFound)
+		http.Redirect(w, r, a.postLoginRedirect(principal.TenantID, string(principal.DefaultWorkspace), nextURL, principal.MustChangePassword), http.StatusFound)
 		return
 	}
-	a.serveRegisterPage(w, http.StatusOK, "", "", "", "", nextURL)
+	a.serveRegisterPage(w, http.StatusOK, "", "", "", "", string(a.DefaultWorkspace()), nextURL)
 }
 
 func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Request) {
@@ -192,17 +197,18 @@ func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Requ
 	}
 
 	isJSON := strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json")
-	var username, displayName, email, password, confirmPassword, rawNext string
+	var username, displayName, email, password, confirmPassword, rawWorkspace, rawNext string
 	var hasConfirm bool
 
 	if isJSON {
 		var body struct {
-			Username        string  `json:"username"`
-			DisplayName     string  `json:"displayName"`
-			Email           string  `json:"email"`
-			Password        string  `json:"password"`
-			ConfirmPassword *string `json:"confirmPassword,omitempty"`
-			Next            string  `json:"next"`
+			Username         string  `json:"username"`
+			DisplayName      string  `json:"displayName"`
+			Email            string  `json:"email"`
+			Password         string  `json:"password"`
+			ConfirmPassword  *string `json:"confirmPassword,omitempty"`
+			DefaultWorkspace string  `json:"defaultWorkspace,omitempty"`
+			Next             string  `json:"next"`
 		}
 		if err := httputil.DecodeJSON(w, r, 16<<10, &body); err != nil {
 			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式无效"})
@@ -216,11 +222,12 @@ func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Requ
 			confirmPassword = *body.ConfirmPassword
 			hasConfirm = true
 		}
+		rawWorkspace = strings.TrimSpace(body.DefaultWorkspace)
 		rawNext = body.Next
 	} else {
 		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 		if err := r.ParseForm(); err != nil {
-			a.serveRegisterPage(w, http.StatusBadRequest, "表单解析失败", "", "", "", "")
+			a.serveRegisterPage(w, http.StatusBadRequest, "表单解析失败", "", "", "", string(a.DefaultWorkspace()), "")
 			return
 		}
 		username = NormalizeUsername(r.FormValue("username"))
@@ -229,16 +236,39 @@ func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Requ
 		password = r.FormValue("password")
 		confirmPassword = r.FormValue("confirm_password")
 		hasConfirm = true
+		rawWorkspace = strings.TrimSpace(r.FormValue("default_workspace"))
 		rawNext = r.FormValue("next")
 	}
 	nextURL := SanitizeNextURL(rawNext)
+
+	chosenWS := a.DefaultWorkspace()
+	if rawWorkspace != "" {
+		ws, err := store.NormalizeWorkspaceKind(rawWorkspace)
+		if err != nil {
+			if isJSON || wantsJSON(r) {
+				httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "无效的默认工作区类型"})
+				return
+			}
+			a.serveRegisterPage(w, http.StatusBadRequest, "无效的默认工作区类型", username, displayName, email, string(chosenWS), nextURL)
+			return
+		}
+		if ws != store.WorkspaceDSH && !a.PiEnabled() {
+			if isJSON || wantsJSON(r) {
+				httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "当前节点未启用 Pi Agent 工作区"})
+				return
+			}
+			a.serveRegisterPage(w, http.StatusBadRequest, "当前节点未启用 Pi Agent 工作区", username, displayName, email, string(store.WorkspaceDSH), nextURL)
+			return
+		}
+		chosenWS = ws
+	}
 
 	respondErr := func(status int, msg string) {
 		if isJSON || wantsJSON(r) {
 			httputil.WriteJSON(w, status, map[string]any{"error": msg})
 			return
 		}
-		a.serveRegisterPage(w, status, msg, username, displayName, email, nextURL)
+		a.serveRegisterPage(w, status, msg, username, displayName, email, string(chosenWS), nextURL)
 	}
 
 	if !a.AllowSelfRegistration() {
@@ -298,11 +328,12 @@ func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Requ
 	}
 
 	user, err := a.store.CreateUserWithTenant(r.Context(), store.UserRecord{
-		Username:     username,
-		DisplayName:  displayName,
-		Email:        email,
-		PasswordHash: passwordHash,
-		Status:       store.UserActive,
+		Username:         username,
+		DisplayName:      displayName,
+		Email:            email,
+		PasswordHash:     passwordHash,
+		DefaultWorkspace: string(chosenWS),
+		Status:           store.UserActive,
 	}, tenantRec, false)
 	if err != nil {
 		if errors.Is(err, store.ErrUserAlreadyExists) {
@@ -325,12 +356,13 @@ func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Requ
 	_ = a.store.TouchUserLastLogin(r.Context(), user.Username, time.Now().UTC())
 	a.SetSessionCookie(w, rawToken, sess.ExpiresAt)
 
-	dest := a.postLoginRedirect(user.Username, nextURL, false)
+	dest := a.postLoginRedirect(user.Username, user.DefaultWorkspace, nextURL, false)
 	if isJSON || wantsJSON(r) {
 		httputil.WriteJSON(w, http.StatusCreated, map[string]any{
-			"registered": true,
-			"username":   user.Username,
-			"redirect":   dest,
+			"registered":       true,
+			"username":         user.Username,
+			"defaultWorkspace": store.NormalizeWorkspaceKindOrDefault(user.DefaultWorkspace),
+			"redirect":         dest,
 		})
 		return
 	}

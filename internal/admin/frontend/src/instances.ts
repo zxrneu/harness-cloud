@@ -12,12 +12,15 @@ import { createInstanceDrawer } from './instance_drawer.js';
 import { createInstanceModals } from './instance_modals.js';
 import {
   POLL_INTERVAL_MS,
+  agentBadgeLabel,
   computeQuotaBar,
+  instanceKey,
   matchesInstanceFilter,
+  normalizeAgentType,
   stateBadgeClass,
   stateLabel,
 } from './instances_model.js';
-import type { AdminInstanceView, InstanceFilter, InstancesListResponse } from './types';
+import type { AdminInstanceView, AgentType, InstanceFilter, InstancesListResponse } from './types';
 
 export interface InstancesDeps {
   isViewActive: () => boolean;
@@ -71,7 +74,7 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
   let loadingList = false;
   let reloadRequested = false;
   let reloadSilent = true;
-  const busyTenants = new Set<string>();
+  const busyInstances = new Set<string>();
 
   let defaultTokenQuota = 0;
   let defaultDiskQuotaBytes = 0;
@@ -86,14 +89,16 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
   const pollDot = byId<HTMLSpanElement>('poll-dot');
   const pollLabel = byId<HTMLSpanElement>('poll-label');
 
-  function getInstance(tenantId: string): AdminInstanceView | null {
+  function getInstance(tenantId: string, agentType: AgentType = 'dsh'): AdminInstanceView | null {
     if (!data) return null;
-    return data.instances.find((it) => it.tenantId === tenantId) ?? null;
+    const want = normalizeAgentType(agentType);
+    return data.instances.find((it) => it.tenantId === tenantId && normalizeAgentType(it.agentType) === want) ?? null;
   }
 
   function replaceInstance(inst: AdminInstanceView): void {
     if (!data) return;
-    const idx = data.instances.findIndex((it) => it.tenantId === inst.tenantId);
+    const want = normalizeAgentType(inst.agentType);
+    const idx = data.instances.findIndex((it) => it.tenantId === inst.tenantId && normalizeAgentType(it.agentType) === want);
     if (idx >= 0) data.instances[idx] = inst;
   }
 
@@ -158,7 +163,7 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
     const filtered = data.instances.filter((inst) => matchesInstanceFilter(inst, activeFilter, searchQuery));
 
     byId<HTMLSpanElement>('inst-footer-meta').textContent =
-      `显示 ${filtered.length} / ${data.total} 个租户 · 节点 ${data.nodeId || '—'} · 驱动 ${data.driver || '—'}`;
+      `显示 ${filtered.length} / ${data.total} 个实例 · 节点 ${data.nodeId || '—'} · 驱动 ${data.driver || '—'}`;
 
     if (filtered.length === 0) {
       tbodyEl.innerHTML = '';
@@ -176,8 +181,12 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
     emptyEl.hidden = true;
     tbodyEl.innerHTML = filtered
       .map((inst) => {
-        const busy = busyTenants.has(inst.tenantId) || Boolean(inst.quiesced);
-        const selected = drawer.isOpenFor(inst.tenantId);
+        const agent = normalizeAgentType(inst.agentType);
+        const key = instanceKey(inst.tenantId, agent);
+        const busy = busyInstances.has(key) || Boolean(inst.quiesced);
+        const selected = drawer.isOpenFor(inst.tenantId, agent);
+        const agentChipClass = agent === 'pi' ? 'chip chip-nextboot' : 'chip chip-muted';
+        const agentChip = `<span class="${agentChipClass}">${esc(agentBadgeLabel(agent))}</span>`;
 
         const actSummary = buildActivityChip(inst);
         const probeWarn =
@@ -209,20 +218,20 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
         const actions: string[] = [];
         if (inst.state === 'stopped') {
           actions.push(
-            `<button type="button" class="btn btn-primary btn-xs" data-inst-action="start" data-tenant="${esc(inst.tenantId)}"${busy ? ' disabled' : ''}>启动</button>`,
+            `<button type="button" class="btn btn-primary btn-xs" data-inst-action="start" data-tenant="${esc(inst.tenantId)}" data-agent="${esc(agent)}"${busy ? ' disabled' : ''}>启动</button>`,
           );
         } else if (inst.state === 'running') {
           actions.push(
-            `<button type="button" class="btn btn-secondary btn-xs" data-inst-action="restart" data-tenant="${esc(inst.tenantId)}"${busy ? ' disabled' : ''}>重启</button>`,
+            `<button type="button" class="btn btn-secondary btn-xs" data-inst-action="restart" data-tenant="${esc(inst.tenantId)}" data-agent="${esc(agent)}"${busy ? ' disabled' : ''}>重启</button>`,
           );
           actions.push(
-            `<button type="button" class="btn btn-danger btn-xs" data-inst-action="stop" data-tenant="${esc(inst.tenantId)}"${busy ? ' disabled' : ''}>停止</button>`,
+            `<button type="button" class="btn btn-danger btn-xs" data-inst-action="stop" data-tenant="${esc(inst.tenantId)}" data-agent="${esc(agent)}"${busy ? ' disabled' : ''}>停止</button>`,
           );
         } else {
           actions.push(`<span class="muted-text">${esc(stateLabel(inst.state))}…</span>`);
         }
         actions.push(
-          `<button type="button" class="btn btn-ghost btn-xs" data-inst-action="detail" data-tenant="${esc(inst.tenantId)}">详情</button>`,
+          `<button type="button" class="btn btn-ghost btn-xs" data-inst-action="detail" data-tenant="${esc(inst.tenantId)}" data-agent="${esc(agent)}">详情</button>`,
         );
 
         const errLine = inst.lastError
@@ -230,11 +239,12 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
           : '';
 
         return (
-          `<tr class="inst-row${selected ? ' is-selected' : ''}" data-row-tenant="${esc(inst.tenantId)}">` +
+          `<tr class="inst-row${selected ? ' is-selected' : ''}" data-row-tenant="${esc(inst.tenantId)}" data-row-agent="${esc(agent)}">` +
             `<th scope="row">` +
               `<div class="tenant-cell">` +
                 `<div class="tenant-name-line">` +
-                  `<button type="button" class="tenant-id-btn" data-inst-action="detail" data-tenant="${esc(inst.tenantId)}">${esc(inst.tenantId)}</button>` +
+                  `<button type="button" class="tenant-id-btn" data-inst-action="detail" data-tenant="${esc(inst.tenantId)}" data-agent="${esc(agent)}">${esc(inst.tenantId)}</button>` +
+                  agentChip +
                 `</div>` +
                 `<span class="tenant-sub">${esc(inst.driver)}${inst.runtimeId ? ` · ${esc(inst.runtimeId.slice(0, 14))}` : ''}</span>` +
                 errLine +
@@ -301,57 +311,61 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
 
   async function runLifecycleAction(
     tenantId: string,
+    agentType: AgentType,
     action: 'start' | 'stop' | 'restart',
     force = false,
   ): Promise<void> {
-    if (busyTenants.has(tenantId)) return;
-    busyTenants.add(tenantId);
+    const agent = normalizeAgentType(agentType);
+    const key = instanceKey(tenantId, agent);
+    if (busyInstances.has(key)) return;
+    busyInstances.add(key);
     renderTable();
-    drawer.refreshRendering(tenantId);
+    drawer.refreshRendering(tenantId, agent);
 
     const label = action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启';
     try {
-      const qs = force ? '?force=1' : '';
+      const params = new URLSearchParams({ agent });
+      if (force) params.set('force', '1');
       await fetchJSON<{ instance: AdminInstanceView }>(
-        `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/${action}${qs}`,
+        `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/${action}?${params.toString()}`,
         { method: 'POST' },
       );
-      drawer.notify(`已${label}实例 ${tenantId}`, true);
+      drawer.notify(`已${label}实例 ${tenantId} (${agentBadgeLabel(agent)})`, true);
       await loadInstances({ silent: true });
     } catch (err) {
       const httpErr = err as HttpError;
       if (httpErr.status === 409 && (action === 'stop' || action === 'restart') && !force) {
-        busyTenants.delete(tenantId);
+        busyInstances.delete(key);
         renderTable();
         const confirm = await askConfirm({
-          title: `实例 ${tenantId} 存在活跃任务`,
+          title: `实例 ${tenantId} (${agentBadgeLabel(agent)}) 存在活跃任务`,
           message: `该实例当前有正在运行的 Agent、定时任务或终端会话，优雅${label}已被拦截。是否强制中断活跃任务并${label}？`,
           confirmText: `强制${label}`,
           danger: true,
         });
         if (confirm.confirmed) {
-          await runLifecycleAction(tenantId, action, true);
+          await runLifecycleAction(tenantId, agent, action, true);
         }
         return;
       }
-      drawer.notify(`${label}实例 ${tenantId} 失败：${errorMessage(err)}`, false);
+      drawer.notify(`${label}实例 ${tenantId} (${agentBadgeLabel(agent)}) 失败：${errorMessage(err)}`, false);
       await loadInstances({ silent: true });
     } finally {
-      busyTenants.delete(tenantId);
+      busyInstances.delete(key);
       renderTable();
-      drawer.refreshRendering(tenantId);
+      drawer.refreshRendering(tenantId, agent);
     }
   }
 
   const drawer = createInstanceDrawer({
     getInstance,
     getPublicBaseUrl: () => data?.publicBaseUrl ?? '',
-    isBusy: (tenantId) => busyTenants.has(tenantId),
+    isBusy: (tenantId, agentType) => busyInstances.has(instanceKey(tenantId, agentType)),
     onInstanceUpdated: (inst) => {
       replaceInstance(inst);
       renderTable();
     },
-    onLifecycleAction: (tenantId, action) => runLifecycleAction(tenantId, action, false),
+    onLifecycleAction: (tenantId, agentType, action) => runLifecycleAction(tenantId, agentType, action, false),
     onRequestDelete: (inst) => modals.openDeleteDialog(inst),
     onReloadList: loadInstances,
     onClosed: schedulePoll,
@@ -410,19 +424,21 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
       if (btn) {
         ev.stopPropagation();
         const tenantId = btn.dataset.tenant ?? '';
+        const agent = normalizeAgentType(btn.dataset.agent);
         const action = btn.dataset.instAction ?? '';
         if (!tenantId) return;
         if (action === 'detail') {
-          void drawer.open(tenantId);
+          void drawer.open(tenantId, agent);
         } else if (action === 'start' || action === 'stop' || action === 'restart') {
-          void runLifecycleAction(tenantId, action, false);
+          void runLifecycleAction(tenantId, agent, action, false);
         }
         return;
       }
       const row = ev.target.closest<HTMLTableRowElement>('tr[data-row-tenant]');
       const tenantId = row?.dataset.rowTenant;
       if (tenantId) {
-        void drawer.open(tenantId);
+        const agent = normalizeAgentType(row?.dataset.rowAgent);
+        void drawer.open(tenantId, agent);
       }
     });
 

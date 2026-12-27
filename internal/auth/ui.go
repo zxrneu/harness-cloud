@@ -53,7 +53,7 @@ func (a *Authenticator) serveLoginPage(w http.ResponseWriter, status int, errMsg
 	_, _ = w.Write([]byte(r.Replace(string(raw))))
 }
 
-func (a *Authenticator) serveRegisterPage(w http.ResponseWriter, status int, errMsg, username, displayName, email, nextURL string) {
+func (a *Authenticator) serveRegisterPage(w http.ResponseWriter, status int, errMsg, username, displayName, email, defaultWorkspace, nextURL string) {
 	raw, err := authAssets.ReadFile("assets/register.html")
 	if err != nil {
 		http.Error(w, "register ui unavailable", http.StatusInternalServerError)
@@ -75,6 +75,25 @@ func (a *Authenticator) serveRegisterPage(w http.ResponseWriter, status int, err
 		formHiddenAttr = "hidden"
 	}
 
+	workspaceField := ""
+	if a.PiEnabled() {
+		sel := func(val string) string {
+			if val == defaultWorkspace {
+				return " selected"
+			}
+			return ""
+		}
+		workspaceField = `<div class="field">` +
+			`<label for="default_workspace">默认工作区（注册后可随时切换）</label>` +
+			`<select id="default_workspace" name="default_workspace">` +
+			`<option value="dsh"` + sel("dsh") + `>DeepSeek Harness（DSH）</option>` +
+			`<option value="pi-web"` + sel("pi-web") + `>Pi Agent · Pi Web</option>` +
+			`<option value="pi-roam"` + sel("pi-roam") + `>Pi Agent · Pi Roam</option>` +
+			`</select>` +
+			`<p class="field-hint">所有工作区共享同一账号与配额，可随时在悬浮球或个人工作台自由切换。</p>` +
+			`</div>`
+	}
+
 	r := strings.NewReplacer(
 		"{{ERROR_BLOCK}}", errBlock,
 		"{{DISABLED_BLOCK}}", disabledBlock,
@@ -82,6 +101,7 @@ func (a *Authenticator) serveRegisterPage(w http.ResponseWriter, status int, err
 		"{{USERNAME}}", html.EscapeString(username),
 		"{{DISPLAY_NAME}}", html.EscapeString(displayName),
 		"{{EMAIL}}", html.EscapeString(email),
+		"{{WORKSPACE_FIELD}}", workspaceField,
 		"{{NEXT_URL}}", html.EscapeString(nextURL),
 		"{{LOGIN_HREF}}", html.EscapeString(loginHref),
 	)

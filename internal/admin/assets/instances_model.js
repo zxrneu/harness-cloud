@@ -1,6 +1,15 @@
 import { GIB, MIB } from './format.js';
 export const POLL_INTERVAL_MS = 5000;
 export const TENANT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+export function normalizeAgentType(agent) {
+    return agent === 'pi' ? 'pi' : 'dsh';
+}
+export function instanceKey(tenantId, agent) {
+    return `${tenantId}:${normalizeAgentType(agent)}`;
+}
+export function agentBadgeLabel(agent) {
+    return normalizeAgentType(agent) === 'pi' ? 'Pi' : 'DSH';
+}
 export function stateLabel(st) {
     switch (st) {
         case 'running':
@@ -35,7 +44,9 @@ export function matchesInstanceFilter(inst, filter, query) {
     const q = query.trim().toLowerCase();
     if (!q)
         return true;
+    const agent = normalizeAgentType(inst.agentType);
     return (inst.tenantId.toLowerCase().includes(q) ||
+        agent.includes(q) ||
         (inst.runtimeId ?? '').toLowerCase().includes(q) ||
         inst.nodeId.toLowerCase().includes(q) ||
         inst.driver.toLowerCase().includes(q));

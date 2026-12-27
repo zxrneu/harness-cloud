@@ -27,6 +27,9 @@ type Config struct {
 	Driver                 string // "podman", "firecracker", "local", or "cubesandbox"
 	PodmanBinary           string
 	ContainerImage         string
+	PiEnabled              bool
+	PiContainerImage       string
+	DefaultWorkspace       string // "dsh", "pi-web", or "pi-roam"
 	HostDataDir            string // optional host path mapped to DataDir when dsh-cloud runs inside a container
 	ContainerNetwork       string // optional shared container network for sibling containers (skips loopback -p)
 	CloudRoot              string // standalone dsh-cloud root containing images/ and guest-plugin/
@@ -88,6 +91,9 @@ func Default() Config {
 		Driver:                 envOr("DSH_CLOUD_DRIVER", "podman"),
 		PodmanBinary:           envOr("DSH_CLOUD_PODMAN_BIN", "podman"),
 		ContainerImage:         envOr("DSH_CLOUD_IMAGE", "localhost/dsh-cloud-guest:latest"),
+		PiEnabled:              envBool("DSH_CLOUD_PI_ENABLED", true),
+		PiContainerImage:       envOr("DSH_CLOUD_PI_IMAGE", "localhost/dsh-cloud-pi:latest"),
+		DefaultWorkspace:       envOr("DSH_CLOUD_DEFAULT_WORKSPACE", "dsh"),
 		HostDataDir:            strings.TrimSpace(os.Getenv("DSH_CLOUD_HOST_DATA_DIR")),
 		ContainerNetwork:       strings.TrimSpace(os.Getenv("DSH_CLOUD_CONTAINER_NETWORK")),
 		CloudRoot:              os.Getenv("DSH_CLOUD_ROOT"),
@@ -171,6 +177,20 @@ func (c *Config) Validate() error {
 
 	if c.Driver != "podman" && c.Driver != "firecracker" && c.Driver != "local" && c.Driver != "cubesandbox" {
 		return fmt.Errorf("config: unsupported driver %q (expected podman, firecracker, local, or cubesandbox)", c.Driver)
+	}
+	c.PiContainerImage = strings.TrimSpace(c.PiContainerImage)
+	if c.PiContainerImage != "" && (strings.HasPrefix(c.PiContainerImage, "-") || strings.ContainsAny(c.PiContainerImage, " \t\r\n")) {
+		return fmt.Errorf("config: invalid PiContainerImage %q", c.PiContainerImage)
+	}
+	c.DefaultWorkspace = strings.ToLower(strings.TrimSpace(c.DefaultWorkspace))
+	if c.DefaultWorkspace == "" {
+		c.DefaultWorkspace = "dsh"
+	}
+	if c.DefaultWorkspace != "dsh" && c.DefaultWorkspace != "pi-web" && c.DefaultWorkspace != "pi-roam" {
+		return fmt.Errorf("config: unsupported DefaultWorkspace %q (expected dsh, pi-web, or pi-roam)", c.DefaultWorkspace)
+	}
+	if !c.PiEnabled && c.DefaultWorkspace != "dsh" {
+		return fmt.Errorf("config: DefaultWorkspace %q requires PiEnabled=true", c.DefaultWorkspace)
 	}
 	if c.MaxRunningInstances < 0 {
 		return errors.New("config: MaxRunningInstances must be >= 0")

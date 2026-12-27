@@ -609,6 +609,42 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 			},
 		},
 		{
+			key: "piEnabled", validJSON: `true`, altValidJSON: `false`,
+			badTypeJSONs: boolBadTypes, wantTypeErr: "piEnabled must be a boolean",
+			verifyMerged: func(t *testing.T, m Config) {
+				if !m.PiEnabled {
+					t.Fatal("PiEnabled = false, want true")
+				}
+			},
+		},
+		{
+			key: "piContainerImage", validJSON: `" localhost/dsh-cloud-pi:v2 "`, altValidJSON: `"localhost/dsh-cloud-pi:v3"`,
+			badTypeJSONs: strBadTypes, wantTypeErr: "piContainerImage must be a string",
+			invalidCases: []invalidCase{
+				{raw: `""`, wantErr: "piContainerImage must be a non-empty OCI image reference without leading '-' or whitespace"},
+				{raw: `"-bad"`, wantErr: "piContainerImage must be a non-empty OCI image reference without leading '-' or whitespace"},
+				{raw: `"bad image"`, wantErr: "piContainerImage must be a non-empty OCI image reference without leading '-' or whitespace"},
+			},
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.PiContainerImage != "localhost/dsh-cloud-pi:v2" {
+					t.Fatalf("PiContainerImage = %q, want localhost/dsh-cloud-pi:v2", m.PiContainerImage)
+				}
+			},
+		},
+		{
+			key: "defaultWorkspace", validJSON: `" pi-web "`, altValidJSON: `"pi-roam"`,
+			badTypeJSONs: strBadTypes, wantTypeErr: "defaultWorkspace must be a string",
+			invalidCases: []invalidCase{
+				{raw: `""`, wantErr: "defaultWorkspace must be one of dsh, pi-web, or pi-roam"},
+				{raw: `"invalid"`, wantErr: "defaultWorkspace must be one of dsh, pi-web, or pi-roam"},
+			},
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.DefaultWorkspace != "pi-web" {
+					t.Fatalf("DefaultWorkspace = %q, want pi-web", m.DefaultWorkspace)
+				}
+			},
+		},
+		{
 			key: "masterDeepSeekApiKey", validJSON: `"  sk-test-key-123  "`, altValidJSON: `"sk-alt-key-456"`,
 			badTypeJSONs: strBadTypes, wantTypeErr: "masterDeepSeekApiKey must be a string",
 			verifyMerged: func(t *testing.T, m Config) {
@@ -620,15 +656,15 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 	}
 
 	// 1. Field-count & metadata sync guard.
-	if got := reflect.TypeOf(DynamicOverrides{}).NumField(); got != 27 {
-		t.Fatalf("DynamicOverrides field count = %d, want 27", got)
+	if got := reflect.TypeOf(DynamicOverrides{}).NumField(); got != 30 {
+		t.Fatalf("DynamicOverrides field count = %d, want 30", got)
 	}
-	if len(specs) != 27 {
-		t.Fatalf("contract spec count = %d, want 27", len(specs))
+	if len(specs) != 30 {
+		t.Fatalf("contract spec count = %d, want 30", len(specs))
 	}
 	emptyMap := (DynamicOverrides{}).OverriddenMap()
-	if len(emptyMap) != 27 {
-		t.Fatalf("OverriddenMap() length = %d, want 27", len(emptyMap))
+	if len(emptyMap) != 30 {
+		t.Fatalf("OverriddenMap() length = %d, want 30", len(emptyMap))
 	}
 	seenKeys := make(map[string]bool, len(specs))
 	for _, sp := range specs {
@@ -784,8 +820,8 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 				t.Fatalf("set %q: %v", sp.key, err)
 			}
 		}
-		if all.Count() != 27 {
-			t.Fatalf("Count() = %d, want 27", all.Count())
+		if all.Count() != 30 {
+			t.Fatalf("Count() = %d, want 30", all.Count())
 		}
 		for k, v := range all.OverriddenMap() {
 			if !v {
@@ -821,8 +857,8 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 			t.Fatalf("reopen NewRuntimeStore: %v", err)
 		}
 		snap := reopened.Snapshot()
-		if snap.Overrides.Count() != 27 {
-			t.Fatalf("reopened Count() = %d, want 27", snap.Overrides.Count())
+		if snap.Overrides.Count() != 30 {
+			t.Fatalf("reopened Count() = %d, want 30", snap.Overrides.Count())
 		}
 		for _, sp := range specs {
 			sp.verifyMerged(t, snap.Effective)

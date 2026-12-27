@@ -33,6 +33,8 @@
           <button type="button" class="theme-btn" data-theme="system" aria-pressed="true">跟随系统</button>
         </div>
         <a id="btn-open-workspace" href="/u/{{USERNAME}}/" class="btn btn-primary">进入工作区</a>
+        <a id="btn-open-pi-web" href="/w/pi-web" class="btn btn-secondary" hidden>Pi Web</a>
+        <a id="btn-open-pi-roam" href="/w/pi-roam" class="btn btn-secondary" hidden>Pi Roam</a>
         <form method="POST" action="/auth/logout" style="margin:0;">
           <button type="submit" class="btn btn-secondary">退出登录</button>
         </form>
@@ -54,6 +56,10 @@
             <p class="card-sub" style="margin-bottom:0;">实时监控实例生命周期、空闲休眠倒计时与资源配额</p>
           </div>
           <div class="btn-group">
+            <div id="agent-tabs" class="theme-switcher" role="group" aria-label="选择工作区引擎" hidden>
+              <button type="button" class="theme-btn" data-agent="dsh" aria-pressed="true">DSH</button>
+              <button type="button" class="theme-btn" data-agent="pi" aria-pressed="false">Pi Agent</button>
+            </div>
             <button type="button" id="btn-refresh-status" class="btn btn-secondary btn-sm">刷新状态</button>
           </div>
         </div>
@@ -97,7 +103,7 @@
 
       <section class="card" aria-labelledby="backup-heading">
         <h2 id="backup-heading">$DSH_HOME 数据备份与迁移</h2>
-        <p class="card-sub">与 DeepSeek Harness 桌面端 <code>~/.dsh</code> 100% 兼容。导出或恢复时会自动静默停止运行中的实例以确保数据一致性。</p>
+        <p id="backup-sub" class="card-sub">与 DeepSeek Harness 桌面端 <code>~/.dsh</code> 100% 兼容。导出或恢复时会自动静默停止运行中的实例以确保数据一致性。</p>
 
         <div id="backup-msg" class="inline-msg" hidden></div>
 
@@ -110,7 +116,7 @@
         </div>
 
         <div>
-          <strong style="display:block;font-size:0.88rem;margin-bottom:0.5rem;">从归档恢复 / 导入桌面端 <code>~/.dsh</code></strong>
+          <strong style="display:block;font-size:0.88rem;margin-bottom:0.5rem;">从归档恢复 / 导入本地 <code id="backup-dir-code">~/.dsh</code></strong>
           <div id="import-dropzone" class="dropzone" tabindex="0" role="button" aria-label="点击或拖拽 .tar.gz 备份文件到此区域">
             <div class="dropzone-title">点击选择或拖拽 <code>.tar.gz</code> 归档到此</div>
             <div id="import-limit-hint" class="dropzone-hint">支持标准 tar.gz / tgz 归档</div>
@@ -180,6 +186,14 @@
           <div class="field">
             <label for="email">邮箱</label>
             <input id="email" name="email" type="email" maxlength="120" placeholder="you@example.com" />
+          </div>
+          <div class="field" id="default-workspace-field" hidden>
+            <label for="default-workspace">默认进入工作区</label>
+            <select id="default-workspace" name="defaultWorkspace">
+              <option value="dsh">DeepSeek Harness（DSH）</option>
+              <option value="pi-web">Pi Agent · Pi Web</option>
+              <option value="pi-roam">Pi Agent · Pi Roam</option>
+            </select>
           </div>
           <button type="submit" class="btn btn-primary">保存资料</button>
         </form>

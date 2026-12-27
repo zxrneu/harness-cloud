@@ -27,6 +27,7 @@ type UserRecord struct {
 	PasswordHash       string
 	Status             UserStatus
 	MustChangePassword bool
+	DefaultWorkspace   string
 	LastLoginAt        *time.Time
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
@@ -69,11 +70,12 @@ func (s *Store) CreateUser(ctx context.Context, rec UserRecord) (UserRecord, err
 	if status == "" {
 		status = UserActive
 	}
+	defaultWS := string(NormalizeWorkspaceKindOrDefault(rec.DefaultWorkspace))
 	res, err := s.db.ExecContext(ctx, `
-INSERT INTO users (username, display_name, email, password_hash, status, must_change_password, last_login_at, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+INSERT INTO users (username, display_name, email, password_hash, status, must_change_password, default_workspace, last_login_at, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
 ON CONFLICT(username) DO NOTHING
-`, rec.Username, rec.DisplayName, rec.Email, rec.PasswordHash, string(status), boolToInt(rec.MustChangePassword), now, now)
+`, rec.Username, rec.DisplayName, rec.Email, rec.PasswordHash, string(status), boolToInt(rec.MustChangePassword), defaultWS, now, now)
 	if err != nil {
 		return UserRecord{}, fmt.Errorf("store: create user: %w", err)
 	}
@@ -97,6 +99,7 @@ func (s *Store) CreateUserWithTenant(ctx context.Context, userRec UserRecord, te
 	if status == "" {
 		status = UserActive
 	}
+	defaultWS := NormalizeWorkspaceKindOrDefault(userRec.DefaultWorkspace)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return UserRecord{}, err
@@ -104,10 +107,10 @@ func (s *Store) CreateUserWithTenant(ctx context.Context, userRec UserRecord, te
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx, `
-INSERT INTO users (username, display_name, email, password_hash, status, must_change_password, last_login_at, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+INSERT INTO users (username, display_name, email, password_hash, status, must_change_password, default_workspace, last_login_at, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
 ON CONFLICT(username) DO NOTHING
-`, userRec.Username, userRec.DisplayName, userRec.Email, userRec.PasswordHash, string(status), boolToInt(userRec.MustChangePassword), now, now)
+`, userRec.Username, userRec.DisplayName, userRec.Email, userRec.PasswordHash, string(status), boolToInt(userRec.MustChangePassword), string(defaultWS), now, now)
 	if err != nil {
 		return UserRecord{}, fmt.Errorf("store: create user: %w", err)
 	}
@@ -141,12 +144,22 @@ ON CONFLICT(tenant_id) DO NOTHING
 		}
 	}
 
+	initialAgent := AgentForWorkspace(defaultWS)
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO instances (tenant_id, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at)
-VALUES (?, ?, '', '', ?, NULL, ?)
-ON CONFLICT(tenant_id) DO NOTHING
-`, tenantID, string(StateStopped), now, now); err != nil {
+INSERT INTO instances (tenant_id, agent_type, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at)
+VALUES (?, ?, ?, '', '', ?, NULL, ?)
+ON CONFLICT(tenant_id, agent_type) DO NOTHING
+`, tenantID, string(initialAgent), string(StateStopped), now, now); err != nil {
 		return UserRecord{}, fmt.Errorf("store: ensure instance for user: %w", err)
+	}
+	if initialAgent != AgentDSH {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO instances (tenant_id, agent_type, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at)
+VALUES (?, ?, ?, '', '', ?, NULL, ?)
+ON CONFLICT(tenant_id, agent_type) DO NOTHING
+`, tenantID, string(AgentDSH), string(StateStopped), now, now); err != nil {
+			return UserRecord{}, fmt.Errorf("store: ensure dsh instance for user: %w", err)
+		}
 	}
 
 	created, err := getUserQuery(ctx, tx, userRec.Username)
@@ -166,7 +179,7 @@ func (s *Store) GetUser(ctx context.Context, username string) (UserRecord, error
 
 func getUserQuery(ctx context.Context, q queryRower, username string) (UserRecord, error) {
 	row := q.QueryRowContext(ctx, `
-SELECT username, display_name, email, password_hash, status, must_change_password, last_login_at, created_at, updated_at
+SELECT username, display_name, email, password_hash, status, must_change_password, default_workspace, last_login_at, created_at, updated_at
 FROM users WHERE username = ?
 `, username)
 	return scanUser(row)
@@ -174,17 +187,18 @@ FROM users WHERE username = ?
 
 func scanUser(row scanner) (UserRecord, error) {
 	var rec UserRecord
-	var statusStr, createdStr, updatedStr string
+	var statusStr, defaultWS, createdStr, updatedStr string
 	var mustChangeInt int
 	var lastLoginStr sql.NullString
 	if err := row.Scan(
 		&rec.Username, &rec.DisplayName, &rec.Email, &rec.PasswordHash,
-		&statusStr, &mustChangeInt, &lastLoginStr, &createdStr, &updatedStr,
+		&statusStr, &mustChangeInt, &defaultWS, &lastLoginStr, &createdStr, &updatedStr,
 	); err != nil {
 		return UserRecord{}, err
 	}
 	rec.Status = UserStatus(statusStr)
 	rec.MustChangePassword = mustChangeInt != 0
+	rec.DefaultWorkspace = string(NormalizeWorkspaceKindOrDefault(defaultWS))
 	rec.CreatedAt = parseTime(createdStr)
 	rec.UpdatedAt = parseTime(updatedStr)
 	rec.LastLoginAt = parseNullTime(lastLoginStr)
@@ -196,17 +210,21 @@ func (s *Store) ListAdminUsers(ctx context.Context, now time.Time) ([]AdminUserR
 	nowStr := formatTime(now)
 	rows, err := s.db.QueryContext(ctx, `
 SELECT
-	u.username, u.display_name, u.email, u.password_hash, u.status, u.must_change_password,
+	u.username, u.display_name, u.email, u.password_hash, u.status, u.must_change_password, u.default_workspace,
 	u.last_login_at, u.created_at, u.updated_at,
 	(SELECT COUNT(1) FROM user_sessions s WHERE s.username = u.username AND s.expires_at > ?),
 	CASE WHEN t.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
-	COALESCE(i.state, ?),
+	COALESCE((
+		SELECT i.state FROM instances i
+		WHERE i.tenant_id = u.username
+		ORDER BY CASE i.state WHEN 'running' THEN 0 WHEN 'starting' THEN 1 WHEN 'stopping' THEN 2 ELSE 3 END
+		LIMIT 1
+	), ?),
 	COALESCE(t.llm_token_quota, 0),
 	COALESCE(t.llm_tokens_used, 0),
 	COALESCE(t.disk_quota_bytes, 0)
 FROM users u
 LEFT JOIN tenants t ON t.tenant_id = u.username
-LEFT JOIN instances i ON i.tenant_id = u.username
 ORDER BY u.created_at DESC, u.username ASC
 `, nowStr, string(StateStopped))
 	if err != nil {
@@ -217,12 +235,12 @@ ORDER BY u.created_at DESC, u.username ASC
 	out := make([]AdminUserRecord, 0)
 	for rows.Next() {
 		var rec AdminUserRecord
-		var statusStr, createdStr, updatedStr, stateStr string
+		var statusStr, defaultWS, createdStr, updatedStr, stateStr string
 		var mustChangeInt, hasTenantInt int
 		var lastLoginStr sql.NullString
 		if err := rows.Scan(
 			&rec.User.Username, &rec.User.DisplayName, &rec.User.Email, &rec.User.PasswordHash,
-			&statusStr, &mustChangeInt, &lastLoginStr, &createdStr, &updatedStr,
+			&statusStr, &mustChangeInt, &defaultWS, &lastLoginStr, &createdStr, &updatedStr,
 			&rec.ActiveSessionCount, &hasTenantInt, &stateStr,
 			&rec.LLMTokenQuota, &rec.LLMTokensUsed, &rec.DiskQuotaBytes,
 		); err != nil {
@@ -230,6 +248,7 @@ ORDER BY u.created_at DESC, u.username ASC
 		}
 		rec.User.Status = UserStatus(statusStr)
 		rec.User.MustChangePassword = mustChangeInt != 0
+		rec.User.DefaultWorkspace = string(NormalizeWorkspaceKindOrDefault(defaultWS))
 		rec.User.CreatedAt = parseTime(createdStr)
 		rec.User.UpdatedAt = parseTime(updatedStr)
 		rec.User.LastLoginAt = parseNullTime(lastLoginStr)
@@ -246,10 +265,10 @@ func (s *Store) ListUnboundTenants(ctx context.Context) ([]TenantInstanceRecord,
 SELECT
 	t.tenant_id, t.node_id, t.driver, t.volume_path, t.disk_quota_bytes,
 	t.llm_token_quota, t.llm_tokens_used, t.created_at, t.updated_at,
-	COALESCE(i.state, ?), COALESCE(i.runtime_id, ''), COALESCE(i.endpoint, ''),
+	COALESCE(i.agent_type, 'dsh'), COALESCE(i.state, ?), COALESCE(i.runtime_id, ''), COALESCE(i.endpoint, ''),
 	COALESCE(i.last_traffic_at, t.created_at), i.next_scheduled_at, COALESCE(i.updated_at, t.updated_at)
 FROM tenants t
-LEFT JOIN instances i ON t.tenant_id = i.tenant_id
+LEFT JOIN instances i ON t.tenant_id = i.tenant_id AND i.agent_type = 'dsh'
 LEFT JOIN users u ON u.username = t.tenant_id
 WHERE u.username IS NULL
 ORDER BY t.created_at DESC, t.tenant_id ASC
@@ -277,6 +296,27 @@ func (s *Store) UpdateUserProfile(ctx context.Context, username, displayName, em
 UPDATE users SET display_name = ?, email = ?, updated_at = ?
 WHERE username = ?
 `, displayName, email, now, username)
+	if err != nil {
+		return UserRecord{}, err
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return UserRecord{}, sql.ErrNoRows
+	}
+	return s.GetUser(ctx, username)
+}
+
+// UpdateUserDefaultWorkspace updates a user's preferred landing workspace ("dsh", "pi-web", or "pi-roam").
+func (s *Store) UpdateUserDefaultWorkspace(ctx context.Context, username, defaultWorkspace string) (UserRecord, error) {
+	ws, err := NormalizeWorkspaceKind(defaultWorkspace)
+	if err != nil {
+		return UserRecord{}, err
+	}
+	now := formatTime(time.Now())
+	res, err := s.db.ExecContext(ctx, `
+UPDATE users SET default_workspace = ?, updated_at = ?
+WHERE username = ?
+`, string(ws), now, username)
 	if err != nil {
 		return UserRecord{}, err
 	}
@@ -405,7 +445,7 @@ func (s *Store) LookupSessionByTokenHash(ctx context.Context, tokenHash string) 
 SELECT
 	s.session_id, s.token_hash, s.username, s.user_agent, s.ip_addr, s.remember_me,
 	s.created_at, s.last_seen_at, s.expires_at,
-	u.username, u.display_name, u.email, u.password_hash, u.status, u.must_change_password,
+	u.username, u.display_name, u.email, u.password_hash, u.status, u.must_change_password, u.default_workspace,
 	u.last_login_at, u.created_at, u.updated_at
 FROM user_sessions s
 JOIN users u ON u.username = s.username
@@ -415,14 +455,14 @@ WHERE s.token_hash = ?
 	var out SessionAuthView
 	var rememberInt, mustChangeInt int
 	var sCreated, sLastSeen, sExpires string
-	var statusStr, uCreated, uUpdated string
+	var statusStr, defaultWS, uCreated, uUpdated string
 	var uLastLogin sql.NullString
 	if err := row.Scan(
 		&out.Session.SessionID, &out.Session.TokenHash, &out.Session.Username,
 		&out.Session.UserAgent, &out.Session.IPAddr, &rememberInt,
 		&sCreated, &sLastSeen, &sExpires,
 		&out.User.Username, &out.User.DisplayName, &out.User.Email, &out.User.PasswordHash,
-		&statusStr, &mustChangeInt, &uLastLogin, &uCreated, &uUpdated,
+		&statusStr, &mustChangeInt, &defaultWS, &uLastLogin, &uCreated, &uUpdated,
 	); err != nil {
 		return SessionAuthView{}, err
 	}
@@ -432,6 +472,7 @@ WHERE s.token_hash = ?
 	out.Session.ExpiresAt = parseTime(sExpires)
 	out.User.Status = UserStatus(statusStr)
 	out.User.MustChangePassword = mustChangeInt != 0
+	out.User.DefaultWorkspace = string(NormalizeWorkspaceKindOrDefault(defaultWS))
 	out.User.CreatedAt = parseTime(uCreated)
 	out.User.UpdatedAt = parseTime(uUpdated)
 	out.User.LastLoginAt = parseNullTime(uLastLogin)

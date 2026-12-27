@@ -1,8 +1,20 @@
 import { GIB, MIB } from './format.js';
-import type { AdminInstanceView, ByteUnit, InstanceFilter, InstanceState } from './types';
+import type { AdminInstanceView, AgentType, ByteUnit, InstanceFilter, InstanceState } from './types';
 
 export const POLL_INTERVAL_MS = 5000;
 export const TENANT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+
+export function normalizeAgentType(agent?: string): AgentType {
+  return agent === 'pi' ? 'pi' : 'dsh';
+}
+
+export function instanceKey(tenantId: string, agent?: string): string {
+  return `${tenantId}:${normalizeAgentType(agent)}`;
+}
+
+export function agentBadgeLabel(agent?: string): string {
+  return normalizeAgentType(agent) === 'pi' ? 'Pi' : 'DSH';
+}
 
 export interface QuotaBarState {
   pct: number;
@@ -69,8 +81,10 @@ export function matchesInstanceFilter(
   if (filter === 'transitioning' && inst.state !== 'starting' && inst.state !== 'stopping') return false;
   const q = query.trim().toLowerCase();
   if (!q) return true;
+  const agent = normalizeAgentType(inst.agentType);
   return (
     inst.tenantId.toLowerCase().includes(q) ||
+    agent.includes(q) ||
     (inst.runtimeId ?? '').toLowerCase().includes(q) ||
     inst.nodeId.toLowerCase().includes(q) ||
     inst.driver.toLowerCase().includes(q)

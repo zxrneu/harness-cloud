@@ -1,0 +1,137 @@
+# Shared OCI image for dsh-cloud Pi Agent guest instances (Podman / Docker).
+# Preinstalls:
+#   - @earendil-works/pi-coding-agent (`pi` CLI)
+#   - @agegr/pi-web (`pi-web` browser UI on loopback :30141)
+#   - Official Pi Roam (`pi-roam` server + bundled Node 26 / esbuild / pi-env on loopback :8799)
+#   - dsh-cloud pi-guest-shim (:3080 gateway auth, /_dsh_cloud/status probe, lazy UI launcher, Roam SSO)
+#
+# Example build:
+#   podman build -f images/Containerfile.pi -t localhost/dsh-cloud-pi:latest .
+
+FROM node:24-bookworm-slim AS base
+
+ARG APT_MIRROR=mirrors.aliyun.com
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG PI_CODING_AGENT_VERSION=latest
+ARG PI_WEB_VERSION=latest
+ARG INSTALL_PI_ROAM=1
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+# System tools, build toolchain (needed by node-pty for @agegr/pi-web terminals),
+# CJK fonts, Office/PDF utilities, and Python runtime matching images/Containerfile.
+RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      bash \
+      bubblewrap \
+      build-essential \
+      bzip2 \
+      ca-certificates \
+      cmake \
+      curl \
+      dnsutils \
+      fd-find \
+      file \
+      fontconfig \
+      fonts-dejavu-core \
+      fonts-liberation \
+      fonts-noto-cjk \
+      git \
+      git-lfs \
+      gnupg \
+      htop \
+      iproute2 \
+      iputils-ping \
+      jq \
+      less \
+      libatomic1 \
+      lsof \
+      nano \
+      netcat-openbsd \
+      openssh-client \
+      patch \
+      pkg-config \
+      procps \
+      psmisc \
+      python3 \
+      python3-dev \
+      python3-venv \
+      ripgrep \
+      rsync \
+      sqlite3 \
+      tmux \
+      tree \
+      unzip \
+      vim \
+      wget \
+      xz-utils \
+      zip \
+      zstd \
+    && ln -sfn /usr/bin/fdfind /usr/local/bin/fd \
+    && git lfs install --system \
+    && fc-cache -f \
+    && rm -rf /var/lib/apt/lists/*
+
+# Python environment aligned with dsh-cloud-guest.
+RUN python3 -m venv /opt/dsh-python \
+    && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/dsh-python/bin/pip install --no-cache-dir --upgrade pip \
+    && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/dsh-python/bin/pip install --no-cache-dir \
+      numpy \
+      pandas \
+      uv \
+      requests \
+      httpx \
+      pyyaml \
+      pytest \
+    && printf 'export PATH="/opt/dsh-python/bin:${PATH}"\n' > /etc/profile.d/dsh-python.sh
+
+ENV PATH="/opt/dsh-python/bin:${PATH}"
+
+# Preinstall Pi Coding Agent CLI and @agegr/pi-web globally on Node 24.
+RUN npm install -g --registry="${NPM_REGISTRY}" \
+      "@earendil-works/pi-coding-agent@${PI_CODING_AGENT_VERSION}" \
+      "@agegr/pi-web@${PI_WEB_VERSION}" \
+    && npm cache clean --force
+
+# Unprivileged tenant user (uid 1000 matches rootless Podman --userns=keep-id:uid=1000,gid=1000).
+RUN userdel -r node 2>/dev/null || true \
+    && groupadd --gid 1000 dsh \
+    && useradd --uid 1000 --gid 1000 --home-dir /home/dsh --create-home --shell /bin/bash dsh \
+    && mkdir -p /opt/pi-roam /opt/dsh-cloud/pi-guest-shim /run/dsh-cloud /run/dsh-cloud-llm \
+    && chown -R 1000:1000 /home/dsh /opt/pi-roam /run/dsh-cloud /run/dsh-cloud-llm
+
+# Preinstall official Pi Roam standalone bundle (includes pinned Node 26, esbuild, and pi-env)
+# into /opt/pi-roam owned by 1000:1000 with non-group-writable permissions.
+RUN if [ "${INSTALL_PI_ROAM}" = "1" ]; then \
+      su -s /bin/bash dsh -c ' \
+        set -euo pipefail; \
+        export HOME=/opt/pi-roam; \
+        export XDG_DATA_HOME=/opt/pi-roam/share; \
+        export XDG_CONFIG_HOME=/opt/pi-roam/config; \
+        mkdir -p /opt/pi-roam/.local/bin /opt/pi-roam/share /opt/pi-roam/config; \
+        curl -fsSL https://pi.dev/roam/install.sh | sh -s -- --no-start </dev/null || \
+        curl -fsSL https://pi.dev/roam/install.sh | sh </dev/null; \
+      ' \
+      && if [ -x /opt/pi-roam/.local/bin/pi-roam ]; then \
+           ln -sfn /opt/pi-roam/.local/bin/pi-roam /usr/local/bin/pi-roam; \
+         fi \
+      && chmod -R go-w /opt/pi-roam; \
+    fi
+
+COPY pi-guest-shim /opt/dsh-cloud/pi-guest-shim
+COPY images/pi-entrypoint.sh /usr/local/bin/pi-cloud-entrypoint
+
+RUN chmod 0755 /usr/local/bin/pi-cloud-entrypoint /opt/dsh-cloud/pi-guest-shim/server.mjs /opt/dsh-cloud/pi-guest-shim/merge-models.mjs
+
+USER 1000:1000
+ENV HOME=/home/dsh \
+    PI_CODING_AGENT_DIR=/home/dsh/.pi/agent \
+    DSH_CLOUD_PI_SHIM_ROOT=/opt/dsh-cloud/pi-guest-shim
+
+EXPOSE 3080
+ENTRYPOINT ["/usr/local/bin/pi-cloud-entrypoint"]

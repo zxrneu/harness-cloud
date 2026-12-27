@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
 	"github.com/deepseek-ai/dsh-cloud/internal/webassets"
 )
 
@@ -143,10 +144,13 @@ func shouldAttemptShellInjection(r *http.Request, strippedPath string) bool {
 		return false
 	}
 	cleanPath := path.Clean("/" + strippedPath)
-	// Skip JSON/RPC API routes, internal probes, and obvious static asset paths.
+	// Skip JSON/RPC API routes, internal probes, Pi Roam ephemeral SSO bounce pages, and obvious static asset paths.
 	if strings.HasPrefix(cleanPath, "/api/") ||
 		cleanPath == "/_dsh_cloud" ||
 		strings.HasPrefix(cleanPath, "/_dsh_cloud/") ||
+		strings.HasPrefix(cleanPath, "/_next/") ||
+		strings.HasPrefix(cleanPath, "/_p4/") ||
+		strings.HasPrefix(cleanPath, "/_pi-roam/sign-in/") ||
 		strings.HasPrefix(cleanPath, "/assets/") ||
 		strings.HasPrefix(cleanPath, "/static/") {
 		return false
@@ -181,9 +185,14 @@ func (rr *rewindReader) stopRecording() {
 }
 
 // maybeInjectWorkspaceShell appends the deferred Shadow DOM workspace shell script to 200 OK HTML
-// documents without modifying upstream deepseek-harness code. Non-HTML, download, oversized, or
-// unsupported-encoding responses are passed through completely untouched.
+// documents for DSH workspaces without modifying upstream code.
 func maybeInjectWorkspaceShell(resp *http.Response, tenantID string) error {
+	return maybeInjectWorkspaceShellForWorkspace(resp, tenantID, store.WorkspaceDSH)
+}
+
+// maybeInjectWorkspaceShellForWorkspace appends the deferred Shadow DOM workspace shell script to 200 OK HTML
+// documents with tenant, workspace, and agent metadata attributes.
+func maybeInjectWorkspaceShellForWorkspace(resp *http.Response, tenantID string, ws store.WorkspaceKind) error {
 	if resp == nil || resp.StatusCode != http.StatusOK || resp.Body == nil {
 		return nil
 	}
@@ -266,6 +275,9 @@ func maybeInjectWorkspaceShell(resp *http.Response, tenantID string) error {
 	}
 	_ = resp.Body.Close()
 
+	ws = store.NormalizeWorkspaceKindOrDefault(string(ws))
+	agent := store.AgentForWorkspace(ws)
+
 	var out []byte
 	if bytes.Contains(buf, []byte(workspaceShellScriptID)) {
 		out = buf
@@ -276,12 +288,14 @@ func maybeInjectWorkspaceShell(resp *http.Response, tenantID string) error {
 			nonceAttr = fmt.Sprintf(` nonce="%s"`, html.EscapeString(scriptNonce))
 		}
 		tag := []byte(fmt.Sprintf(
-			`<script id="%s"%s src="%s?v=%s" data-tenant="%s" defer></script>`,
+			`<script id="%s"%s src="%s?v=%s" data-tenant="%s" data-workspace="%s" data-agent="%s" defer></script>`,
 			workspaceShellScriptID,
 			nonceAttr,
 			workspaceShellAssetPath,
 			workspaceShellVersion,
 			html.EscapeString(tenantID),
+			html.EscapeString(string(ws)),
+			html.EscapeString(string(agent)),
 		))
 		out = injectBeforeClosingTag(buf, tag)
 	}

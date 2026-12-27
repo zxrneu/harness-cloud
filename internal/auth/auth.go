@@ -46,7 +46,9 @@ type Principal struct {
 	TenantID           string
 	Subject            string
 	SessionID          string
+	DefaultWorkspace   store.WorkspaceKind
 	MustChangePassword bool
+	AuthViaCookie      bool
 	Expires            time.Time
 }
 
@@ -75,6 +77,8 @@ type Authenticator struct {
 
 	mu                 sync.RWMutex
 	allowSelfReg       bool
+	piEnabled          bool
+	defaultWorkspace   store.WorkspaceKind
 	sessionTTL         time.Duration
 	rememberSessionTTL time.Duration
 	oidcIssuer         string
@@ -97,6 +101,8 @@ type Options struct {
 	OIDCJWKSURL           string
 	SecureCookie          bool
 	AllowSelfRegistration bool
+	PiEnabled             bool
+	DefaultWorkspace      string
 	SessionTTL            time.Duration
 	RememberSessionTTL    time.Duration
 }
@@ -120,6 +126,10 @@ func New(opts Options) *Authenticator {
 	}
 	adminPass := strings.TrimSpace(opts.AdminPassword)
 	adminTokStr := strings.TrimSpace(opts.AdminToken)
+	defWS := store.NormalizeWorkspaceKindOrDefault(opts.DefaultWorkspace)
+	if !opts.PiEnabled && defWS != store.WorkspaceDSH {
+		defWS = store.WorkspaceDSH
+	}
 	return &Authenticator{
 		hmacSecret:         []byte(opts.SigningSecret),
 		store:              opts.Store,
@@ -132,6 +142,8 @@ func New(opts Options) *Authenticator {
 		hasAdminToken:      adminTokStr != "",
 		secureCookie:       opts.SecureCookie,
 		allowSelfReg:       opts.AllowSelfRegistration,
+		piEnabled:          opts.PiEnabled,
+		defaultWorkspace:   defWS,
 		sessionTTL:         ttl,
 		rememberSessionTTL: remTTL,
 		oidcIssuer:         strings.TrimSpace(opts.OIDCIssuer),
@@ -153,6 +165,35 @@ func (a *Authenticator) AllowSelfRegistration() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.allowSelfReg
+}
+
+// PiEnabled reports whether Pi Agent workspaces are currently advertised during registration/login.
+func (a *Authenticator) PiEnabled() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.piEnabled
+}
+
+// DefaultWorkspace returns the node-wide default workspace kind for new registrations.
+func (a *Authenticator) DefaultWorkspace() store.WorkspaceKind {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if !a.piEnabled && a.defaultWorkspace != store.WorkspaceDSH {
+		return store.WorkspaceDSH
+	}
+	return store.NormalizeWorkspaceKindOrDefault(string(a.defaultWorkspace))
+}
+
+// UpdateWorkspaceSettings hot-reloads Pi availability and default workspace preference.
+func (a *Authenticator) UpdateWorkspaceSettings(piEnabled bool, defaultWorkspace string) {
+	defWS := store.NormalizeWorkspaceKindOrDefault(defaultWorkspace)
+	if !piEnabled && defWS != store.WorkspaceDSH {
+		defWS = store.WorkspaceDSH
+	}
+	a.mu.Lock()
+	a.piEnabled = piEnabled
+	a.defaultWorkspace = defWS
+	a.mu.Unlock()
 }
 
 // SessionTTLs returns the active standard and "remember me" session durations.
@@ -433,7 +474,16 @@ func (a *Authenticator) AuthenticateRequest(r *http.Request) (Principal, error) 
 func (a *Authenticator) AuthenticateRequestAndRenew(w http.ResponseWriter, r *http.Request) (Principal, error) {
 	if authz := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authz), "bearer ") {
 		token := strings.TrimSpace(authz[len("bearer "):])
-		return a.VerifyToken(token)
+		if principal, err := a.VerifyToken(token); err == nil {
+			return principal, nil
+		} else {
+			// If a browser session cookie is also present (for example, Pi Roam sends its own
+			// Authorization: Bearer <roam-token> alongside dsh_cloud_session), fall back to
+			// authenticating the platform session cookie instead of rejecting the request.
+			if cookie, cErr := r.Cookie(SessionCookieName); cErr != nil || strings.TrimSpace(cookie.Value) == "" {
+				return Principal{}, err
+			}
+		}
 	}
 	cookie, err := r.Cookie(SessionCookieName)
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
@@ -441,7 +491,11 @@ func (a *Authenticator) AuthenticateRequestAndRenew(w http.ResponseWriter, r *ht
 	}
 	rawToken := strings.TrimSpace(cookie.Value)
 	if a.store == nil {
-		return a.VerifyToken(rawToken)
+		principal, vErr := a.VerifyToken(rawToken)
+		if vErr == nil {
+			principal.AuthViaCookie = true
+		}
+		return principal, vErr
 	}
 
 	tokenHash := HashSessionToken(rawToken)
@@ -487,7 +541,9 @@ func (a *Authenticator) AuthenticateRequestAndRenew(w http.ResponseWriter, r *ht
 		TenantID:           view.User.Username,
 		Subject:            view.User.Username,
 		SessionID:          view.Session.SessionID,
+		DefaultWorkspace:   store.NormalizeWorkspaceKindOrDefault(view.User.DefaultWorkspace),
 		MustChangePassword: view.User.MustChangePassword,
+		AuthViaCookie:      true,
 		Expires:            effExpires,
 	}, nil
 }

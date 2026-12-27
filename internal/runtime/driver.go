@@ -37,23 +37,27 @@ func DefaultNetworkPolicy(llmProxyPort int, outboundProxy string) NetworkPolicy 
 	}
 }
 
-// StartSpec describes all inputs required by a RuntimeDriver to launch one tenant's standard DSH instance.
+// StartSpec describes all inputs required by a RuntimeDriver to launch one tenant's DSH or Pi instance.
 type StartSpec struct {
-	TenantID          string
-	VolumePath        string // Host path mounted as /home/dsh (contains .dsh and workspaces)
-	PublicBaseURL     string // e.g. https://cloud.example.com/u/alice/
-	TrustedAuthority  string // e.g. cloud.example.com
-	GatewaySecret     string // Per-boot 256-bit base64url secret passed via ephemeral file
-	LLMVirtualToken   string // Per-boot dsh_vt_* token accepted only by the host LLM proxy
-	LLMProxyBaseURL   string // Internal LLM proxy URL reachable from inside the instance
-	LLMPatchFile      string // Optional host path of generated cloud-llm.patch.yml for admin-managed LLMs
-	Network           NetworkPolicy
-	ContainerImage    string // Optional runtime override for container-based drivers (defaults to driver config)
-	CubeTemplateID    string // Optional runtime override for CubeSandbox driver (defaults to driver config)
-	CPUMilli          int
-	MemoryBytes       int64
-	NodeMaxOldSpaceMB int // Optional Node.js --max-old-space-size in MiB for the guest `dsh web` process (0 = auto)
-	DiskQuotaBytes    int64
+	TenantID           string
+	AgentType          string // "dsh" (default) or "pi"
+	VolumePath         string // Host path mounted as /home/dsh (contains .dsh or .pi and workspaces)
+	PublicBaseURL      string // e.g. https://cloud.example.com/u/alice/
+	TrustedAuthority   string // e.g. cloud.example.com
+	GatewaySecret      string // Per-boot 256-bit base64url secret passed via ephemeral file
+	LLMVirtualToken    string // Per-boot dsh_vt_* token accepted only by the host LLM proxy
+	LLMProxyBaseURL    string // Internal LLM proxy URL reachable from inside the instance
+	LLMPatchFile       string // Optional host path of generated cloud-llm.patch.yml for DSH admin-managed LLMs
+	PiModelsFile       string // Optional host path of generated models.json for Pi admin-managed LLMs
+	DefaultLLMProvider string // Optional default managed provider ID for Pi first-run settings
+	DefaultLLMModel    string // Optional default managed model ID for Pi first-run settings
+	Network            NetworkPolicy
+	ContainerImage     string // Optional runtime override for container-based drivers (defaults to driver config)
+	CubeTemplateID     string // Optional runtime override for CubeSandbox driver (defaults to driver config)
+	CPUMilli           int
+	MemoryBytes        int64
+	NodeMaxOldSpaceMB  int // Optional Node.js --max-old-space-size in MiB for the guest process (0 = auto)
+	DiskQuotaBytes     int64
 }
 
 // ComputeNodeMaxOldSpaceMB converts a tenant memory limit and configured percentage (0 or 10..90)
@@ -93,6 +97,7 @@ type InstanceHandle struct {
 // ManagedInstance describes a container or MicroVM discovered during crash reconciliation.
 type ManagedInstance struct {
 	TenantID  string
+	AgentType string
 	RuntimeID string
 	Endpoint  string
 }
@@ -104,6 +109,21 @@ type RuntimeDriver interface {
 	Start(ctx context.Context, spec StartSpec) (*InstanceHandle, error)
 	Stop(ctx context.Context, tenantID string, runtimeID string, grace time.Duration) error
 	ListManaged(ctx context.Context) ([]ManagedInstance, error)
+}
+
+// AgentVolumeEnsurer is optionally implemented by RuntimeDrivers that support multiple agent
+// engines (such as "dsh" and "pi") with separate per-agent persistent home directories.
+type AgentVolumeEnsurer interface {
+	EnsureAgentVolume(ctx context.Context, tenantID string, agentType string, quotaBytes int64) (string, error)
+	SupportsAgent(agentType string) bool
+}
+
+// MultiAgentDriver is optionally implemented by RuntimeDrivers that support agent-scoped
+// container stop/secret cleanup and log inspection alongside AgentVolumeEnsurer.
+type MultiAgentDriver interface {
+	AgentVolumeEnsurer
+	StopForAgent(ctx context.Context, tenantID string, agentType string, runtimeID string, grace time.Duration) error
+	ReadLogsForAgent(ctx context.Context, tenantID string, agentType string, runtimeID string, tail int) (string, error)
 }
 
 // LogReader is an optional interface implemented by RuntimeDrivers that expose recent instance logs.

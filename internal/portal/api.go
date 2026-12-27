@@ -19,9 +19,10 @@ import (
 	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
 	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
 	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
-// Handler exposes authenticated per-tenant lifecycle controls and Desktop-compatible $DSH_HOME export/import.
+// Handler exposes authenticated per-tenant lifecycle controls and Desktop-compatible $DSH_HOME / Pi Home export/import.
 type Handler struct {
 	auth           *auth.Authenticator
 	manager        *orchestrator.Manager
@@ -43,7 +44,7 @@ func NewHandler(a *auth.Authenticator, m *orchestrator.Manager, maxImportBytes i
 	return h
 }
 
-// SetMaxImportBytes hot-updates the maximum allowed $DSH_HOME import archive size.
+// SetMaxImportBytes hot-updates the maximum allowed archive import size.
 func (h *Handler) SetMaxImportBytes(limit int64) {
 	if limit > 0 {
 		h.maxImportBytes.Store(limit)
@@ -60,6 +61,14 @@ func (h *Handler) importLimit() int64 {
 		return v
 	}
 	return runtime.DefaultMaxUncompressedBytes
+}
+
+func parseAgentQuery(r *http.Request) (store.AgentType, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("agent"))
+	if raw == "" {
+		return store.AgentDSH, nil
+	}
+	return store.NormalizeAgentType(raw)
 }
 
 type authOpts struct {
@@ -128,8 +137,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /cloud-api/v1/me/disk-usage", h.withUser(authOpts{}, h.handleDiskUsage))
 	mux.HandleFunc("GET /cloud-api/v1/me/logs", h.withUser(authOpts{blockMustChangePassword: true}, h.handleLogs))
 
-	// Workspace lifecycle & $DSH_HOME backup/restore (sliding renewal + CSRF + blocked until password changed).
-	// GET /cloud-api/v1/me/dsh-home/export enforces CSRF even on GET because it quiesces/stops the tenant instance;
+	// Workspace lifecycle & $DSH_HOME / Pi Home backup/restore (sliding renewal + CSRF + blocked until password changed).
+	// GET export enforces CSRF even on GET because it quiesces/stops the tenant instance;
 	// HEAD is explicitly rejected with 405 so Go 1.23 GET->HEAD matching cannot trigger a quiesce.
 	mux.HandleFunc("POST /cloud-api/v1/me/start", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleStart))
 	mux.HandleFunc("POST /cloud-api/v1/me/stop", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleStop))
@@ -137,15 +146,22 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /cloud-api/v1/me/dsh-home/export", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleExportHome))
 	mux.HandleFunc("HEAD /cloud-api/v1/me/dsh-home/export", methodNotAllowed(http.MethodGet))
 	mux.HandleFunc("POST /cloud-api/v1/me/dsh-home/import", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleImportHome))
+	mux.HandleFunc("GET /cloud-api/v1/me/pi-home/export", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleExportPiHome))
+	mux.HandleFunc("HEAD /cloud-api/v1/me/pi-home/export", methodNotAllowed(http.MethodGet))
+	mux.HandleFunc("POST /cloud-api/v1/me/pi-home/import", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleImportPiHome))
 }
 
 type meStatusView struct {
 	orchestrator.TenantStatus
-	AllowUserLogs bool `json:"allowUserLogs"`
+	AllowUserLogs    bool                                `json:"allowUserLogs"`
+	PiEnabled        bool                                `json:"piEnabled"`
+	DefaultWorkspace store.WorkspaceKind                 `json:"defaultWorkspace"`
+	Workspaces       map[string]store.InstanceState      `json:"workspaces,omitempty"`
 }
 
 type meDiskUsageView struct {
 	TenantID   string    `json:"tenantId"`
+	AgentType  string    `json:"agentType,omitempty"`
 	UsedBytes  int64     `json:"usedBytes"`
 	FileCount  int       `json:"fileCount"`
 	QuotaBytes int64     `json:"quotaBytes"`
@@ -154,25 +170,71 @@ type meDiskUsageView struct {
 }
 
 func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
-	status, err := h.manager.Status(r.Context(), principal.TenantID)
+	agent, err := parseAgentQuery(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	piAvail := h.manager.PiAvailable()
+	if agent == store.AgentPi && !piAvail {
+		http.Error(w, "pi agent is unavailable on this node", http.StatusServiceUnavailable)
+		return
+	}
+	status, err := h.manager.StatusForAgent(r.Context(), principal.TenantID, agent)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	status.MaxImportArchiveBytes = h.importLimit()
+	defWS := principal.DefaultWorkspace
+	if defWS == "" {
+		defWS = store.NormalizeWorkspaceKindOrDefault(h.manager.ConfigSnapshot().DefaultWorkspace)
+	}
+	if !piAvail && defWS != store.WorkspaceDSH {
+		defWS = store.WorkspaceDSH
+	}
+	workspaces := map[string]store.InstanceState{
+		string(store.AgentDSH): store.StateStopped,
+	}
+	if agent == store.AgentDSH {
+		workspaces[string(store.AgentDSH)] = status.State
+	} else if _, running := h.manager.GetRunningForAgent(principal.TenantID, store.AgentDSH); running {
+		workspaces[string(store.AgentDSH)] = store.StateRunning
+	}
+	if piAvail {
+		if agent == store.AgentPi {
+			workspaces[string(store.AgentPi)] = status.State
+		} else if _, running := h.manager.GetRunningForAgent(principal.TenantID, store.AgentPi); running {
+			workspaces[string(store.AgentPi)] = store.StateRunning
+		} else {
+			workspaces[string(store.AgentPi)] = store.StateStopped
+		}
+	}
 	httputil.WriteJSON(w, http.StatusOK, meStatusView{
-		TenantStatus:  status,
-		AllowUserLogs: h.allowUserLogs.Load(),
+		TenantStatus:     status,
+		AllowUserLogs:    h.allowUserLogs.Load(),
+		PiEnabled:        piAvail,
+		DefaultWorkspace: defWS,
+		Workspaces:       workspaces,
 	})
 }
 
 func (h *Handler) handleDiskUsage(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
-	// Ensure the tenant row exists without triggering an unnecessary live guest HTTP probe.
-	if _, err := h.manager.EnsureTenantRecord(r.Context(), principal.TenantID); err != nil {
+	agent, err := parseAgentQuery(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if agent == store.AgentPi && !h.manager.PiAvailable() {
+		http.Error(w, "pi agent is unavailable on this node", http.StatusServiceUnavailable)
+		return
+	}
+	// Ensure the tenant and agent instance row exist without triggering an unnecessary live guest HTTP probe.
+	if _, err := h.manager.EnsureTenantRecordForAgent(r.Context(), principal.TenantID, agent); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	usage, err := h.manager.ComputeDiskUsage(r.Context(), principal.TenantID)
+	usage, err := h.manager.ComputeDiskUsageForAgent(r.Context(), principal.TenantID, string(agent))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			http.Error(w, "tenant workspace not initialized", http.StatusNotFound)
@@ -183,6 +245,7 @@ func (h *Handler) handleDiskUsage(w http.ResponseWriter, r *http.Request, princi
 	}
 	httputil.WriteJSON(w, http.StatusOK, meDiskUsageView{
 		TenantID:   usage.TenantID,
+		AgentType:  usage.AgentType,
 		UsedBytes:  usage.UsedBytes,
 		FileCount:  usage.FileCount,
 		QuotaBytes: usage.QuotaBytes,
@@ -199,6 +262,15 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request, principal a
 		})
 		return
 	}
+	agent, err := parseAgentQuery(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if agent == store.AgentPi && !h.manager.PiAvailable() {
+		http.Error(w, "pi agent is unavailable on this node", http.StatusServiceUnavailable)
+		return
+	}
 	tail := 200
 	if rawTail := strings.TrimSpace(r.URL.Query().Get("tail")); rawTail != "" {
 		parsed, parseErr := strconv.Atoi(rawTail)
@@ -209,11 +281,11 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request, principal a
 		tail = parsed
 	}
 	// Ensure tenant exists cleanly before reading logs without triggering an extra guest probe.
-	if _, err := h.manager.EnsureTenantRecord(r.Context(), principal.TenantID); err != nil {
+	if _, err := h.manager.EnsureTenantRecordForAgent(r.Context(), principal.TenantID, agent); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	logs, err := h.manager.ReadInstanceLogs(r.Context(), principal.TenantID, tail)
+	logs, err := h.manager.ReadInstanceLogsForAgent(r.Context(), principal.TenantID, agent, tail)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			http.Error(w, "tenant workspace not initialized", http.StatusNotFound)
@@ -228,17 +300,27 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request, principal a
 }
 
 func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
-	if _, err := h.manager.EnsureRunning(r.Context(), principal.TenantID); err != nil {
+	agent, err := parseAgentQuery(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if _, err := h.manager.EnsureRunningForAgent(r.Context(), principal.TenantID, agent); err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	status, _ := h.manager.Status(r.Context(), principal.TenantID)
+	status, _ := h.manager.StatusForAgent(r.Context(), principal.TenantID, agent)
 	httputil.WriteJSON(w, http.StatusOK, status)
 }
 
 func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	agent, err := parseAgentQuery(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	force := r.URL.Query().Get("force") == "1"
-	if err := h.manager.StopInstance(r.Context(), principal.TenantID, force); err != nil {
+	if err := h.manager.StopInstanceForAgent(r.Context(), principal.TenantID, agent, force); err != nil {
 		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
@@ -246,13 +328,18 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request, principal a
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	status, _ := h.manager.Status(r.Context(), principal.TenantID)
+	status, _ := h.manager.StatusForAgent(r.Context(), principal.TenantID, agent)
 	httputil.WriteJSON(w, http.StatusOK, status)
 }
 
 func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	agent, err := parseAgentQuery(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	force := r.URL.Query().Get("force") == "1"
-	if err := h.manager.StopInstance(r.Context(), principal.TenantID, force); err != nil {
+	if err := h.manager.StopInstanceForAgent(r.Context(), principal.TenantID, agent, force); err != nil {
 		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
@@ -260,11 +347,11 @@ func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request, principa
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if _, err := h.manager.EnsureRunning(r.Context(), principal.TenantID); err != nil {
+	if _, err := h.manager.EnsureRunningForAgent(r.Context(), principal.TenantID, agent); err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	status, _ := h.manager.Status(r.Context(), principal.TenantID)
+	status, _ := h.manager.StatusForAgent(r.Context(), principal.TenantID, agent)
 	httputil.WriteJSON(w, http.StatusOK, status)
 }
 
@@ -289,33 +376,58 @@ func (lw *lazyArchiveWriter) Write(p []byte) (int, error) {
 	return lw.w.Write(p)
 }
 
-// handleExportHome stops the tenant instance cleanly and streams a Desktop-compatible .dsh tar.gz archive.
+// handleExportHome stops the tenant instance cleanly and streams a Desktop-compatible .dsh (or .pi when ?agent=pi) tar.gz archive.
 func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	agent, err := parseAgentQuery(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	h.exportAgentHome(w, r, principal, agent)
+}
+
+func (h *Handler) handleExportPiHome(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	h.exportAgentHome(w, r, principal, store.AgentPi)
+}
+
+func (h *Handler) exportAgentHome(w http.ResponseWriter, r *http.Request, principal auth.Principal, agent store.AgentType) {
+	if agent == store.AgentPi && !h.manager.PiAvailable() {
+		http.Error(w, "pi agent is unavailable on this node", http.StatusServiceUnavailable)
+		return
+	}
 	force := r.URL.Query().Get("force") == "1"
+	dotDir := ".dsh"
+	filenamePrefix := "dsh-home-"
+	if agent == store.AgentPi {
+		dotDir = ".pi"
+		filenamePrefix = "pi-home-"
+	}
 	lw := &lazyArchiveWriter{
 		w:        w,
-		filename: "dsh-home-" + principal.TenantID + ".tar.gz",
+		filename: filenamePrefix + principal.TenantID + ".tar.gz",
 	}
-	err := h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
-		if archiver, ok := h.manager.Driver().(runtime.HomeArchiver); ok {
-			return archiver.ExportDshHome(r.Context(), principal.TenantID, lw)
+	err := h.manager.WithQuiescedTenantForAgent(r.Context(), principal.TenantID, agent, force, func(volumePath string) error {
+		if agent == store.AgentDSH {
+			if archiver, ok := h.manager.Driver().(runtime.HomeArchiver); ok {
+				return archiver.ExportDshHome(r.Context(), principal.TenantID, lw)
+			}
 		}
-		dshHome := filepath.Join(volumePath, ".dsh")
-		if fi, statErr := os.Lstat(dshHome); statErr == nil {
+		targetHome := filepath.Join(volumePath, dotDir)
+		if fi, statErr := os.Lstat(targetHome); statErr == nil {
 			if fi.Mode()&os.ModeSymlink != 0 {
-				return errors.New("refusing to export symlinked .dsh directory")
+				return fmt.Errorf("refusing to export symlinked %s directory", dotDir)
 			}
 			if !fi.IsDir() {
-				return errors.New(".dsh path is not a directory")
+				return fmt.Errorf("%s path is not a directory", dotDir)
 			}
 		} else if errors.Is(statErr, os.ErrNotExist) {
-			if err := os.MkdirAll(dshHome, 0o700); err != nil {
+			if err := os.MkdirAll(targetHome, 0o700); err != nil {
 				return err
 			}
 		} else {
 			return statErr
 		}
-		return archiveDshHome(dshHome, lw)
+		return archiveDshHome(targetHome, lw)
 	})
 	if err != nil && !lw.wrote {
 		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
@@ -330,17 +442,40 @@ func (h *Handler) handleExportHome(w http.ResponseWriter, r *http.Request, princ
 	}
 }
 
-// handleImportHome stops the tenant instance, validates a Desktop ~/.dsh tar.gz archive, and swaps it atomically.
+// handleImportHome stops the tenant instance, validates a Desktop ~/.dsh (or ~/.pi when ?agent=pi) tar.gz archive, and swaps it atomically.
 func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	agent, err := parseAgentQuery(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	h.importAgentHome(w, r, principal, agent)
+}
+
+func (h *Handler) handleImportPiHome(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	h.importAgentHome(w, r, principal, store.AgentPi)
+}
+
+func (h *Handler) importAgentHome(w http.ResponseWriter, r *http.Request, principal auth.Principal, agent store.AgentType) {
+	if agent == store.AgentPi && !h.manager.PiAvailable() {
+		http.Error(w, "pi agent is unavailable on this node", http.StatusServiceUnavailable)
+		return
+	}
 	force := r.URL.Query().Get("force") == "1"
 	limit := h.importLimit()
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dotDir := ".dsh"
+	if agent == store.AgentPi {
+		dotDir = ".pi"
+	}
 
-	err := h.manager.WithQuiescedTenant(r.Context(), principal.TenantID, force, func(volumePath string) error {
-		if archiver, ok := h.manager.Driver().(runtime.HomeArchiver); ok {
-			return archiver.ImportDshHome(r.Context(), principal.TenantID, r.Body, limit)
+	err := h.manager.WithQuiescedTenantForAgent(r.Context(), principal.TenantID, agent, force, func(volumePath string) error {
+		if agent == store.AgentDSH {
+			if archiver, ok := h.manager.Driver().(runtime.HomeArchiver); ok {
+				return archiver.ImportDshHome(r.Context(), principal.TenantID, r.Body, limit)
+			}
 		}
-		return replaceDshHomeFromTarGz(volumePath, r.Body, limit)
+		return replaceAgentHomeFromTarGz(volumePath, dotDir, r.Body, limit)
 	})
 	if err != nil {
 		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
@@ -360,23 +495,27 @@ func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request, princ
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		slog.Default().Error("portal: import $DSH_HOME archive failed", "tenant", principal.TenantID, "error", err)
-		http.Error(w, "failed to import $DSH_HOME archive", http.StatusInternalServerError)
+		slog.Default().Error("portal: import agent home archive failed", "tenant", principal.TenantID, "agent", agent, "error", err)
+		http.Error(w, fmt.Sprintf("failed to import %s archive", dotDir), http.StatusInternalServerError)
 		return
 	}
-	httputil.WriteJSON(w, http.StatusOK, map[string]any{"imported": true, "tenantId": principal.TenantID})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"imported": true, "tenantId": principal.TenantID, "agentType": agent})
 }
 
 func archiveDshHome(dshHome string, dst io.Writer) error {
 	return runtime.ArchiveDir(dshHome, dst, func(slashRel string, _ os.FileInfo) bool {
-		// Exclude rebuildable cache and platform-specific node_modules from portable $DSH_HOME archives.
+		// Exclude rebuildable cache and platform-specific node_modules from portable home archives.
 		return slashRel == "cache" || strings.HasPrefix(slashRel, "cache/") ||
 			strings.Contains("/"+slashRel+"/", "/node_modules/")
 	})
 }
 
 func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBytes int64) error {
-	stageDir, err := os.MkdirTemp(volumePath, ".dsh-import-*")
+	return replaceAgentHomeFromTarGz(volumePath, ".dsh", src, maxUncompressedBytes)
+}
+
+func replaceAgentHomeFromTarGz(volumePath, dotDir string, src io.Reader, maxUncompressedBytes int64) error {
+	stageDir, err := os.MkdirTemp(volumePath, dotDir+"-import-*")
 	if err != nil {
 		return err
 	}
@@ -390,25 +529,28 @@ func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBy
 	if err := runtime.ExtractTarGz(stageDir, src, maxUncompressedBytes); err != nil {
 		return err
 	}
+	if dotDir == ".pi" {
+		_ = os.MkdirAll(filepath.Join(stageDir, "agent"), 0o700)
+	}
 	if os.Getuid() == 0 {
 		matchVolumeOwnershipNoFollow(volumePath, stageDir)
 	}
 
-	liveDir := filepath.Join(volumePath, ".dsh")
-	backupDir := filepath.Join(volumePath, fmt.Sprintf(".dsh.bak.%d", time.Now().UTC().UnixNano()))
+	liveDir := filepath.Join(volumePath, dotDir)
+	backupDir := filepath.Join(volumePath, fmt.Sprintf("%s.bak.%d", dotDir, time.Now().UTC().UnixNano()))
 	hadBackup := false
 	if _, err := os.Lstat(liveDir); err == nil {
 		if err := os.Rename(liveDir, backupDir); err != nil {
-			return fmt.Errorf("backup existing .dsh: %w", err)
+			return fmt.Errorf("backup existing %s: %w", dotDir, err)
 		}
 		hadBackup = true
 	}
 	if err := os.Rename(stageDir, liveDir); err != nil {
-		// Best-effort rollback of previous .dsh on swap failure.
+		// Best-effort rollback of previous directory on swap failure.
 		if hadBackup {
 			_ = os.Rename(backupDir, liveDir)
 		}
-		return fmt.Errorf("activate imported .dsh: %w", err)
+		return fmt.Errorf("activate imported %s: %w", dotDir, err)
 	}
 	success = true
 	if hadBackup {

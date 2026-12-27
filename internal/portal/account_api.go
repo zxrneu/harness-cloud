@@ -10,17 +10,41 @@ import (
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
 	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
 type profileView struct {
-	Username           string     `json:"username"`
-	TenantID           string     `json:"tenantId"`
-	DisplayName        string     `json:"displayName"`
-	Email              string     `json:"email"`
-	MustChangePassword bool       `json:"mustChangePassword"`
-	LastLoginAt        *time.Time `json:"lastLoginAt,omitempty"`
-	CreatedAt          time.Time  `json:"createdAt"`
-	WorkspaceURL       string     `json:"workspaceUrl"`
+	Username           string              `json:"username"`
+	TenantID           string              `json:"tenantId"`
+	DisplayName        string              `json:"displayName"`
+	Email              string              `json:"email"`
+	DefaultWorkspace   store.WorkspaceKind `json:"defaultWorkspace"`
+	PiEnabled          bool                `json:"piEnabled"`
+	MustChangePassword bool                `json:"mustChangePassword"`
+	LastLoginAt        *time.Time          `json:"lastLoginAt,omitempty"`
+	CreatedAt          time.Time           `json:"createdAt"`
+	WorkspaceURL       string              `json:"workspaceUrl"`
+}
+
+func (h *Handler) buildProfileView(user store.UserRecord) profileView {
+	piAvail := h.manager != nil && h.manager.PiAvailable()
+	defWS := store.NormalizeWorkspaceKindOrDefault(user.DefaultWorkspace)
+	wsURL := "/u/" + user.Username + "/"
+	if defWS != store.WorkspaceDSH && piAvail {
+		wsURL = "/w/" + string(defWS)
+	}
+	return profileView{
+		Username:           user.Username,
+		TenantID:           user.Username,
+		DisplayName:        user.DisplayName,
+		Email:              user.Email,
+		DefaultWorkspace:   defWS,
+		PiEnabled:          piAvail,
+		MustChangePassword: user.MustChangePassword,
+		LastLoginAt:        user.LastLoginAt,
+		CreatedAt:          user.CreatedAt,
+		WorkspaceURL:       wsURL,
+	}
 }
 
 type sessionView struct {
@@ -59,16 +83,7 @@ func (h *Handler) handleGetProfile(w http.ResponseWriter, r *http.Request, princ
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
-		"profile": profileView{
-			Username:           user.Username,
-			TenantID:           user.Username,
-			DisplayName:        user.DisplayName,
-			Email:              user.Email,
-			MustChangePassword: user.MustChangePassword,
-			LastLoginAt:        user.LastLoginAt,
-			CreatedAt:          user.CreatedAt,
-			WorkspaceURL:       "/u/" + user.Username + "/",
-		},
+		"profile": h.buildProfileView(user),
 	})
 }
 
@@ -79,8 +94,9 @@ func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request, pr
 		return
 	}
 	var req struct {
-		DisplayName string `json:"displayName"`
-		Email       string `json:"email"`
+		DisplayName      string  `json:"displayName"`
+		Email            string  `json:"email"`
+		DefaultWorkspace *string `json:"defaultWorkspace,omitempty"`
 	}
 	if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
 		http.Error(w, "invalid json payload", http.StatusBadRequest)
@@ -96,6 +112,19 @@ func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request, pr
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	var nextWS *store.WorkspaceKind
+	if req.DefaultWorkspace != nil && strings.TrimSpace(*req.DefaultWorkspace) != "" {
+		ws, err := store.NormalizeWorkspaceKind(*req.DefaultWorkspace)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if ws != store.WorkspaceDSH && (h.manager == nil || !h.manager.PiAvailable()) {
+			http.Error(w, "pi agent is unavailable on this node", http.StatusBadRequest)
+			return
+		}
+		nextWS = &ws
+	}
 	updated, err := st.UpdateUserProfile(r.Context(), principal.TenantID, displayName, email)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -105,17 +134,15 @@ func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request, pr
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if nextWS != nil {
+		updated, err = st.UpdateUserDefaultWorkspace(r.Context(), principal.TenantID, string(*nextWS))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
-		"profile": profileView{
-			Username:           updated.Username,
-			TenantID:           updated.Username,
-			DisplayName:        updated.DisplayName,
-			Email:              updated.Email,
-			MustChangePassword: updated.MustChangePassword,
-			LastLoginAt:        updated.LastLoginAt,
-			CreatedAt:          updated.CreatedAt,
-			WorkspaceURL:       "/u/" + updated.Username + "/",
-		},
+		"profile": h.buildProfileView(updated),
 	})
 }
 

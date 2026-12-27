@@ -40,6 +40,9 @@ function makeDynamicConfig(overrides = {}) {
     maxImportArchiveBytes: 512 * MIB,
     outboundHttpProxy: '',
     containerImage: 'localhost/dsh-cloud-guest:latest',
+    piEnabled: true,
+    piContainerImage: 'localhost/dsh-cloud-pi:latest',
+    defaultWorkspace: 'dsh',
     cubeSandboxTemplateId: '',
     llmProxyContainerHost: 'host.containers.internal',
     allowSelfRegistration: false,
@@ -71,14 +74,14 @@ function makeConfigResponse(overrides = {}) {
 }
 
 describe('CONFIG_FIELDS catalog integrity', () => {
-  it('contains exactly 27 unique fields across 4 groups with 11 essential fields', () => {
-    assert.equal(CONFIG_FIELDS.length, 27);
-    assert.equal(Object.keys(FIELD_BY_KEY).length, 27);
+  it('contains exactly 30 unique fields across 4 groups with 12 essential fields', () => {
+    assert.equal(CONFIG_FIELDS.length, 30);
+    assert.equal(Object.keys(FIELD_BY_KEY).length, 30);
     assert.deepEqual(CONFIG_GROUPS, ['lifecycle', 'quotas', 'network', 'auth']);
 
     const byGroup = CONFIG_GROUPS.map((g) => CONFIG_FIELDS.filter((f) => f.group === g).length);
-    assert.deepEqual(byGroup, [7, 7, 4, 9]);
-    assert.equal(CONFIG_FIELDS.filter((f) => f.essential).length, 11);
+    assert.deepEqual(byGroup, [7, 7, 6, 10]);
+    assert.equal(CONFIG_FIELDS.filter((f) => f.essential).length, 12);
 
     for (const f of CONFIG_FIELDS) {
       assert.ok(EFFECT_META[f.effect], `missing EFFECT_META for ${f.key}`);

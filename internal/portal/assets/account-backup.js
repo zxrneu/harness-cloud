@@ -1,4 +1,4 @@
-// $DSH_HOME archive export & drag-drop import workflow for /account.
+// $DSH_HOME / Pi Home archive export & drag-drop import workflow for /account.
 // Wired by account.js via globalThis.DshAccountBackup.initBackupSection(ctx).
 (function () {
   'use strict';
@@ -11,19 +11,47 @@
       showMsg,
       askConfirm,
       getMaxImportArchiveBytes,
+      getAgent,
       loadStatus,
       loadDiskUsage,
     } = ctx;
 
     let selectedFile = null;
 
-    async function exportDshHome(force) {
+    function activeAgent() {
+      return typeof getAgent === 'function' && getAgent() === 'pi' ? 'pi' : 'dsh';
+    }
+
+    function metaForAgent(agent) {
+      if (agent === 'pi') {
+        return {
+          title: 'Pi Home (~/.pi)',
+          dir: '.pi',
+          exportUrl: '/cloud-api/v1/me/pi-home/export',
+          importUrl: '/cloud-api/v1/me/pi-home/import',
+          filename: `pi-home-${username}.tar.gz`,
+          launchUrl: '/w/pi-web',
+        };
+      }
+      return {
+        title: '$DSH_HOME (~/.dsh)',
+        dir: '.dsh',
+        exportUrl: '/cloud-api/v1/me/dsh-home/export',
+        importUrl: '/cloud-api/v1/me/dsh-home/import',
+        filename: `dsh-home-${username}.tar.gz`,
+        launchUrl: '/u/' + encodeURIComponent(username) + '/',
+      };
+    }
+
+    async function exportAgentHome(force) {
+      const agent = activeAgent();
+      const meta = metaForAgent(agent);
       const btn = byId('btn-export-home');
       btn.disabled = true;
       btn.textContent = '正在打包导出…';
       byId('backup-msg').hidden = true;
       try {
-        const url = '/cloud-api/v1/me/dsh-home/export' + (force ? '?force=1' : '');
+        const url = meta.exportUrl + (force ? '?force=1' : '');
         const res = await fetch(url, { credentials: 'same-origin' });
         if (res.status === 409 && !force) {
           const msg = (await res.text()).trim();
@@ -33,11 +61,11 @@
           }
           const ok = await askConfirm(
             '导出备份需先停止活跃任务',
-            '导出 $DSH_HOME 时需要静默停止运行中的工作区以确保数据库一致性。当前检测到活跃任务，是否强制停止并继续导出？',
+            `导出 ${meta.title} 时需要静默停止运行中的工作区以确保数据一致性。当前检测到活跃任务，是否强制停止并继续导出？`,
             '强制停止并导出',
             true
           );
-          if (ok) return exportDshHome(true);
+          if (ok) return exportAgentHome(true);
           return;
         }
         if (!res.ok) {
@@ -45,7 +73,7 @@
           return;
         }
         const blob = await res.blob();
-        Common.downloadBlob(`dsh-home-${username}.tar.gz`, blob, 1500);
+        Common.downloadBlob(meta.filename, blob, 1500);
         showMsg(byId('backup-msg'), 'ok', `备份归档已生成并开始下载（${Common.formatBytes(blob.size)}）。`);
         loadStatus();
       } catch (e) {
@@ -67,7 +95,7 @@
       }
       const lower = (file.name || '').toLowerCase();
       if (!lower.endsWith('.tar.gz') && !lower.endsWith('.tgz')) {
-        showMsg(byId('backup-msg'), 'err', '仅支持 .tar.gz 或 .tgz 格式的 $DSH_HOME 备份归档。');
+        showMsg(byId('backup-msg'), 'err', '仅支持 .tar.gz 或 .tgz 格式的工作区备份归档。');
         return;
       }
       const limit = getMaxImportArchiveBytes();
@@ -80,7 +108,8 @@
       byId('selected-file-chip').hidden = false;
     }
 
-    function uploadImportArchive(file, force) {
+    function uploadImportArchive(file, agent, force) {
+      const meta = metaForAgent(agent);
       return new Promise((resolve) => {
         const wrap = byId('upload-progress-wrap');
         const bar = byId('upload-progress-bar');
@@ -93,7 +122,7 @@
         lbl.textContent = '正在上传归档…';
 
         const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/cloud-api/v1/me/dsh-home/import' + (force ? '?force=1' : ''));
+        xhr.open('POST', meta.importUrl + (force ? '?force=1' : ''));
         xhr.withCredentials = true;
         xhr.setRequestHeader('Content-Type', 'application/gzip');
 
@@ -112,10 +141,12 @@
 
     async function handleImportFlow(force) {
       if (!selectedFile) return;
+      const agent = activeAgent();
+      const meta = metaForAgent(agent);
       if (!force) {
         const confirmed = await askConfirm(
-          '确认覆盖当前云端 $DSH_HOME 数据？',
-          `即将导入「${selectedFile.name}」（${Common.formatBytes(selectedFile.size)}）。该操作会先停止工作区并原子替换当前 .dsh 目录中的配置与对话历史。强烈建议先点击上方「一键导出备份」保留副本。`,
+          `确认覆盖当前云端 ${meta.title} 数据？`,
+          `即将导入「${selectedFile.name}」（${Common.formatBytes(selectedFile.size)}）。该操作会先停止工作区并原子替换当前 ${meta.dir} 目录中的配置与对话历史。强烈建议先点击上方「一键导出备份」保留副本。`,
           '我已备份，开始导入',
           true
         );
@@ -128,7 +159,7 @@
       byId('import-success-panel').hidden = true;
 
       try {
-        const res = await uploadImportArchive(selectedFile, force);
+        const res = await uploadImportArchive(selectedFile, agent, force);
         if (res.status === 409 && !force) {
           const txt = (res.text || '').trim();
           if (txt.includes('维护操作')) {
@@ -166,7 +197,7 @@
       }
     }
 
-    byId('btn-export-home').addEventListener('click', () => exportDshHome(false));
+    byId('btn-export-home').addEventListener('click', () => exportAgentHome(false));
     const dropzone = byId('import-dropzone');
     const fileInput = byId('import-file-input');
     dropzone.addEventListener('click', () => fileInput.click());
@@ -194,13 +225,15 @@
     byId('btn-clear-file').addEventListener('click', () => setSelectedFile(null));
     byId('btn-start-import').addEventListener('click', () => handleImportFlow(false));
     byId('btn-post-import-launch').addEventListener('click', async () => {
+      const agent = activeAgent();
+      const meta = metaForAgent(agent);
       const btn = byId('btn-post-import-launch');
       btn.disabled = true;
       btn.textContent = '正在启动工作区…';
       try {
-        const r = await fetch('/cloud-api/v1/me/start', { method: 'POST', credentials: 'same-origin' });
+        const r = await fetch('/cloud-api/v1/me/start?agent=' + encodeURIComponent(agent), { method: 'POST', credentials: 'same-origin' });
         if (r.ok) {
-          window.location.href = '/u/' + encodeURIComponent(username) + '/';
+          window.location.href = meta.launchUrl;
           return;
         }
         showMsg(byId('backup-msg'), 'err', (await r.text()).trim() || '启动失败');

@@ -197,8 +197,28 @@ export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     label: 'Podman Guest 镜像',
     env: 'DSH_CLOUD_IMAGE',
     effect: 'nextboot',
-    desc: 'Podman 驱动拉起实例使用的 OCI 镜像',
+    desc: 'Podman 驱动拉起 DSH 实例使用的 OCI 镜像',
     placeholder: 'localhost/dsh-cloud-guest:latest',
+  },
+  {
+    key: 'piEnabled',
+    group: 'network',
+    essential: true,
+    type: 'bool',
+    label: '启用 Pi Agent 工作区',
+    env: 'DSH_CLOUD_PI_ENABLED',
+    effect: 'immediate',
+    desc: '在 Podman/Docker 驱动下开放 Pi Web 与 Pi Roam 工作区入口与容器编排',
+  },
+  {
+    key: 'piContainerImage',
+    group: 'network',
+    type: 'text_required',
+    label: 'Pi Agent 容器镜像',
+    env: 'DSH_CLOUD_PI_IMAGE',
+    effect: 'nextboot',
+    desc: 'Podman 驱动拉起 Pi Agent（预装 pi-web 与 Pi Roam）使用的 OCI 镜像',
+    placeholder: 'localhost/dsh-cloud-pi:latest',
   },
   {
     key: 'cubeSandboxTemplateId',
@@ -233,6 +253,20 @@ export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     desc: '允许新用户通过 /auth/register 自助注册账号并立即登录',
   },
   {
+    key: 'defaultWorkspace',
+    group: 'auth',
+    type: 'select',
+    label: '新用户默认工作区',
+    env: 'DSH_CLOUD_DEFAULT_WORKSPACE',
+    effect: 'newtenant',
+    desc: '新注册用户默认进入的工作区类型（启用 Pi Agent 时可选 Pi Web 或 Pi Roam）',
+    options: [
+      { value: 'dsh', label: 'DeepSeek Harness (dsh)' },
+      { value: 'pi-web', label: 'Pi Agent · Pi Web (pi-web)' },
+      { value: 'pi-roam', label: 'Pi Agent · Pi Roam (pi-roam)' },
+    ],
+  },
+  {
     key: 'workspaceShellEnabled',
     group: 'auth',
     essential: true,
@@ -240,7 +274,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     label: '工作区云控浮层',
     env: 'DSH_CLOUD_WORKSPACE_SHELL_ENABLED',
     effect: 'immediate',
-    desc: '在 /u/<tenant>/ 页面无侵入注入悬浮云控胶囊、休眠一键唤醒与配额提醒抽屉',
+    desc: '在工作区页面无侵入注入悬浮云控胶囊、休眠一键唤醒与工作区切换抽屉',
   },
   {
     key: 'allowUserLogs',
@@ -338,6 +372,10 @@ export function formatDefaultValue(field: ConfigFieldDef, defaults: DynamicConfi
   if (field.type === 'tokens') return Number(v) === 0 ? '0（不限制）' : `${Number(v).toLocaleString('en-US')} tokens`;
   if (field.type === 'count') return Number(v) === 0 ? '0（不限制）' : `${Number(v).toLocaleString('en-US')} 实例`;
   if (field.type === 'bool') return v ? '开启' : '关闭';
+  if (field.type === 'select' && field.options) {
+    const matched = field.options.find((o) => o.value === String(v));
+    if (matched) return matched.label;
+  }
   return v ? String(v) : '（空）';
 }
 
@@ -371,6 +409,11 @@ export function validateFieldValue(field: ConfigFieldDef, val: unknown): string 
     const c = Number(val);
     if (!Number.isInteger(c) || c < 0 || c > 10000) {
       return '请输入 0（不限制）到 10000 之间的整数';
+    }
+  } else if (field.type === 'select') {
+    const s = String(val ?? '').trim();
+    if (field.options && !field.options.some((o) => o.value === s)) {
+      return '请选择有效的选项';
     }
   } else if (field.type === 'url_required') {
     try {
@@ -514,7 +557,7 @@ export function isConfigGroupVisible(
 
 export function isDriverIgnoredField(key: DynamicFieldKey, driver: string): boolean {
   return (
-    (key === 'containerImage' && driver !== 'podman') ||
+    ((key === 'containerImage' || key === 'piContainerImage' || key === 'piEnabled') && driver !== 'podman') ||
     (key === 'cubeSandboxTemplateId' && driver !== 'cubesandbox') ||
     ((key === 'defaultCpuMilli' || key === 'defaultMemoryBytes' || key === 'outboundHttpProxy') && driver === 'local')
   );

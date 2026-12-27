@@ -20,14 +20,29 @@ import (
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
-// EnsureRunning guarantees tenantID has a ready, healthy instance, deduplicating concurrent boots.
+// EnsureRunning guarantees tenantID has a ready, healthy DSH instance, deduplicating concurrent boots.
 func (m *Manager) EnsureRunning(ctx context.Context, tenantID string) (*ActiveInstance, error) {
-	return m.ensureRunningWithAwakeWindow(ctx, tenantID, 0)
+	return m.EnsureRunningForAgent(ctx, tenantID, store.AgentDSH)
 }
 
-func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID string, minAwake time.Duration) (*ActiveInstance, error) {
+// EnsureRunningForAgent guarantees (tenantID, agentType) has a ready, healthy instance, deduplicating concurrent boots.
+func (m *Manager) EnsureRunningForAgent(ctx context.Context, tenantID string, agentType store.AgentType) (*ActiveInstance, error) {
+	return m.ensureRunningWithAwakeWindow(ctx, tenantID, agentType, 0)
+}
+
+func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID string, agentType store.AgentType, minAwake time.Duration) (*ActiveInstance, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return nil, err
+	}
+	key := instanceKey(tenantID, agentType)
+	if key.AgentType == store.AgentPi {
+		cfg := m.config()
+		if !cfg.PiEnabled {
+			return nil, ErrPiDisabled
+		}
+		if !m.driverSupportsAgent(store.AgentPi) {
+			return nil, ErrPiUnsupportedByDriver
+		}
 	}
 
 	maxRunning := m.config().MaxRunningInstances
@@ -38,7 +53,7 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 			m.mu.Unlock()
 			return nil, errors.New("orchestrator is shutting down")
 		}
-		if qEntry, isQuiesced := m.quiesced[tenantID]; isQuiesced {
+		if qEntry, isQuiesced := m.quiesced[key]; isQuiesced {
 			m.mu.Unlock()
 			select {
 			case <-qEntry.done:
@@ -52,7 +67,7 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 			continue
 		}
 		// Wait for any in-flight graceful stop to finish before booting a replacement container.
-		if stopCh, isStopping := m.stopping[tenantID]; isStopping {
+		if stopCh, isStopping := m.stopping[key]; isStopping {
 			m.mu.Unlock()
 			select {
 			case <-stopCh:
@@ -65,7 +80,7 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 		break
 	}
 
-	if inst, ok := m.active[tenantID]; ok {
+	if inst, ok := m.active[key]; ok {
 		inst.LastTrafficAt = time.Now().UTC()
 		if minAwake > 0 {
 			until := time.Now().UTC().Add(minAwake)
@@ -77,7 +92,7 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 		return inst, nil
 	}
 
-	if flight, ok := m.booting[tenantID]; ok {
+	if flight, ok := m.booting[key]; ok {
 		m.mu.Unlock()
 		select {
 		case <-flight.done:
@@ -90,28 +105,28 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 	if maxRunning > 0 && len(m.active)+len(m.booting) >= maxRunning {
 		current := len(m.active) + len(m.booting)
 		capErr := fmt.Errorf("%w (%d/%d)", ErrMaxRunningInstancesReached, current, maxRunning)
-		m.lastError[tenantID] = capErr.Error()
+		m.lastError[key] = capErr.Error()
 		m.mu.Unlock()
 		return nil, capErr
 	}
 
-	delete(m.lastError, tenantID)
+	delete(m.lastError, key)
 	flight := &bootFlight{done: make(chan struct{})}
-	m.booting[tenantID] = flight
+	m.booting[key] = flight
 	m.mu.Unlock()
 
 	bootCtx, cancel := context.WithTimeout(m.shutdownCtx, m.config().BootTimeout)
 	defer cancel()
 
-	inst, err := m.bootInstance(bootCtx, tenantID, minAwake)
+	inst, err := m.bootInstance(bootCtx, key, minAwake)
 
 	m.mu.Lock()
-	delete(m.booting, tenantID)
+	delete(m.booting, key)
 	if err == nil {
-		m.active[tenantID] = inst
-		delete(m.lastError, tenantID)
+		m.active[key] = inst
+		delete(m.lastError, key)
 	} else {
-		m.lastError[tenantID] = err.Error()
+		m.lastError[key] = err.Error()
 	}
 	flight.inst = inst
 	flight.err = err
@@ -124,70 +139,110 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 	return inst, nil
 }
 
-// StartWakeAsync synchronously prepares an asynchronous cold start for tenantID before the gateway
-// serves the waking page. Under m.mu it clears any stale lastError from a prior boot or immediately
-// records ErrMaxRunningInstancesReached if the node is already at capacity, then spawns EnsureRunning
-// in the background only when a wake is still needed.
+// StartWakeAsync synchronously prepares an asynchronous cold start for tenantID's DSH instance.
 func (m *Manager) StartWakeAsync(tenantID string) {
+	m.StartWakeAsyncForAgent(tenantID, store.AgentDSH)
+}
+
+// StartWakeAsyncForAgent synchronously prepares an asynchronous cold start for (tenantID, agentType)
+// before the gateway serves the waking page.
+func (m *Manager) StartWakeAsyncForAgent(tenantID string, agentType store.AgentType) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return
 	}
-	maxRunning := m.config().MaxRunningInstances
+	key := instanceKey(tenantID, agentType)
+	cfg := m.config()
+	if key.AgentType == store.AgentPi {
+		if !cfg.PiEnabled {
+			m.mu.Lock()
+			m.lastError[key] = ErrPiDisabled.Error()
+			m.mu.Unlock()
+			return
+		}
+		if !m.driverSupportsAgent(store.AgentPi) {
+			m.mu.Lock()
+			m.lastError[key] = ErrPiUnsupportedByDriver.Error()
+			m.mu.Unlock()
+			return
+		}
+	}
+	maxRunning := cfg.MaxRunningInstances
 
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
 		return
 	}
-	if _, active := m.active[tenantID]; active {
+	if _, active := m.active[key]; active {
 		m.mu.Unlock()
 		return
 	}
-	if _, booting := m.booting[tenantID]; booting {
+	if _, booting := m.booting[key]; booting {
 		m.mu.Unlock()
 		return
 	}
-	_, isQuiesced := m.quiesced[tenantID]
-	_, isStopping := m.stopping[tenantID]
+	_, isQuiesced := m.quiesced[key]
+	_, isStopping := m.stopping[key]
 	if !isQuiesced && !isStopping && maxRunning > 0 && len(m.active)+len(m.booting) >= maxRunning {
 		current := len(m.active) + len(m.booting)
 		capErr := fmt.Errorf("%w (%d/%d)", ErrMaxRunningInstancesReached, current, maxRunning)
-		m.lastError[tenantID] = capErr.Error()
+		m.lastError[key] = capErr.Error()
 		m.mu.Unlock()
 		return
 	}
-	delete(m.lastError, tenantID)
+	delete(m.lastError, key)
 	m.mu.Unlock()
 
 	go func() {
-		_, _ = m.EnsureRunning(context.Background(), tenantID)
+		_, _ = m.EnsureRunningForAgent(context.Background(), key.TenantID, key.AgentType)
 	}()
 }
 
-func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake time.Duration) (*ActiveInstance, error) {
+func (m *Manager) ensureAgentVolume(ctx context.Context, tenantID string, agentType store.AgentType, diskQuota int64) (string, error) {
+	if ensurer, ok := m.driver.(runtime.AgentVolumeEnsurer); ok {
+		return ensurer.EnsureAgentVolume(ctx, tenantID, string(agentType), diskQuota)
+	}
+	if agentType == store.AgentPi {
+		return "", ErrPiUnsupportedByDriver
+	}
+	return m.driver.EnsureVolume(ctx, tenantID, diskQuota)
+}
+
+func (m *Manager) bootInstance(ctx context.Context, key store.InstanceKey, minAwake time.Duration) (*ActiveInstance, error) {
+	tenantID := key.TenantID
+	agentType := key.AgentType
 	cfg := m.config()
 	diskQuota := cfg.DefaultDiskQuotaBytes
 	if existing, err := m.store.GetTenant(ctx, tenantID); err == nil {
 		diskQuota = existing.DiskQuotaBytes
 	}
-	volumePath, err := m.driver.EnsureVolume(ctx, tenantID, diskQuota)
+
+	dshVolumePath, err := m.driver.EnsureVolume(ctx, tenantID, diskQuota)
 	if err != nil {
 		return nil, err
 	}
-	tenantRec, err := m.store.EnsureTenant(ctx, store.TenantRecord{
+	volumePath := dshVolumePath
+	if agentType == store.AgentPi {
+		volumePath, err = m.ensureAgentVolume(ctx, tenantID, store.AgentPi, diskQuota)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	tenantRec, err := m.store.EnsureTenantForAgent(ctx, store.TenantRecord{
 		TenantID:       tenantID,
 		NodeID:         cfg.NodeID,
 		Driver:         m.driver.Name(),
-		VolumePath:     volumePath,
+		VolumePath:     dshVolumePath,
 		DiskQuotaBytes: cfg.DefaultDiskQuotaBytes,
 		LLMTokenQuota:  cfg.DefaultLLMTokenQuota,
-	})
+	}, agentType)
 	if err != nil {
 		return nil, err
 	}
 
 	now := time.Now().UTC()
-	_ = m.store.UpdateInstanceState(ctx, tenantID, store.StateStarting, "", "", now)
+	_ = m.store.UpdateInstanceStateForAgent(ctx, tenantID, agentType, store.StateStarting, "", "", now)
 
 	bootSucceeded := false
 	issuedToken := false
@@ -196,9 +251,9 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 			return
 		}
 		if issuedToken {
-			m.llmProxy.RevokeTenant(tenantID)
+			m.llmProxy.RevokeInstance(tenantID, string(agentType))
 		}
-		_ = m.store.UpdateInstanceState(context.Background(), tenantID, store.StateStopped, "", "", now)
+		_ = m.store.UpdateInstanceStateForAgent(context.Background(), tenantID, agentType, store.StateStopped, "", "", now)
 	}()
 
 	secretBytes := make([]byte, 32)
@@ -208,7 +263,7 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 	gatewaySecret := base64.RawURLEncoding.EncodeToString(secretBytes)
 
 	// Virtual tokens stay valid for the full lifetime of the instance and are revoked immediately on stop.
-	virtualToken, err := m.llmProxy.IssueVirtualToken(tenantID, 0)
+	virtualToken, err := m.llmProxy.IssueVirtualTokenForAgent(tenantID, string(agentType), 0)
 	if err != nil {
 		return nil, err
 	}
@@ -218,27 +273,51 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 	llmProxyHost := m.resolveLLMProxyHostWith(cfg)
 	llmProxyURL := fmt.Sprintf("http://%s:%d/internal/llm", llmProxyHost, llmPort)
 
-	llmPatchFile, err := m.prepareLLMPatchFile(ctx, cfg.DataDir, tenantID, llmProxyURL)
-	if err != nil {
-		return nil, err
+	var (
+		llmPatchFile       string
+		piModelsFile       string
+		defaultLLMProvider string
+		defaultLLMModel    string
+	)
+	if agentType == store.AgentPi {
+		piModelsFile, defaultLLMProvider, defaultLLMModel, err = m.preparePiModelsFile(ctx, cfg, tenantID, llmProxyURL)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		llmPatchFile, err = m.prepareLLMPatchFile(ctx, cfg.DataDir, tenantID, llmProxyURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	containerImage := cfg.ContainerImage
+	publicURL := cfg.PublicBaseURL + "/u/" + tenantID + "/"
+	if agentType == store.AgentPi {
+		containerImage = cfg.PiContainerImage
+		publicURL = cfg.PublicBaseURL + "/"
 	}
 
 	handle, err := m.driver.Start(ctx, runtime.StartSpec{
-		TenantID:          tenantID,
-		VolumePath:        volumePath,
-		PublicBaseURL:     cfg.PublicBaseURL + "/u/" + tenantID + "/",
-		TrustedAuthority:  cfg.PublicAuthority(),
-		GatewaySecret:     gatewaySecret,
-		LLMVirtualToken:   virtualToken,
-		LLMProxyBaseURL:   llmProxyURL,
-		LLMPatchFile:      llmPatchFile,
-		Network:           runtime.DefaultNetworkPolicy(llmPort, cfg.OutboundHTTPProxy),
-		ContainerImage:    cfg.ContainerImage,
-		CubeTemplateID:    cfg.CubeSandboxTemplateID,
-		CPUMilli:          cfg.DefaultCPUMilli,
-		MemoryBytes:       cfg.DefaultMemoryBytes,
-		NodeMaxOldSpaceMB: runtime.ComputeNodeMaxOldSpaceMB(cfg.DefaultMemoryBytes, cfg.NodeMaxOldSpacePercent),
-		DiskQuotaBytes:    tenantRec.DiskQuotaBytes,
+		TenantID:           tenantID,
+		AgentType:          string(agentType),
+		VolumePath:         volumePath,
+		PublicBaseURL:      publicURL,
+		TrustedAuthority:   cfg.PublicAuthority(),
+		GatewaySecret:      gatewaySecret,
+		LLMVirtualToken:    virtualToken,
+		LLMProxyBaseURL:    llmProxyURL,
+		LLMPatchFile:       llmPatchFile,
+		PiModelsFile:       piModelsFile,
+		DefaultLLMProvider: defaultLLMProvider,
+		DefaultLLMModel:    defaultLLMModel,
+		Network:            runtime.DefaultNetworkPolicy(llmPort, cfg.OutboundHTTPProxy),
+		ContainerImage:     containerImage,
+		CubeTemplateID:     cfg.CubeSandboxTemplateID,
+		CPUMilli:           cfg.DefaultCPUMilli,
+		MemoryBytes:        cfg.DefaultMemoryBytes,
+		NodeMaxOldSpaceMB:  runtime.ComputeNodeMaxOldSpaceMB(cfg.DefaultMemoryBytes, cfg.NodeMaxOldSpacePercent),
+		DiskQuotaBytes:     tenantRec.DiskQuotaBytes,
 	})
 	if err != nil {
 		return nil, err
@@ -246,10 +325,10 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 
 	if err := m.waitForGuestReady(ctx, handle, gatewaySecret); err != nil {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = m.driver.Stop(stopCtx, tenantID, handle.RuntimeID, 2*time.Second)
+		_ = m.stopDriverInstance(stopCtx, tenantID, agentType, handle.RuntimeID, 2*time.Second)
 		stopCancel()
 		closeHandleTransport(handle)
-		return nil, fmt.Errorf("orchestrator: tenant %s failed readiness probe: %w", tenantID, err)
+		return nil, fmt.Errorf("orchestrator: tenant %s (%s) failed readiness probe: %w", tenantID, agentType, err)
 	}
 
 	bootSucceeded = true
@@ -257,6 +336,7 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 	readyAt := time.Now().UTC()
 	inst := &ActiveInstance{
 		TenantID:        tenantID,
+		AgentType:       agentType,
 		GatewaySecret:   gatewaySecret,
 		Handle:          handle,
 		StartedAt:       readyAt,
@@ -266,17 +346,18 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 	if minAwake > 0 {
 		inst.MinAwakeUntil = readyAt.Add(minAwake)
 	}
-	_ = m.store.UpdateInstanceState(context.Background(), tenantID, store.StateRunning, handle.RuntimeID, handle.Endpoint, readyAt)
-	m.logger.Info("tenant instance ready", "tenant", tenantID, "driver", m.driver.Name(), "endpoint", handle.Endpoint)
+	_ = m.store.UpdateInstanceStateForAgent(context.Background(), tenantID, agentType, store.StateRunning, handle.RuntimeID, handle.Endpoint, readyAt)
+	m.logger.Info("tenant instance ready", "tenant", tenantID, "agent", agentType, "driver", m.driver.Name(), "endpoint", handle.Endpoint)
 	return inst, nil
 }
 
 func (m *Manager) prepareLLMPatchFile(ctx context.Context, dataDir, tenantID, llmProxyURL string) (string, error) {
-	// Wipe per-tenant runtime-secrets directory before writing fresh boot artifacts so
-	// no symlink planted by a prior container run can ever be followed on the host.
-	if err := removeContainedSubdir(filepath.Join(dataDir, "runtime-secrets"), tenantID); err != nil {
-		return "", fmt.Errorf("orchestrator: clean runtime-secrets dir: %w", err)
-	}
+	// Wipe only DSH-owned files (not the sibling pi/ subdir) before writing fresh boot artifacts.
+	tenantSecrets := filepath.Join(dataDir, "runtime-secrets", tenantID)
+	_ = os.RemoveAll(filepath.Join(tenantSecrets, "secret"))
+	_ = os.RemoveAll(filepath.Join(tenantSecrets, "llm"))
+	_ = os.Remove(filepath.Join(tenantSecrets, "cloud-llm.patch.yml"))
+
 	providers, pErr := m.store.ListLLMProviders(ctx)
 	if pErr != nil {
 		m.logger.Warn("orchestrator: list managed LLM providers failed", "tenant", tenantID, "error", pErr)
@@ -286,9 +367,8 @@ func (m *Manager) prepareLLMPatchFile(ctx context.Context, dataDir, tenantID, ll
 	if rendered == "" {
 		return "", nil
 	}
-	patchDir := filepath.Join(dataDir, "runtime-secrets", tenantID)
-	patchPath := filepath.Join(patchDir, "cloud-llm.patch.yml")
-	if mkErr := os.MkdirAll(patchDir, 0o700); mkErr != nil {
+	patchPath := filepath.Join(tenantSecrets, "cloud-llm.patch.yml")
+	if mkErr := os.MkdirAll(tenantSecrets, 0o700); mkErr != nil {
 		return "", fmt.Errorf("orchestrator: create runtime-secrets dir: %w", mkErr)
 	}
 	if wErr := runtime.WriteFileNoFollow(patchPath, []byte(rendered), 0o600); wErr != nil {
@@ -297,16 +377,51 @@ func (m *Manager) prepareLLMPatchFile(ctx context.Context, dataDir, tenantID, ll
 	return patchPath, nil
 }
 
-// StopInstance gracefully stops a running tenant instance, persisting nextScheduledAt before shutdown.
-func (m *Manager) StopInstance(ctx context.Context, tenantID string, force bool) error {
-	return m.stopInstance(ctx, tenantID, force, 0)
+func (m *Manager) preparePiModelsFile(ctx context.Context, cfg config.Config, tenantID, llmProxyURL string) (string, string, string, error) {
+	piSecrets := filepath.Join(cfg.DataDir, "runtime-secrets", tenantID, "pi")
+	if err := removeContainedSubdir(filepath.Join(cfg.DataDir, "runtime-secrets", tenantID), "pi"); err != nil {
+		return "", "", "", fmt.Errorf("orchestrator: clean pi runtime-secrets dir: %w", err)
+	}
+	providers, pErr := m.store.ListLLMProviders(ctx)
+	if pErr != nil {
+		m.logger.Warn("orchestrator: list managed LLM providers for pi failed", "tenant", tenantID, "error", pErr)
+		return "", "", "", nil
+	}
+	hasLegacy := strings.TrimSpace(cfg.MasterDeepSeekAPIKey) != ""
+	rendered, err := RenderPiModelsJSON(providers, llmProxyURL, hasLegacy)
+	if err != nil {
+		return "", "", "", fmt.Errorf("orchestrator: render pi models.json: %w", err)
+	}
+	defProv, defModel := RenderPiDefaultModel(providers, hasLegacy)
+	if len(rendered) == 0 {
+		return "", defProv, defModel, nil
+	}
+	if mkErr := os.MkdirAll(piSecrets, 0o700); mkErr != nil {
+		return "", "", "", fmt.Errorf("orchestrator: create pi runtime-secrets dir: %w", mkErr)
+	}
+	modelsPath := filepath.Join(piSecrets, "models.json")
+	if wErr := runtime.WriteFileNoFollow(modelsPath, rendered, 0o600); wErr != nil {
+		return "", "", "", fmt.Errorf("orchestrator: write pi models.json: %w", wErr)
+	}
+	return modelsPath, defProv, defModel, nil
 }
 
-func (m *Manager) stopInstance(ctx context.Context, tenantID string, force bool, requireIdle time.Duration) error {
+// StopInstance gracefully stops a running DSH tenant instance, persisting nextScheduledAt before shutdown.
+func (m *Manager) StopInstance(ctx context.Context, tenantID string, force bool) error {
+	return m.StopInstanceForAgent(ctx, tenantID, store.AgentDSH, force)
+}
+
+// StopInstanceForAgent gracefully stops a running (tenantID, agentType) instance.
+func (m *Manager) StopInstanceForAgent(ctx context.Context, tenantID string, agentType store.AgentType, force bool) error {
+	return m.stopInstance(ctx, tenantID, agentType, force, 0)
+}
+
+func (m *Manager) stopInstance(ctx context.Context, tenantID string, agentType store.AgentType, force bool, requireIdle time.Duration) error {
+	key := instanceKey(tenantID, agentType)
 	var inst *ActiveInstance
 	m.mu.Lock()
 	for {
-		if stopCh, alreadyStopping := m.stopping[tenantID]; alreadyStopping {
+		if stopCh, alreadyStopping := m.stopping[key]; alreadyStopping {
 			m.mu.Unlock()
 			select {
 			case <-stopCh:
@@ -315,7 +430,7 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, force bool,
 				return ctx.Err()
 			}
 		}
-		if flight, isBooting := m.booting[tenantID]; isBooting {
+		if flight, isBooting := m.booting[key]; isBooting {
 			m.mu.Unlock()
 			select {
 			case <-flight.done:
@@ -326,7 +441,7 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, force bool,
 			continue
 		}
 		var ok bool
-		inst, ok = m.active[tenantID]
+		inst, ok = m.active[key]
 		if !ok {
 			m.mu.Unlock()
 			return nil
@@ -347,8 +462,8 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, force bool,
 	}
 
 	m.mu.Lock()
-	if cur, still := m.active[tenantID]; !still || cur != inst {
-		if stopCh, isStopping := m.stopping[tenantID]; isStopping {
+	if cur, still := m.active[key]; !still || cur != inst {
+		if stopCh, isStopping := m.stopping[key]; isStopping {
 			m.mu.Unlock()
 			select {
 			case <-stopCh:
@@ -366,14 +481,14 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, force bool,
 		return nil
 	}
 	lastTrafficAt := inst.LastTrafficAt
-	delete(m.active, tenantID)
+	delete(m.active, key)
 	stopCh := make(chan struct{})
-	m.stopping[tenantID] = stopCh
+	m.stopping[key] = stopCh
 	m.mu.Unlock()
 
 	defer func() {
 		m.mu.Lock()
-		delete(m.stopping, tenantID)
+		delete(m.stopping, key)
 		close(stopCh)
 		m.mu.Unlock()
 	}()
@@ -381,6 +496,7 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, force bool,
 	if probeErr == nil {
 		_ = m.store.UpdateInstance(context.Background(), store.InstanceRecord{
 			TenantID:        tenantID,
+			AgentType:       key.AgentType,
 			State:           store.StateStopping,
 			RuntimeID:       inst.Handle.RuntimeID,
 			Endpoint:        inst.Handle.Endpoint,
@@ -388,10 +504,10 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, force bool,
 			NextScheduledAt: nextScheduled,
 		})
 	} else {
-		_ = m.store.UpdateInstanceState(context.Background(), tenantID, store.StateStopping, inst.Handle.RuntimeID, inst.Handle.Endpoint, lastTrafficAt)
+		_ = m.store.UpdateInstanceStateForAgent(context.Background(), tenantID, key.AgentType, store.StateStopping, inst.Handle.RuntimeID, inst.Handle.Endpoint, lastTrafficAt)
 	}
 
-	m.llmProxy.RevokeTenant(tenantID)
+	m.llmProxy.RevokeInstance(tenantID, string(key.AgentType))
 	// Use a detached timeout once committed to stopping so a disconnected HTTP caller
 	// cannot abort container/process teardown and leave an untracked zombie instance.
 	grace := m.config().StopGracePeriod
@@ -400,21 +516,22 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, force bool,
 		stopTimeout = 15 * time.Second
 	}
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), stopTimeout)
-	stopErr := m.driver.Stop(stopCtx, tenantID, inst.Handle.RuntimeID, grace)
+	stopErr := m.stopDriverInstance(stopCtx, tenantID, key.AgentType, inst.Handle.RuntimeID, grace)
 	stopCancel()
 	closeHandleTransport(inst.Handle)
 
 	if probeErr == nil {
 		_ = m.store.UpdateInstance(context.Background(), store.InstanceRecord{
 			TenantID:        tenantID,
+			AgentType:       key.AgentType,
 			State:           store.StateStopped,
 			LastTrafficAt:   lastTrafficAt,
 			NextScheduledAt: nextScheduled,
 		})
 	} else {
-		_ = m.store.UpdateInstanceState(context.Background(), tenantID, store.StateStopped, "", "", lastTrafficAt)
+		_ = m.store.UpdateInstanceStateForAgent(context.Background(), tenantID, key.AgentType, store.StateStopped, "", "", lastTrafficAt)
 	}
-	m.logger.Info("tenant instance stopped", "tenant", tenantID, "nextScheduledAt", nextScheduled)
+	m.logger.Info("tenant instance stopped", "tenant", tenantID, "agent", key.AgentType, "nextScheduledAt", nextScheduled)
 	return stopErr
 }
 
@@ -424,8 +541,9 @@ func (m *Manager) EvictIfUnhealthy(tenantID string, inst *ActiveInstance) {
 	if inst == nil {
 		return
 	}
+	key := instanceKey(tenantID, inst.AgentType)
 	m.mu.Lock()
-	if cur, ok := m.active[tenantID]; !ok || cur != inst {
+	if cur, ok := m.active[key]; !ok || cur != inst {
 		m.mu.Unlock()
 		return
 	}
@@ -439,81 +557,94 @@ func (m *Manager) EvictIfUnhealthy(tenantID string, inst *ActiveInstance) {
 	}
 
 	m.mu.Lock()
-	if cur, ok := m.active[tenantID]; !ok || cur != inst {
+	if cur, ok := m.active[key]; !ok || cur != inst {
 		m.mu.Unlock()
 		return
 	}
 	lastTrafficAt := inst.LastTrafficAt
-	delete(m.active, tenantID)
+	delete(m.active, key)
 	stopCh := make(chan struct{})
-	m.stopping[tenantID] = stopCh
+	m.stopping[key] = stopCh
 	m.mu.Unlock()
 
 	defer func() {
 		m.mu.Lock()
-		delete(m.stopping, tenantID)
+		delete(m.stopping, key)
 		close(stopCh)
 		m.mu.Unlock()
 	}()
 
-	m.llmProxy.RevokeTenant(tenantID)
+	m.llmProxy.RevokeInstance(tenantID, string(key.AgentType))
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	_ = m.driver.Stop(stopCtx, tenantID, inst.Handle.RuntimeID, 2*time.Second)
+	_ = m.stopDriverInstance(stopCtx, tenantID, key.AgentType, inst.Handle.RuntimeID, 2*time.Second)
 	stopCancel()
 	closeHandleTransport(inst.Handle)
-	_ = m.store.UpdateInstanceState(context.Background(), tenantID, store.StateStopped, "", "", lastTrafficAt)
-	m.logger.Warn("evicted unreachable tenant instance", "tenant", tenantID, "runtimeId", inst.Handle.RuntimeID, "probeError", probeErr)
+	_ = m.store.UpdateInstanceStateForAgent(context.Background(), tenantID, key.AgentType, store.StateStopped, "", "", lastTrafficAt)
+	m.logger.Warn("evicted unreachable tenant instance", "tenant", tenantID, "agent", key.AgentType, "runtimeId", inst.Handle.RuntimeID, "probeError", probeErr)
 }
 
-// WithQuiescedTenant stops tenantID (respecting force) and blocks concurrent wakes while fn runs.
+// WithQuiescedTenant stops tenantID's DSH instance (respecting force) and blocks concurrent wakes while fn runs.
 func (m *Manager) WithQuiescedTenant(ctx context.Context, tenantID string, force bool, fn func(volumePath string) error) error {
+	return m.WithQuiescedTenantForAgent(ctx, tenantID, store.AgentDSH, force, fn)
+}
+
+// WithQuiescedTenantForAgent stops (tenantID, agentType) and blocks concurrent wakes for that engine while fn runs.
+func (m *Manager) WithQuiescedTenantForAgent(ctx context.Context, tenantID string, agentType store.AgentType, force bool, fn func(volumePath string) error) error {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return err
 	}
+	key := instanceKey(tenantID, agentType)
 
-	_, releaseQuiesce, err := m.acquireQuiesce(tenantID)
+	_, releaseQuiesce, err := m.acquireQuiesce(key)
 	if err != nil {
 		return err
 	}
 	defer releaseQuiesce()
 
 	cfg := m.config()
-	volumePath, err := m.driver.EnsureVolume(ctx, tenantID, cfg.DefaultDiskQuotaBytes)
+	dshVol, err := m.driver.EnsureVolume(ctx, tenantID, cfg.DefaultDiskQuotaBytes)
 	if err != nil {
 		return err
 	}
-	if _, err := m.store.EnsureTenant(ctx, store.TenantRecord{
+	volumePath := dshVol
+	if key.AgentType == store.AgentPi {
+		volumePath, err = m.ensureAgentVolume(ctx, tenantID, store.AgentPi, cfg.DefaultDiskQuotaBytes)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := m.store.EnsureTenantForAgent(ctx, store.TenantRecord{
 		TenantID:       tenantID,
 		NodeID:         cfg.NodeID,
 		Driver:         m.driver.Name(),
-		VolumePath:     volumePath,
+		VolumePath:     dshVol,
 		DiskQuotaBytes: cfg.DefaultDiskQuotaBytes,
 		LLMTokenQuota:  cfg.DefaultLLMTokenQuota,
-	}); err != nil {
+	}, key.AgentType); err != nil {
 		return err
 	}
 
-	if err := m.StopInstance(ctx, tenantID, force); err != nil {
+	if err := m.StopInstanceForAgent(ctx, tenantID, key.AgentType, force); err != nil {
 		return err
 	}
 	return fn(volumePath)
 }
 
-func (m *Manager) acquireQuiesce(tenantID string) (*quiesceEntry, func(), error) {
+func (m *Manager) acquireQuiesce(key store.InstanceKey) (*quiesceEntry, func(), error) {
 	m.mu.Lock()
-	if _, busy := m.quiesced[tenantID]; busy {
+	if _, busy := m.quiesced[key]; busy {
 		m.mu.Unlock()
 		return nil, nil, ErrTenantMaintenanceBusy
 	}
 	qEntry := &quiesceEntry{done: make(chan struct{})}
-	m.quiesced[tenantID] = qEntry
+	m.quiesced[key] = qEntry
 	m.mu.Unlock()
 
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
 			m.mu.Lock()
-			delete(m.quiesced, tenantID)
+			delete(m.quiesced, key)
 			close(qEntry.done)
 			m.mu.Unlock()
 		})

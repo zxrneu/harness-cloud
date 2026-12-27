@@ -38,6 +38,9 @@ type DynamicOverrides struct {
 	MaxImportArchiveBytes  *int64  `json:"maxImportArchiveBytes,omitempty"`
 	OutboundHTTPProxy      *string `json:"outboundHttpProxy,omitempty"`
 	ContainerImage         *string `json:"containerImage,omitempty"`
+	PiEnabled              *bool   `json:"piEnabled,omitempty"`
+	PiContainerImage       *string `json:"piContainerImage,omitempty"`
+	DefaultWorkspace       *string `json:"defaultWorkspace,omitempty"`
 	CubeSandboxTemplateID  *string `json:"cubeSandboxTemplateId,omitempty"`
 	LLMProxyContainerHost  *string `json:"llmProxyContainerHost,omitempty"`
 	AllowSelfRegistration  *bool   `json:"allowSelfRegistration,omitempty"`
@@ -439,6 +442,26 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		}
 		*norm.ContainerImage = v
 		merged.ContainerImage = v
+	}
+	applyBool(norm.PiEnabled, &merged.PiEnabled)
+	if norm.PiContainerImage != nil {
+		v := strings.TrimSpace(*norm.PiContainerImage)
+		if v == "" || strings.HasPrefix(v, "-") || strings.ContainsAny(v, " \t\r\n") {
+			return DynamicOverrides{}, Config{}, errors.New("piContainerImage must be a non-empty OCI image reference without leading '-' or whitespace")
+		}
+		*norm.PiContainerImage = v
+		merged.PiContainerImage = v
+	}
+	if norm.DefaultWorkspace != nil {
+		v := strings.ToLower(strings.TrimSpace(*norm.DefaultWorkspace))
+		if v != "dsh" && v != "pi-web" && v != "pi-roam" {
+			return DynamicOverrides{}, Config{}, errors.New("defaultWorkspace must be one of dsh, pi-web, or pi-roam")
+		}
+		*norm.DefaultWorkspace = v
+		merged.DefaultWorkspace = v
+	}
+	if !merged.PiEnabled && merged.DefaultWorkspace != "dsh" {
+		return DynamicOverrides{}, Config{}, errors.New("defaultWorkspace requires piEnabled=true when set to pi-web or pi-roam")
 	}
 	if norm.CubeSandboxTemplateID != nil {
 		v := strings.TrimSpace(*norm.CubeSandboxTemplateID)

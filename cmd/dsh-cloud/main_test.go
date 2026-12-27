@@ -89,6 +89,9 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			"DSH_CLOUD_CONTAINER_NETWORK",
 			"DSH_CLOUD_DRIVER",
 			"DSH_CLOUD_IMAGE",
+			"DSH_CLOUD_PI_IMAGE",
+			"DSH_CLOUD_PI_ENABLED",
+			"DSH_CLOUD_DEFAULT_WORKSPACE",
 			"DSH_CLOUD_CUBE_API_URL",
 			"DSH_CLOUD_CUBE_PROXY_URL",
 			"DSH_CLOUD_CUBE_TEMPLATE_ID",
@@ -107,7 +110,7 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 		}
 	}
 
-	t.Run("registers all 21 flags with expected defaults when env unset", func(t *testing.T) {
+	t.Run("registers all 24 flags with expected defaults when env unset", func(t *testing.T) {
 		clearFlagEnv(t)
 		wantDefault := config.Default()
 		cfg := config.Default()
@@ -119,7 +122,8 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 
 		expectedNames := []string{
 			"listen", "llm-proxy-listen", "public-url", "data-dir", "host-data-dir",
-			"container-network", "driver", "image", "cube-api-url", "cube-proxy-url",
+			"container-network", "driver", "image", "pi-image", "enable-pi", "default-workspace",
+			"cube-api-url", "cube-proxy-url",
 			"cube-template-id", "max-running-instances", "cloud-root", "dev-repo-mount",
 			"idle-timeout", "allow-self-registration", "workspace-shell", "allow-user-logs",
 			"admin-username", "admin-password", "admin-token",
@@ -128,8 +132,8 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 		fs.VisitAll(func(f *flag.Flag) {
 			seen[f.Name] = true
 		})
-		if len(seen) != 21 {
-			t.Fatalf("expected 21 registered CLI flags, got %d", len(seen))
+		if len(seen) != 24 {
+			t.Fatalf("expected 24 registered CLI flags, got %d", len(seen))
 		}
 		for _, name := range expectedNames {
 			if !seen[name] {
@@ -143,6 +147,9 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			cfg.DataDir != wantDefault.DataDir ||
 			cfg.Driver != wantDefault.Driver ||
 			cfg.ContainerImage != wantDefault.ContainerImage ||
+			cfg.PiContainerImage != wantDefault.PiContainerImage ||
+			cfg.PiEnabled != wantDefault.PiEnabled ||
+			cfg.DefaultWorkspace != wantDefault.DefaultWorkspace ||
 			cfg.IdleTimeout != wantDefault.IdleTimeout ||
 			cfg.AllowSelfRegistration != wantDefault.AllowSelfRegistration ||
 			cfg.WorkspaceShellEnabled != wantDefault.WorkspaceShellEnabled ||
@@ -152,7 +159,7 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 		}
 	})
 
-	t.Run("inherits env defaults and applies explicit CLI overrides for all 21 flags", func(t *testing.T) {
+	t.Run("inherits env defaults and applies explicit CLI overrides for all 24 flags", func(t *testing.T) {
 		clearFlagEnv(t)
 		t.Setenv("DSH_CLOUD_DRIVER", "local")
 		t.Setenv("DSH_CLOUD_IDLE_TIMEOUT", "20m")
@@ -181,6 +188,9 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			"-container-network=dsh-net",
 			"-driver=cubesandbox",
 			"-image=custom/dsh:v2",
+			"-pi-image=custom/pi:v2",
+			"-enable-pi=false",
+			"-default-workspace=dsh",
 			"-cube-api-url=http://10.0.0.2:13000",
 			"-cube-proxy-url=http://10.0.0.2:18080",
 			"-cube-template-id=tpl-prod",
@@ -206,6 +216,9 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			cliCfg.ContainerNetwork != "dsh-net" ||
 			cliCfg.Driver != "cubesandbox" ||
 			cliCfg.ContainerImage != "custom/dsh:v2" ||
+			cliCfg.PiContainerImage != "custom/pi:v2" ||
+			cliCfg.PiEnabled != false ||
+			cliCfg.DefaultWorkspace != "dsh" ||
 			cliCfg.CubeSandboxAPIURL != "http://10.0.0.2:13000" ||
 			cliCfg.CubeSandboxProxyURL != "http://10.0.0.2:18080" ||
 			cliCfg.CubeSandboxTemplateID != "tpl-prod" ||

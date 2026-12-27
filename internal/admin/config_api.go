@@ -41,7 +41,7 @@ type StaticConfigView struct {
 	HasAuthSigningSecret  bool   `json:"hasAuthSigningSecret"`
 }
 
-// DynamicConfigView exposes all 27 hot-reloadable fields with MasterDeepSeekAPIKey redacted.
+// DynamicConfigView exposes all 30 hot-reloadable fields with MasterDeepSeekAPIKey redacted.
 type DynamicConfigView struct {
 	IdleTimeout                 string `json:"idleTimeout"`
 	IdleCheckInterval           string `json:"idleCheckInterval"`
@@ -59,6 +59,9 @@ type DynamicConfigView struct {
 	MaxImportArchiveBytes       int64  `json:"maxImportArchiveBytes"`
 	OutboundHTTPProxy           string `json:"outboundHttpProxy"`
 	ContainerImage              string `json:"containerImage"`
+	PiEnabled                   bool   `json:"piEnabled"`
+	PiContainerImage            string `json:"piContainerImage"`
+	DefaultWorkspace            string `json:"defaultWorkspace"`
 	CubeSandboxTemplateID       string `json:"cubeSandboxTemplateId"`
 	LLMProxyContainerHost       string `json:"llmProxyContainerHost"`
 	AllowSelfRegistration       bool   `json:"allowSelfRegistration"`
@@ -288,6 +291,9 @@ func toDynamicConfigView(c config.Config) DynamicConfigView {
 		MaxImportArchiveBytes:       c.MaxImportArchiveBytes,
 		OutboundHTTPProxy:           c.OutboundHTTPProxy,
 		ContainerImage:              c.ContainerImage,
+		PiEnabled:                   c.PiEnabled,
+		PiContainerImage:            c.PiContainerImage,
+		DefaultWorkspace:            c.DefaultWorkspace,
 		CubeSandboxTemplateID:       c.CubeSandboxTemplateID,
 		LLMProxyContainerHost:       c.LLMProxyContainerHost,
 		AllowSelfRegistration:       c.AllowSelfRegistration,
@@ -337,6 +343,9 @@ func diffContainerFields(oldCfg, newCfg config.Config) []string {
 	}
 	if oldCfg.ContainerImage != newCfg.ContainerImage {
 		affected = append(affected, "containerImage")
+	}
+	if oldCfg.PiContainerImage != newCfg.PiContainerImage {
+		affected = append(affected, "piContainerImage")
 	}
 	if oldCfg.LLMProxyContainerHost != newCfg.LLMProxyContainerHost {
 		affected = append(affected, "llmProxyContainerHost")

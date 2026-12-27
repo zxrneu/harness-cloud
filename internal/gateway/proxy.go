@@ -14,9 +14,17 @@ import (
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
 	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
-// Proxy handles authenticated /u/{tenant}/... HTTP and WebSocket routing to per-tenant DSH instances.
+const (
+	// WorkspaceCookieName stores the active root-path workspace selection (dsh | pi-web | pi-roam).
+	WorkspaceCookieName = "dsh_cloud_workspace"
+	// PiUIHeader tells pi-guest-shim which inner Pi web UI (pi-web | pi-roam) should handle the request.
+	PiUIHeader = "x-dsh-cloud-pi-ui"
+)
+
+// Proxy handles authenticated /u/{tenant}/..., /w/{workspace}, and root-mounted Pi HTTP and WebSocket routing.
 type Proxy struct {
 	auth                  *auth.Authenticator
 	manager               *orchestrator.Manager
@@ -25,7 +33,7 @@ type Proxy struct {
 	workspaceShellEnabled atomic.Bool
 }
 
-// NewProxy constructs a path-prefix stripping multi-tenant reverse proxy.
+// NewProxy constructs a multi-tenant, multi-workspace reverse proxy.
 func NewProxy(a *auth.Authenticator, m *orchestrator.Manager, isPublicHTTPS bool, wakeHoldTimeout time.Duration) *Proxy {
 	if wakeHoldTimeout <= 0 {
 		wakeHoldTimeout = 25 * time.Second
@@ -57,24 +65,6 @@ func (p *Proxy) wakeHoldTimeout() time.Duration {
 		return time.Duration(v)
 	}
 	return 25 * time.Second
-}
-
-// ServeRoot redirects authenticated users to /u/{tenant}/ and unauthenticated browsers to /auth/login.
-func (p *Proxy) ServeRoot(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		http.NotFound(w, r)
-		return
-	}
-	principal, err := p.auth.AuthenticateRequestAndRenew(w, r)
-	if err != nil {
-		http.Redirect(w, r, "/auth/login", http.StatusFound)
-		return
-	}
-	if principal.MustChangePassword {
-		http.Redirect(w, r, "/account?forcePasswordChange=1", http.StatusFound)
-		return
-	}
-	http.Redirect(w, r, "/u/"+principal.TenantID+"/", http.StatusFound)
 }
 
 // ServeTenant routes /u/{tenant} and /u/{tenant}/* with strict tenant isolation, prefix stripping,
@@ -207,13 +197,23 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if wsUpgrade {
-		p.proxyWebSocket(w, r, tenantID, forwardPath, inst)
+		p.proxyWebSocket(w, r, tenantID, store.AgentDSH, store.WorkspaceDSH, forwardPath, inst, false)
 		return
 	}
-	p.proxyHTTP(w, r, tenantID, forwardPath, inst, !passivePoll)
+	p.proxyHTTP(w, r, tenantID, store.AgentDSH, store.WorkspaceDSH, forwardPath, inst, !passivePoll, false)
 }
 
-func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, strippedPath string, inst *orchestrator.ActiveInstance, touchTraffic bool) {
+func (p *Proxy) proxyHTTP(
+	w http.ResponseWriter,
+	r *http.Request,
+	tenantID string,
+	agentType store.AgentType,
+	workspaceKind store.WorkspaceKind,
+	strippedPath string,
+	inst *orchestrator.ActiveInstance,
+	touchTraffic bool,
+	preserveAuth bool,
+) {
 	targetURL, err := url.Parse(inst.Handle.Endpoint)
 	if err != nil {
 		http.Error(w, "invalid upstream endpoint", http.StatusBadGateway)
@@ -225,7 +225,10 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 		http.Error(w, "cross-origin request rejected", http.StatusForbidden)
 		return
 	}
-	prefix := "/u/" + tenantID + "/"
+	prefix := "/"
+	if agentType == store.AgentDSH {
+		prefix = "/u/" + tenantID + "/"
+	}
 	injectShell := p.workspaceShellEnabled.Load() && shouldAttemptShellInjection(r, strippedPath)
 	rp := &httputil.ReverseProxy{
 		Transport:     inst.Handle.Transport,
@@ -246,22 +249,32 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 					out.Header.Set("Origin", scheme+"://"+inst.Handle.UpstreamHost)
 				}
 			} else {
-				// Preserve browser-facing Host so DSH Connection trustedHosts validation passes.
+				// Preserve browser-facing Host so DSH Connection trustedHosts & Pi Web Host/Origin validation pass.
 				out.Host = r.Host
 			}
-			prepareUpstreamHeaders(out.Header, inst.GatewaySecret)
+			prepareUpstreamHeaders(out.Header, inst.GatewaySecret, preserveAuth)
+			if agentType == store.AgentPi {
+				out.Header.Set(PiUIHeader, string(workspaceKind))
+				if p.isPublicHTTPS {
+					out.Header.Set("X-Forwarded-Proto", "https")
+				} else {
+					out.Header.Set("X-Forwarded-Proto", "http")
+				}
+			}
 			if injectShell {
 				out.Header.Set("Accept-Encoding", "identity")
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			if touchTraffic {
-				p.manager.TouchTraffic(tenantID)
+				p.manager.TouchTrafficForAgent(tenantID, agentType)
 			}
 			rewriteSetCookies(resp.Header, prefix, p.isPublicHTTPS)
-			rewriteLocationHeader(resp.Header, prefix)
+			if agentType == store.AgentDSH {
+				rewriteLocationHeader(resp.Header, prefix)
+			}
 			if injectShell {
-				if err := maybeInjectWorkspaceShell(resp, tenantID); err != nil {
+				if err := maybeInjectWorkspaceShellForWorkspace(resp, tenantID, workspaceKind); err != nil {
 					return err
 				}
 			}
@@ -277,7 +290,16 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, stri
 	rp.ServeHTTP(w, r)
 }
 
-func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID, strippedPath string, inst *orchestrator.ActiveInstance) {
+func (p *Proxy) proxyWebSocket(
+	w http.ResponseWriter,
+	r *http.Request,
+	tenantID string,
+	agentType store.AgentType,
+	workspaceKind store.WorkspaceKind,
+	strippedPath string,
+	inst *orchestrator.ActiveInstance,
+	preserveAuth bool,
+) {
 	upstreamConn, err := inst.Handle.DialRaw(r.Context())
 	if err != nil {
 		if r.Context().Err() == nil {
@@ -287,7 +309,7 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID,
 		return
 	}
 	defer upstreamConn.Close()
-	p.manager.TouchTraffic(tenantID)
+	p.manager.TouchTrafficForAgent(tenantID, agentType)
 
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -322,7 +344,15 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID,
 	outReq.TransferEncoding = nil
 	outReq.Header.Del("Content-Length")
 	outReq.Header.Del("Transfer-Encoding")
-	prepareUpstreamHeaders(outReq.Header, inst.GatewaySecret)
+	prepareUpstreamHeaders(outReq.Header, inst.GatewaySecret, preserveAuth)
+	if agentType == store.AgentPi {
+		outReq.Header.Set(PiUIHeader, string(workspaceKind))
+		if p.isPublicHTTPS {
+			outReq.Header.Set("X-Forwarded-Proto", "https")
+		} else {
+			outReq.Header.Set("X-Forwarded-Proto", "http")
+		}
+	}
 
 	if err := outReq.Write(upstreamConn); err != nil {
 		return
@@ -338,7 +368,7 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID,
 			return
 		}
 		if clientTracker.feed(buffered) {
-			p.manager.TouchTraffic(tenantID)
+			p.manager.TouchTrafficForAgent(tenantID, agentType)
 		}
 		if _, err := upstreamConn.Write(buffered); err != nil {
 			return
@@ -347,11 +377,11 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, tenantID,
 
 	done := make(chan struct{}, 2)
 	go func() {
-		copyWSWithTouch(upstreamConn, clientConn, clientTracker, func() { p.manager.TouchTraffic(tenantID) })
+		copyWSWithTouch(upstreamConn, clientConn, clientTracker, func() { p.manager.TouchTrafficForAgent(tenantID, agentType) })
 		done <- struct{}{}
 	}()
 	go func() {
-		copyWSWithTouch(clientConn, upstreamConn, upstreamTracker, func() { p.manager.TouchTraffic(tenantID) })
+		copyWSWithTouch(clientConn, upstreamConn, upstreamTracker, func() { p.manager.TouchTrafficForAgent(tenantID, agentType) })
 		done <- struct{}{}
 	}()
 	<-done
@@ -549,14 +579,17 @@ func (t *wsFrameActivityTracker) advanceAfterLength() {
 }
 
 // prepareUpstreamHeaders removes spoofed x-dsh-cloud-* headers and outer gateway credentials
-// (Authorization and platform session cookies) before injecting the per-boot gateway secret.
-func prepareUpstreamHeaders(h http.Header, gatewaySecret string) {
+// (platform session cookies and, unless preserveAuth is true for Cookie-authenticated Pi Roam,
+// Authorization) before injecting the per-boot gateway secret.
+func prepareUpstreamHeaders(h http.Header, gatewaySecret string, preserveAuth bool) {
 	for k := range h {
 		if strings.HasPrefix(strings.ToLower(k), "x-dsh-cloud-") {
 			h.Del(k)
 		}
 	}
-	h.Del("Authorization")
+	if !preserveAuth {
+		h.Del("Authorization")
+	}
 	stripCloudCookies(h)
 	h.Set(orchestrator.GatewaySecretHeader, gatewaySecret)
 }
@@ -576,7 +609,7 @@ func stripCloudCookies(h http.Header) {
 			}
 			name, _, _ := strings.Cut(trimmed, "=")
 			name = strings.TrimSpace(name)
-			if name == auth.SessionCookieName || name == auth.AdminCookieName {
+			if name == auth.SessionCookieName || name == auth.AdminCookieName || name == WorkspaceCookieName {
 				continue
 			}
 			kept = append(kept, trimmed)
@@ -594,14 +627,14 @@ func rewriteLocationHeader(h http.Header, tenantPrefix string) {
 		return
 	}
 	trimmedPrefix := strings.TrimRight(tenantPrefix, "/")
-	if loc == trimmedPrefix || strings.HasPrefix(loc, tenantPrefix) {
+	if trimmedPrefix == "" || loc == trimmedPrefix || strings.HasPrefix(loc, tenantPrefix) {
 		return
 	}
 	h.Set("Location", trimmedPrefix+loc)
 }
 
-// rewriteSetCookies drops platform session cookies, strips Domain attributes (preventing subdomain
-// cookie tossing), scopes Path to /u/<tenant>/, and enforces Secure on HTTPS.
+// rewriteSetCookies drops platform session/workspace cookies, strips Domain attributes (preventing subdomain
+// cookie tossing), scopes Path to tenantPrefix, and enforces Secure on HTTPS.
 func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
 	raw := h.Values("Set-Cookie")
 	if len(raw) == 0 {
@@ -615,7 +648,7 @@ func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
 		}
 		cookieName, _, _ := strings.Cut(strings.TrimSpace(parts[0]), "=")
 		cookieName = strings.TrimSpace(cookieName)
-		if cookieName == "" || cookieName == auth.SessionCookieName || cookieName == auth.AdminCookieName {
+		if cookieName == "" || cookieName == auth.SessionCookieName || cookieName == auth.AdminCookieName || cookieName == WorkspaceCookieName {
 			continue
 		}
 		filtered := make([]string, 0, len(parts)+2)

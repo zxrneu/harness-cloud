@@ -14,6 +14,8 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
     document.getElementById('dsh-cloud-shell-script') ||
     document.currentScript;
   const tenantFromAttr = currentScript ? (currentScript.getAttribute('data-tenant') || '').trim() : '';
+  const workspaceFromAttr = currentScript ? (currentScript.getAttribute('data-workspace') || '').trim() : '';
+  const agentFromAttr = currentScript ? (currentScript.getAttribute('data-agent') || '').trim() : '';
 
   function resolveTenantId() {
     if (tenantFromAttr) return tenantFromAttr;
@@ -22,6 +24,15 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
   }
 
   const TENANT_ID = resolveTenantId();
+  const WORKSPACE_KIND = workspaceFromAttr || (window.location.pathname.startsWith('/u/') ? 'dsh' : 'pi-web');
+  const AGENT_TYPE = agentFromAttr || (WORKSPACE_KIND === 'dsh' ? 'dsh' : 'pi');
+  const AGENT_QUERY = 'agent=' + encodeURIComponent(AGENT_TYPE);
+  const WORKSPACE_LABELS = {
+    dsh: 'DSH',
+    'pi-web': 'Pi Web',
+    'pi-roam': 'Pi Roam',
+  };
+  const WORKSPACE_LABEL = WORKSPACE_LABELS[WORKSPACE_KIND] || 'DSH';
 
   const TEMPLATE = document.createElement('template');
   TEMPLATE.innerHTML = TEMPLATE_HTML;
@@ -103,8 +114,15 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
         this.shadowRoot.appendChild(st);
       }
       this.shadowRoot.appendChild(TEMPLATE.content.cloneNode(true));
+      this.$('pill-ws').textContent = WORKSPACE_LABEL;
       this.$('pill-tenant').textContent = TENANT_ID;
+      this.$('drawer-title').textContent = WORKSPACE_KIND === 'dsh' ? 'DeepSeek Harness' : ('Pi Agent · ' + WORKSPACE_LABEL);
       this.$('drawer-tenant').textContent = '@' + TENANT_ID;
+      this.shadowRoot.querySelectorAll('.ws-chip').forEach((chip) => {
+        const isCurrent = chip.getAttribute('data-ws') === WORKSPACE_KIND;
+        chip.classList.toggle('is-active', isCurrent);
+        if (isCurrent) chip.setAttribute('aria-current', 'page');
+      });
     }
 
     applyTheme(pref) {
@@ -470,7 +488,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
     async pollStatus(immediate) {
       if (this.authExpired) return;
       try {
-        const res = await fetch('/cloud-api/v1/me/status', {
+        const res = await fetch('/cloud-api/v1/me/status?' + AGENT_QUERY, {
           credentials: 'same-origin',
           cache: 'no-store',
         });
@@ -517,6 +535,10 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
     }
 
     renderStatus(s, prevState) {
+      const swSection = this.$('ws-switcher-section');
+      if (swSection) {
+        swSection.hidden = !s.piEnabled;
+      }
       const state = s.state || 'stopped';
       if (state === 'running') {
         this.dismissedStoppedCycle = false;
@@ -680,7 +702,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       btn.textContent = '正在唤醒工作区…';
       err.hidden = true;
       try {
-        const res = await fetch('/cloud-api/v1/me/start', {
+        const res = await fetch('/cloud-api/v1/me/start?' + AGENT_QUERY, {
           method: 'POST',
           credentials: 'same-origin',
         });
@@ -712,7 +734,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       diskEl.textContent = '统计中…';
       btn.disabled = true;
       try {
-        const res = await fetch('/cloud-api/v1/me/disk-usage', {
+        const res = await fetch('/cloud-api/v1/me/disk-usage?' + AGENT_QUERY, {
           credentials: 'same-origin',
           cache: 'no-store',
         });
@@ -780,7 +802,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       this.$('btn-stop').disabled = true;
       this.$('btn-restart').disabled = true;
       try {
-        const url = '/cloud-api/v1/me/' + action + (force ? '?force=1' : '');
+        const url = '/cloud-api/v1/me/' + action + '?' + AGENT_QUERY + (force ? '&force=1' : '');
         const res = await fetch(url, { method: 'POST', credentials: 'same-origin' });
         if (res.status === 409) {
           this.pendingForceAction = action;
@@ -834,7 +856,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       out.textContent = '正在读取运行日志…';
       note.hidden = true;
       try {
-        const res = await fetch('/cloud-api/v1/me/logs?tail=' + encodeURIComponent(tail), {
+        const res = await fetch('/cloud-api/v1/me/logs?' + AGENT_QUERY + '&tail=' + encodeURIComponent(tail), {
           credentials: 'same-origin',
           cache: 'no-store',
         });
@@ -897,7 +919,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
         this.showToast('warn', '暂无可下载日志', '请先刷新加载实例日志。');
         return;
       }
-      const filename = 'dsh-cloud-' + TENANT_ID + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.log';
+      const filename = 'dsh-cloud-' + TENANT_ID + '-' + AGENT_TYPE + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.log';
       Common.downloadTextFile(filename, this.lastLogsText);
     }
 

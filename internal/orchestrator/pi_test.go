@@ -1,0 +1,221 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/config"
+	"github.com/deepseek-ai/dsh-cloud/internal/llmproxy"
+	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
+)
+
+type piFakeDriver struct {
+	dataDir string
+	mu      sync.Mutex
+	servers map[string]*httptest.Server
+	specs   map[string]runtime.StartSpec
+	stopped []string
+	logReqs []string
+}
+
+func (d *piFakeDriver) Name() string { return "podman" }
+
+func (d *piFakeDriver) SupportsAgent(agentType string) bool {
+	return agentType == "dsh" || agentType == "pi"
+}
+
+func (d *piFakeDriver) EnsureVolume(ctx context.Context, tenantID string, quota int64) (string, error) {
+	return d.EnsureAgentVolume(ctx, tenantID, "dsh", quota)
+}
+
+func (d *piFakeDriver) EnsureAgentVolume(_ context.Context, tenantID, agentType string, _ int64) (string, error) {
+	sub := "home"
+	if agentType == "pi" {
+		sub = "pi-home"
+	}
+	p := filepath.Join(d.dataDir, "tenants", tenantID, sub)
+	if err := os.MkdirAll(p, 0o700); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+func (d *piFakeDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.InstanceHandle, error) {
+	key := spec.TenantID + ":" + spec.AgentType
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == GuestStatusPath {
+			if r.Header.Get(GatewaySecretHeader) != spec.GatewaySecret {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(GuestStatus{Ready: true})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	d.mu.Lock()
+	if d.servers == nil {
+		d.servers = make(map[string]*httptest.Server)
+		d.specs = make(map[string]runtime.StartSpec)
+	}
+	d.servers[key] = srv
+	d.specs[key] = spec
+	d.mu.Unlock()
+	addr := srv.Listener.Addr().String()
+	return &runtime.InstanceHandle{
+		RuntimeID: "cid-" + spec.TenantID + "-" + spec.AgentType,
+		Endpoint:  srv.URL,
+		Transport: srv.Client().Transport,
+		DialRaw: func(ctx context.Context) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		},
+	}, nil
+}
+
+func (d *piFakeDriver) Stop(ctx context.Context, tenantID, runtimeID string, grace time.Duration) error {
+	return d.StopForAgent(ctx, tenantID, "dsh", runtimeID, grace)
+}
+
+func (d *piFakeDriver) StopForAgent(_ context.Context, tenantID, agentType, _ string, _ time.Duration) error {
+	key := tenantID + ":" + agentType
+	d.mu.Lock()
+	d.stopped = append(d.stopped, key)
+	if srv := d.servers[key]; srv != nil {
+		srv.Close()
+		delete(d.servers, key)
+	}
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *piFakeDriver) ListManaged(_ context.Context) ([]runtime.ManagedInstance, error) {
+	return nil, nil
+}
+
+func (d *piFakeDriver) ReadLogs(ctx context.Context, tenantID, runtimeID string, tail int) (string, error) {
+	return d.ReadLogsForAgent(ctx, tenantID, "dsh", runtimeID, tail)
+}
+
+func (d *piFakeDriver) ReadLogsForAgent(_ context.Context, tenantID, agentType, _ string, _ int) (string, error) {
+	key := tenantID + ":" + agentType
+	d.mu.Lock()
+	d.logReqs = append(d.logReqs, key)
+	d.mu.Unlock()
+	return "logs for " + key, nil
+}
+
+func TestMultiAgentPiLifecycleProvisionQuotasAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.BootTimeout = 5 * time.Second
+	cfg.PiEnabled = false
+	cfg.MasterDeepSeekAPIKey = "sk-master"
+	_ = cfg.Validate()
+
+	st, err := store.Open(filepath.Join(dir, "pi-orch.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	lp, _ := llmproxy.New("https://api.deepseek.com", "sk-master", st)
+	ctx := context.Background()
+
+	// 1. Plain fakeDriver does not implement AgentVolumeEnsurer -> ErrPiUnsupportedByDriver when PiEnabled=true.
+	cfgEnabled := cfg
+	cfgEnabled.PiEnabled = true
+	plainMgr := NewManager(cfgEnabled, st, &fakeDriver{dataDir: dir}, lp, nil)
+	if plainMgr.PiAvailable() {
+		t.Fatal("expected PiAvailable=false for driver without AgentVolumeEnsurer")
+	}
+	if _, err := plainMgr.EnsureRunningForAgent(ctx, "alice", store.AgentPi); !errors.Is(err, ErrPiUnsupportedByDriver) {
+		t.Fatalf("expected ErrPiUnsupportedByDriver, got %v", err)
+	}
+
+	// 2. Multi-agent driver with PiEnabled=false -> ErrPiDisabled.
+	drv := &piFakeDriver{dataDir: dir}
+	mgr := NewManager(cfg, st, drv, lp, nil)
+	defer mgr.Shutdown(ctx)
+	if mgr.PiAvailable() {
+		t.Fatal("expected PiAvailable=false when PiEnabled=false")
+	}
+	if _, err := mgr.EnsureRunningForAgent(ctx, "alice", store.AgentPi); !errors.Is(err, ErrPiDisabled) {
+		t.Fatalf("expected ErrPiDisabled, got %v", err)
+	}
+
+	// 3. Hot-enable Pi -> both DSH and Pi can run concurrently for alice.
+	mgr.UpdateConfig(cfgEnabled)
+	if !mgr.PiAvailable() {
+		t.Fatal("expected PiAvailable=true after hot-enabling PiEnabled")
+	}
+
+	dshView, err := mgr.ProvisionTenantForAgent(ctx, "alice", store.AgentDSH, nil, nil, true)
+	if err != nil || dshView.AgentType != store.AgentDSH || dshView.State != store.StateRunning {
+		t.Fatalf("ProvisionTenantForAgent dsh: view=%+v err=%v", dshView, err)
+	}
+	// Adding Pi row for existing tenant alice must succeed; adding duplicate Pi must fail with ErrTenantAlreadyExists.
+	piView, err := mgr.ProvisionTenantForAgent(ctx, "alice", store.AgentPi, nil, nil, true)
+	if err != nil || piView.AgentType != store.AgentPi || piView.State != store.StateRunning {
+		t.Fatalf("ProvisionTenantForAgent pi on existing tenant: view=%+v err=%v", piView, err)
+	}
+	if _, err := mgr.ProvisionTenantForAgent(ctx, "alice", store.AgentPi, nil, nil, false); !errors.Is(err, ErrTenantAlreadyExists) {
+		t.Fatalf("expected ErrTenantAlreadyExists for duplicate (alice, pi), got %v", err)
+	}
+	if mgr.RunningCount() != 2 {
+		t.Fatalf("expected RunningCount=2 (dsh + pi), got %d", mgr.RunningCount())
+	}
+
+	// Verify Pi StartSpec received rendered models.json and default provider/model.
+	drv.mu.Lock()
+	piSpec := drv.specs["alice:pi"]
+	drv.mu.Unlock()
+	if piSpec.PiModelsFile == "" || piSpec.DefaultLLMProvider != "deepseek" || piSpec.DefaultLLMModel != "deepseek-chat" {
+		t.Fatalf("unexpected Pi StartSpec: models=%q defProv=%q defModel=%q", piSpec.PiModelsFile, piSpec.DefaultLLMProvider, piSpec.DefaultLLMModel)
+	}
+
+	// ReadInstanceLogsForAgent routes through MultiAgentDriver.ReadLogsForAgent.
+	logsView, err := mgr.ReadInstanceLogsForAgent(ctx, "alice", store.AgentPi, 50)
+	if err != nil || !strings.Contains(logsView.Logs, "logs for alice:pi") {
+		t.Fatalf("unexpected Pi logsView: %+v err=%v", logsView, err)
+	}
+
+	// 4. Pi-only tenant bob: UpdateTenantQuotas must succeed without failing on missing DSH row.
+	if _, err := mgr.ProvisionTenantForAgent(ctx, "bob", store.AgentPi, nil, nil, false); err != nil {
+		t.Fatalf("ProvisionTenantForAgent bob pi-only: %v", err)
+	}
+	newQuota := int64(99999)
+	qView, err := mgr.UpdateTenantQuotas(ctx, "bob", &newQuota, nil, false)
+	if err != nil || qView.AgentType != store.AgentPi || qView.LLMTokenQuota != 99999 {
+		t.Fatalf("UpdateTenantQuotas on pi-only tenant bob: view=%+v err=%v", qView, err)
+	}
+
+	// 5. Stop Pi leaves DSH running and calls StopForAgent("alice", "pi", ...).
+	if err := mgr.StopInstanceForAgent(ctx, "alice", store.AgentPi, true); err != nil {
+		t.Fatalf("StopInstanceForAgent pi: %v", err)
+	}
+	if _, running := mgr.GetRunningForAgent("alice", store.AgentDSH); !running {
+		t.Fatal("stopping Pi must not stop DSH")
+	}
+	if _, running := mgr.GetRunningForAgent("alice", store.AgentPi); running {
+		t.Fatal("expected Pi to be stopped")
+	}
+
+	// 6. DeleteTenant stops remaining DSH and removes both volumes when deleteVolume=true.
+	if err := mgr.DeleteTenant(ctx, "alice", true, true); err != nil {
+		t.Fatalf("DeleteTenant alice: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "tenants", "alice")); !os.IsNotExist(err) {
+		t.Fatalf("expected alice tenant dir removed, stat err=%v", err)
+	}
+}

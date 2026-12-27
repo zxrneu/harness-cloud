@@ -1,0 +1,399 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
+)
+
+func (p *Proxy) setWorkspaceCookie(w http.ResponseWriter, ws store.WorkspaceKind) {
+	ws = store.NormalizeWorkspaceKindOrDefault(string(ws))
+	http.SetCookie(w, &http.Cookie{
+		Name:     WorkspaceCookieName,
+		Value:    string(ws),
+		Path:     "/",
+		MaxAge:   30 * 24 * 3600,
+		HttpOnly: true,
+		Secure:   p.isPublicHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (p *Proxy) readWorkspaceCookie(r *http.Request) store.WorkspaceKind {
+	c, err := r.Cookie(WorkspaceCookieName)
+	if err != nil {
+		return ""
+	}
+	ws, err := store.NormalizeWorkspaceKind(c.Value)
+	if err != nil {
+		return ""
+	}
+	return ws
+}
+
+func (p *Proxy) resolveEffectiveWorkspace(r *http.Request, principal auth.Principal) store.WorkspaceKind {
+	piAvail := p.manager.PiAvailable()
+	if ws := p.readWorkspaceCookie(r); ws != "" {
+		if ws == store.WorkspaceDSH || piAvail {
+			return ws
+		}
+		return store.WorkspaceDSH
+	}
+	if principal.DefaultWorkspace != "" {
+		ws := store.NormalizeWorkspaceKindOrDefault(string(principal.DefaultWorkspace))
+		if ws == store.WorkspaceDSH || piAvail {
+			return ws
+		}
+		return store.WorkspaceDSH
+	}
+	cfgWS := store.NormalizeWorkspaceKindOrDefault(p.manager.ConfigSnapshot().DefaultWorkspace)
+	if cfgWS == store.WorkspaceDSH || piAvail {
+		return cfgWS
+	}
+	return store.WorkspaceDSH
+}
+
+// ServeRoot is retained as an alias for ServeRootOrPi for backward compatibility.
+func (p *Proxy) ServeRoot(w http.ResponseWriter, r *http.Request) {
+	p.ServeRootOrPi(w, r)
+}
+
+// ServeWorkspaceSwitch handles GET /w/{workspace} (dsh | pi-web | pi-roam), updating the active
+// workspace cookie, waking the target agent container if needed, and initiating seamless Pi Roam owner SSO.
+func (p *Proxy) ServeWorkspaceSwitch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	wsRaw := r.PathValue("workspace")
+	if wsRaw == "" {
+		wsRaw = strings.Trim(strings.TrimPrefix(r.URL.Path, "/w/"), "/")
+	}
+	ws, err := store.NormalizeWorkspaceKind(wsRaw)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	principal, err := p.auth.AuthenticateRequestAndRenew(w, r)
+	if err != nil {
+		if wantsHTML(r) {
+			http.Redirect(w, r, "/auth/login?next="+url.QueryEscape("/w/"+string(ws)), http.StatusFound)
+			return
+		}
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if principal.MustChangePassword {
+		if wantsHTML(r) {
+			http.Redirect(w, r, "/account?forcePasswordChange=1", http.StatusFound)
+			return
+		}
+		http.Error(w, "password change required", http.StatusForbidden)
+		return
+	}
+
+	if ws == store.WorkspaceDSH {
+		p.setWorkspaceCookie(w, store.WorkspaceDSH)
+		http.Redirect(w, r, "/u/"+principal.TenantID+"/", http.StatusFound)
+		return
+	}
+
+	if !p.manager.PiAvailable() {
+		if wantsHTML(r) {
+			http.Redirect(w, r, "/account?piUnavailable=1", http.StatusFound)
+			return
+		}
+		http.Error(w, "pi agent is unavailable on this node", http.StatusServiceUnavailable)
+		return
+	}
+
+	p.setWorkspaceCookie(w, ws)
+
+	inst, running := p.manager.GetRunningForAgent(principal.TenantID, store.AgentPi)
+	if !running {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		p.manager.StartWakeAsyncForAgent(principal.TenantID, store.AgentPi)
+		targetURL := "/"
+		if ws == store.WorkspacePiRoam {
+			targetURL = "/w/pi-roam"
+		}
+		serveWakingPageForWorkspace(w, principal.TenantID, ws, targetURL)
+		return
+	}
+
+	if ws == store.WorkspacePiWeb {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	p.servePiRoamSSO(w, r, principal.TenantID, inst)
+}
+
+func (p *Proxy) servePiRoamSSO(w http.ResponseWriter, r *http.Request, tenantID string, inst *orchestrator.ActiveInstance) {
+	targetURL, err := url.Parse(inst.Handle.Endpoint)
+	if err != nil {
+		http.Error(w, "invalid upstream endpoint", http.StatusBadGateway)
+		return
+	}
+	targetURL.Path = orchestrator.PiRoamSSOPath
+	targetURL.RawQuery = ""
+
+	ssoCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ssoCtx, http.MethodGet, targetURL.String(), nil)
+	if err != nil {
+		http.Error(w, "failed to prepare pi roam sso request", http.StatusInternalServerError)
+		return
+	}
+	req.Host = r.Host
+	req.Header.Set(orchestrator.GatewaySecretHeader, inst.GatewaySecret)
+	if p.isPublicHTTPS {
+		req.Header.Set("X-Forwarded-Proto", "https")
+	} else {
+		req.Header.Set("X-Forwarded-Proto", "http")
+	}
+
+	client := &http.Client{
+		Transport: inst.Handle.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) && r.Context().Err() == nil {
+			go p.manager.EvictIfUnhealthy(tenantID, inst)
+		}
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "pi roam sso unavailable: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusSeeOther || resp.StatusCode == http.StatusTemporaryRedirect {
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		if strings.HasPrefix(loc, "/_pi-roam/") {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+			p.manager.TouchTrafficForAgent(tenantID, store.AgentPi)
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, loc, http.StatusFound)
+			return
+		}
+	}
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	msg := strings.TrimSpace(string(bodyBytes))
+	if msg == "" {
+		msg = "pi roam owner sign-in failed"
+	}
+	w.Header().Set("Retry-After", "2")
+	http.Error(w, msg, http.StatusServiceUnavailable)
+}
+
+// ServeRootOrPi serves the catch-all "/" route:
+//   - On "/", redirects DSH users to /u/{tenant}/ or proxies active Pi Web / Pi Roam workspaces.
+//   - On non-reserved subpaths, deterministically routes Pi Web and Pi Roam assets, APIs, and WebSockets
+//     without waking Pi for unknown paths when the user is in DSH mode.
+func (p *Proxy) ServeRootOrPi(w http.ResponseWriter, r *http.Request) {
+	cleanPath := path.Clean("/" + r.URL.Path)
+	forwardPath := cleanPath
+	if forwardPath != "/" && strings.HasSuffix(r.URL.Path, "/") {
+		forwardPath += "/"
+	}
+
+	if cleanPath == orchestrator.GuestStatusPath || cleanPath == "/_dsh_cloud" || strings.HasPrefix(cleanPath, "/_dsh_cloud/") {
+		http.NotFound(w, r)
+		return
+	}
+
+	wsUpgrade := isWebSocketUpgrade(r)
+	if r.URL.Path == "/" {
+		var (
+			principal auth.Principal
+			err       error
+		)
+		if wsUpgrade {
+			principal, err = p.auth.AuthenticateRequest(r)
+		} else {
+			principal, err = p.auth.AuthenticateRequestAndRenew(w, r)
+		}
+		if err != nil {
+			if !wsUpgrade && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+				http.Redirect(w, r, "/auth/login", http.StatusFound)
+				return
+			}
+			http.Error(w, "authentication required", http.StatusUnauthorized)
+			return
+		}
+		if principal.MustChangePassword {
+			if wantsHTML(r) {
+				http.Redirect(w, r, "/account?forcePasswordChange=1", http.StatusFound)
+				return
+			}
+			http.Error(w, "password change required", http.StatusForbidden)
+			return
+		}
+
+		cookieWS := p.readWorkspaceCookie(r)
+		ws := p.resolveEffectiveWorkspace(r, principal)
+		if ws == store.WorkspaceDSH {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Allow", "GET, HEAD")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			http.Redirect(w, r, "/u/"+principal.TenantID+"/", http.StatusFound)
+			return
+		}
+		// When a user whose default workspace is pi-roam visits "/" without an active pi-roam workspace
+		// cookie yet, route through /w/pi-roam so the workspace cookie is set and Pi Roam owner SSO runs.
+		if ws == store.WorkspacePiRoam && cookieWS != store.WorkspacePiRoam && !wsUpgrade && r.Method == http.MethodGet {
+			http.Redirect(w, r, "/w/pi-roam", http.StatusFound)
+			return
+		}
+		if ws == store.WorkspacePiWeb && cookieWS == "" && !wsUpgrade {
+			p.setWorkspaceCookie(w, store.WorkspacePiWeb)
+		}
+		p.servePiRequest(w, r, principal, ws, "/", "/")
+		return
+	}
+
+	targetWS, matched := resolvePiUIForSubpath(cleanPath, p.readWorkspaceCookie(r))
+	if !matched || !p.manager.PiAvailable() {
+		http.NotFound(w, r)
+		return
+	}
+
+	passivePoll := !wsUpgrade && isPiPassivePoll(r, cleanPath)
+	var (
+		principal auth.Principal
+		err       error
+	)
+	if wsUpgrade || passivePoll {
+		principal, err = p.auth.AuthenticateRequest(r)
+	} else {
+		principal, err = p.auth.AuthenticateRequestAndRenew(w, r)
+	}
+	if err != nil {
+		if wantsHTML(r) {
+			loginTarget := "/auth/login"
+			if next := auth.SanitizeNextURL(r.URL.RequestURI()); next != "" {
+				loginTarget += "?next=" + url.QueryEscape(next)
+			}
+			http.Redirect(w, r, loginTarget, http.StatusFound)
+			return
+		}
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	if principal.MustChangePassword {
+		if wantsHTML(r) {
+			http.Redirect(w, r, "/account?forcePasswordChange=1", http.StatusFound)
+			return
+		}
+		http.Error(w, "password change required", http.StatusForbidden)
+		return
+	}
+
+	p.servePiRequest(w, r, principal, targetWS, cleanPath, forwardPath)
+}
+
+func resolvePiUIForSubpath(cleanPath string, cookieWS store.WorkspaceKind) (store.WorkspaceKind, bool) {
+	switch {
+	case cleanPath == "/_next" || strings.HasPrefix(cleanPath, "/_next/"),
+		cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/"),
+		cleanPath == "/sw.js",
+		cleanPath == "/manifest.webmanifest":
+		return store.WorkspacePiWeb, true
+	case cleanPath == "/_pi-roam" || strings.HasPrefix(cleanPath, "/_pi-roam/"),
+		cleanPath == "/_p4" || strings.HasPrefix(cleanPath, "/_p4/"),
+		cleanPath == "/chord" || strings.HasPrefix(cleanPath, "/chord/"),
+		cleanPath == "/x" || strings.HasPrefix(cleanPath, "/x/"),
+		cleanPath == "/v1" || strings.HasPrefix(cleanPath, "/v1/"):
+		return store.WorkspacePiRoam, true
+	}
+	if cookieWS == store.WorkspacePiWeb || cookieWS == store.WorkspacePiRoam {
+		return cookieWS, true
+	}
+	return "", false
+}
+
+func isPiPassivePoll(r *http.Request, cleanPath string) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	switch cleanPath {
+	case "/sw.js", "/manifest.webmanifest":
+		return true
+	case "/api/sessions":
+		return r.URL.Query().Get("summary") == "1"
+	default:
+		return false
+	}
+}
+
+func (p *Proxy) servePiRequest(w http.ResponseWriter, r *http.Request, principal auth.Principal, targetWS store.WorkspaceKind, cleanPath, forwardPath string) {
+	wsUpgrade := isWebSocketUpgrade(r)
+	passivePoll := !wsUpgrade && isPiPassivePoll(r, cleanPath)
+
+	if wsUpgrade {
+		if r.Method != http.MethodGet {
+			http.Error(w, "websocket upgrade requires GET", http.StatusMethodNotAllowed)
+			return
+		}
+		if auth.IsCrossSiteRequest(r) {
+			http.Error(w, "cross-origin websocket rejected", http.StatusForbidden)
+			return
+		}
+	}
+
+	inst, running := p.manager.GetRunningForAgent(principal.TenantID, store.AgentPi)
+	if !running {
+		if wsUpgrade || passivePoll || r.Method == http.MethodHead {
+			w.Header().Set("Retry-After", "5")
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			http.Error(w, "pi instance stopped; reload or open /w/pi-web to wake", http.StatusServiceUnavailable)
+			return
+		}
+		if r.Method == http.MethodGet && wantsHTML(r) && (cleanPath == "/" || cleanPath == "/index.html" || strings.HasPrefix(cleanPath, "/_pi-roam/")) {
+			p.manager.StartWakeAsyncForAgent(principal.TenantID, store.AgentPi)
+			targetURL := "/"
+			if targetWS == store.WorkspacePiRoam {
+				targetURL = "/w/pi-roam"
+			}
+			serveWakingPageForWorkspace(w, principal.TenantID, targetWS, targetURL)
+			return
+		}
+		holdCtx, cancel := context.WithTimeout(r.Context(), p.wakeHoldTimeout())
+		defer cancel()
+		var bootErr error
+		inst, bootErr = p.manager.EnsureRunningForAgent(holdCtx, principal.TenantID, store.AgentPi)
+		if bootErr != nil {
+			w.Header().Set("Retry-After", "3")
+			http.Error(w, "pi instance waking; retry shortly: "+bootErr.Error(), http.StatusServiceUnavailable)
+			return
+		}
+	}
+
+	preserveAuth := principal.AuthViaCookie && targetWS == store.WorkspacePiRoam
+	if wsUpgrade {
+		p.proxyWebSocket(w, r, principal.TenantID, store.AgentPi, targetWS, forwardPath, inst, preserveAuth)
+		return
+	}
+	p.proxyHTTP(w, r, principal.TenantID, store.AgentPi, targetWS, forwardPath, inst, !passivePoll, preserveAuth)
+}

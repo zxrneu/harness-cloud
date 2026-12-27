@@ -51,15 +51,15 @@
       <div class="wake-head">
         <div class="wake-spinner" id="spinner" aria-hidden="true"></div>
         <div>
-          <h1 id="title" style="margin:0 0 0.2rem;font-size:1.12rem;">正在唤醒你的 DeepSeek Harness 工作区</h1>
-          <p class="muted-text">正在为 <code>{{TENANT_ID}}</code> 挂载独立持久化卷 <code>/home/dsh</code> 并启动隔离实例…</p>
+          <h1 id="title" style="margin:0 0 0.2rem;font-size:1.12rem;">正在唤醒你的 {{WORKSPACE_TITLE}} 工作区</h1>
+          <p class="muted-text">正在为 <code>{{TENANT_ID}}</code> 挂载独立持久化卷 <code>{{VOLUME_HINT}}</code> 并启动隔离实例…</p>
         </div>
       </div>
 
       <ol class="wake-steps" id="steps">
         <li class="wake-step is-done" id="step-1"><span class="step-dot"></span><span>校验身份并确认持久化数据卷</span></li>
         <li class="wake-step is-active" id="step-2"><span class="step-dot"></span><span>启动隔离运行环境并注入一次性安全凭证</span></li>
-        <li class="wake-step" id="step-3"><span class="step-dot"></span><span>等待 DSH 服务就绪并自动进入工作区</span></li>
+        <li class="wake-step" id="step-3"><span class="step-dot"></span><span>等待 {{SERVICE_LABEL}} 服务就绪并自动进入工作区</span></li>
       </ol>
 
       <div class="wake-meta">
@@ -86,7 +86,9 @@
   <script>
     (function () {
       var tenant = '{{TENANT_ID}}';
-      var target = '/u/{{TENANT_ID}}/';
+      var agent = '{{AGENT_TYPE}}';
+      var agentQuery = agent ? ('?agent=' + encodeURIComponent(agent)) : '';
+      var target = '{{TARGET_URL}}';
       var statusEl = document.getElementById('status');
       var elapsedEl = document.getElementById('elapsed');
       var errorEl = document.getElementById('error');
@@ -153,7 +155,7 @@
         step2.className = 'wake-step is-active';
         step3.className = 'wake-step';
         statusEl.textContent = '状态：starting';
-        fetch('/cloud-api/v1/me/start', { method: 'POST', credentials: 'same-origin' })
+        fetch('/cloud-api/v1/me/start' + agentQuery, { method: 'POST', credentials: 'same-origin' })
           .then(function (r) {
             if (!r.ok) return r.text().then(function (t) { showError((t || '').trim()); });
             retryBtn.disabled = false;
@@ -179,6 +181,7 @@
           '=== dsh-cloud 唤醒诊断信息 ===',
           '时间: ' + new Date().toISOString(),
           '租户: ' + tenant,
+          'Agent: ' + (agent || 'dsh'),
           '驱动 / 节点: ' + ((lastStatus && lastStatus.driver) || '—') + ' / ' + ((lastStatus && lastStatus.nodeId) || '—'),
           '状态: ' + ((lastStatus && lastStatus.state) || '—'),
           '错误: ' + (lastErrText || '无'),
@@ -202,7 +205,7 @@
 
       function poll() {
         if (stopped) return;
-        fetch('/cloud-api/v1/me/status', { cache: 'no-store', credentials: 'same-origin' })
+        fetch('/cloud-api/v1/me/status' + agentQuery, { cache: 'no-store', credentials: 'same-origin' })
           .then(function (r) {
             if (r.status === 401) {
               stopped = true;

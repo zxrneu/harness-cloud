@@ -614,3 +614,131 @@ func TestPodmanDriverPastaMapHostLoopbackFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestPodmanDriverPiStartStopAndLogsIsolation(t *testing.T) {
+	dataDir := t.TempDir()
+	piModelsSrc := filepath.Join(t.TempDir(), "models.json")
+	if err := os.WriteFile(piModelsSrc, []byte(`{"providers":{"dsh-cloud":{"apiKey":"$DEEPSEEK_API_KEY"}}}`), 0o600); err != nil {
+		t.Fatalf("write piModelsSrc: %v", err)
+	}
+
+	var calls [][]string
+	d := NewPodmanDriver(PodmanConfig{
+		Binary:       "podman",
+		Image:        "localhost/dsh-cloud-guest:latest",
+		DataDir:      dataDir,
+		DevRepoMount: "/host/dev/dsh-repo",
+	})
+	d.goos = "linux"
+	d.getuid = func() int { return 1000 }
+	d.getgid = func() int { return 1000 }
+	d.pickPort = func() (int, error) { return 42345, nil }
+	d.probePastaLoopback = func(context.Context) bool { return true }
+	d.execCmd = func(_ context.Context, _ bool, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "run" {
+			return "cid-pi-alice\n", nil
+		}
+		if len(args) > 0 && args[0] == "logs" {
+			return "2026-12-27T00:00:00Z pi-cloud-shim listening\n", nil
+		}
+		return "", nil
+	}
+
+	piVol, err := d.EnsureAgentVolume(context.Background(), "alice", "pi", 0)
+	if err != nil {
+		t.Fatalf("EnsureAgentVolume pi: %v", err)
+	}
+	if !strings.HasSuffix(piVol, filepath.Join("tenants", "alice", "pi-home")) {
+		t.Fatalf("unexpected pi volume path: %q", piVol)
+	}
+	if _, err := os.Stat(filepath.Join(piVol, ".pi", "agent")); err != nil {
+		t.Fatalf("expected .pi/agent subdir: %v", err)
+	}
+
+	// Pre-create DSH secret file so we can verify StopForAgent(pi) never touches DSH's secret!
+	dshSecretFile := filepath.Join(dataDir, "runtime-secrets", "alice", "secret", "gateway-secret")
+	if err := os.MkdirAll(filepath.Dir(dshSecretFile), 0o700); err != nil {
+		t.Fatalf("mkdir dsh secret: %v", err)
+	}
+	if err := os.WriteFile(dshSecretFile, []byte("dsh-secret-must-survive\n"), 0o600); err != nil {
+		t.Fatalf("write dsh secret: %v", err)
+	}
+
+	handle, err := d.Start(context.Background(), StartSpec{
+		TenantID:           "alice",
+		AgentType:          "pi",
+		VolumePath:         piVol,
+		PublicBaseURL:      "https://cloud.example.com/",
+		TrustedAuthority:   "cloud.example.com",
+		GatewaySecret:      "pi-secret-12345678901234567890",
+		LLMVirtualToken:    "dsh_vt_pi",
+		LLMProxyBaseURL:    "http://169.254.1.2:18091/internal/llm",
+		PiModelsFile:       piModelsSrc,
+		DefaultLLMProvider: "dsh-cloud",
+		DefaultLLMModel:    "deepseek-chat",
+		CPUMilli:           2000,
+		MemoryBytes:        2 * 1024 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("Start pi: %v", err)
+	}
+	if handle.RuntimeID != "cid-pi-alice" {
+		t.Fatalf("unexpected runtimeID: %q", handle.RuntimeID)
+	}
+
+	var runArgs []string
+	for _, c := range calls {
+		if len(c) > 1 && c[1] == "run" {
+			runArgs = c
+		}
+	}
+	joined := strings.Join(runArgs, " ")
+	for _, want := range []string{
+		"--name dsh-cloud-alice-pi",
+		"--label dsh.cloud.agent=pi",
+		"-e PI_CODING_AGENT_DIR=/home/dsh/.pi/agent",
+		"-e DSH_CLOUD_LLM_MODELS_JSON=/run/dsh-cloud-llm/models.json",
+		"-e DSH_CLOUD_DEFAULT_PROVIDER=dsh-cloud",
+		"-e DSH_CLOUD_DEFAULT_MODEL=deepseek-chat",
+		"localhost/dsh-cloud-pi:latest",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("pi run args missing %q:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "/opt/dsh") {
+		t.Fatalf("pi container must not receive DSH DevRepoMount: %s", joined)
+	}
+
+	// Verify pi secret exists before stop.
+	piSecretFile := filepath.Join(dataDir, "runtime-secrets", "alice", "pi", "secret", "gateway-secret")
+	if _, err := os.Stat(piSecretFile); err != nil {
+		t.Fatalf("expected pi secret file before stop: %v", err)
+	}
+
+	// ReadLogsForAgent with empty runtimeID must resolve dsh-cloud-alice-pi.
+	logs, err := d.ReadLogsForAgent(context.Background(), "alice", "pi", "", 50)
+	if err != nil || !strings.Contains(logs, "pi-cloud-shim listening") {
+		t.Fatalf("ReadLogsForAgent pi: logs=%q err=%v", logs, err)
+	}
+	lastCall := strings.Join(calls[len(calls)-1], " ")
+	if !strings.Contains(lastCall, "dsh-cloud-alice-pi") {
+		t.Fatalf("ReadLogsForAgent pi should target dsh-cloud-alice-pi, got: %s", lastCall)
+	}
+
+	// StopForAgent(pi) with empty runtimeID must target dsh-cloud-alice-pi, clean pi/secret, and preserve DSH secret!
+	if err := d.StopForAgent(context.Background(), "alice", "pi", "", 5*time.Second); err != nil {
+		t.Fatalf("StopForAgent pi: %v", err)
+	}
+	stopCall := strings.Join(calls[len(calls)-1], " ")
+	if !strings.Contains(stopCall, "dsh-cloud-alice-pi") {
+		t.Fatalf("StopForAgent pi should target dsh-cloud-alice-pi, got: %s", stopCall)
+	}
+	if _, err := os.Stat(piSecretFile); !os.IsNotExist(err) {
+		t.Fatalf("expected pi secret file cleaned on StopForAgent(pi), err=%v", err)
+	}
+	if raw, err := os.ReadFile(dshSecretFile); err != nil || string(raw) != "dsh-secret-must-survive\n" {
+		t.Fatalf("StopForAgent(pi) must NOT touch DSH secret file! got raw=%q err=%v", string(raw), err)
+	}
+}

@@ -6,14 +6,53 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
 //go:embed assets/waking.html
 var wakingPageTemplate string
 
 func serveWakingPage(w http.ResponseWriter, tenantID string) {
-	safeTenant := html.EscapeString(tenantID)
-	rendered := strings.ReplaceAll(wakingPageTemplate, "{{TENANT_ID}}", safeTenant)
+	serveWakingPageForWorkspace(w, tenantID, store.WorkspaceDSH, "/u/"+tenantID+"/")
+}
+
+func serveWakingPageForWorkspace(w http.ResponseWriter, tenantID string, ws store.WorkspaceKind, targetURL string) {
+	ws = store.NormalizeWorkspaceKindOrDefault(string(ws))
+	agent := store.AgentForWorkspace(ws)
+	if targetURL == "" {
+		if ws == store.WorkspaceDSH {
+			targetURL = "/u/" + tenantID + "/"
+		} else if ws == store.WorkspacePiRoam {
+			targetURL = "/w/pi-roam"
+		} else {
+			targetURL = "/"
+		}
+	}
+
+	title := "DeepSeek Harness"
+	volumeHint := "/home/dsh"
+	serviceLabel := "DSH"
+	switch ws {
+	case store.WorkspacePiWeb:
+		title = "Pi Agent (Pi Web)"
+		volumeHint = "/home/dsh/.pi"
+		serviceLabel = "Pi Agent"
+	case store.WorkspacePiRoam:
+		title = "Pi Agent (Pi Roam)"
+		volumeHint = "/home/dsh/.pi"
+		serviceLabel = "Pi Agent"
+	}
+
+	r := strings.NewReplacer(
+		"{{TENANT_ID}}", html.EscapeString(tenantID),
+		"{{AGENT_TYPE}}", html.EscapeString(string(agent)),
+		"{{WORKSPACE_TITLE}}", html.EscapeString(title),
+		"{{VOLUME_HINT}}", html.EscapeString(volumeHint),
+		"{{SERVICE_LABEL}}", html.EscapeString(serviceLabel),
+		"{{TARGET_URL}}", html.EscapeString(targetURL),
+	)
+	rendered := r.Replace(wakingPageTemplate)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)

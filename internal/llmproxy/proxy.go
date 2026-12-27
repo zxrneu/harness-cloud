@@ -20,9 +20,10 @@ import (
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
-// TokenRecord binds a per-instance virtual token to one tenant and instance generation.
+// TokenRecord binds a per-instance virtual token to one tenant, agent engine, and instance generation.
 type TokenRecord struct {
 	TenantID  string
+	AgentType string
 	Token     string
 	IssuedAt  time.Time
 	ExpiresAt time.Time
@@ -37,10 +38,10 @@ type Proxy struct {
 	store        *store.Store
 	reverseProxy *httputil.ReverseProxy
 
-	mu        sync.RWMutex
-	byToken   map[string]TokenRecord
-	byTenant  map[string]string
-	providers map[string]store.LLMProviderRecord
+	mu         sync.RWMutex
+	byToken    map[string]TokenRecord
+	byInstance map[string]string // "<tenantID>:<agentType>" -> active virtual token
+	providers  map[string]store.LLMProviderRecord
 }
 
 // New creates a host-side LLM egress proxy forwarding legacy paths to upstreamBaseURL with masterAPIKey
@@ -56,7 +57,7 @@ func New(upstreamBaseURL, masterAPIKey string, st *store.Store) (*Proxy, error) 
 		store:        st,
 		reverseProxy: rp,
 		byToken:      make(map[string]TokenRecord),
-		byTenant:     make(map[string]string),
+		byInstance:   make(map[string]string),
 		providers:    make(map[string]store.LLMProviderRecord),
 	}, nil
 }
@@ -116,14 +117,28 @@ func (p *Proxy) ReloadProviders(ctx context.Context) error {
 	return nil
 }
 
-// IssueVirtualToken mints a fresh per-boot virtual token for tenantID, revoking any prior token.
-// When ttl <= 0, the token remains valid until explicitly revoked via RevokeTenant.
+func tokenInstanceKey(tenantID, agentType string) string {
+	agent := string(store.NormalizeAgentTypeOrDefault(agentType))
+	return tenantID + ":" + agent
+}
+
+// IssueVirtualToken mints a fresh per-boot virtual token for tenantID's default (dsh) instance.
+// When ttl <= 0, the token remains valid until explicitly revoked.
 func (p *Proxy) IssueVirtualToken(tenantID string, ttl time.Duration) (string, error) {
+	return p.IssueVirtualTokenForAgent(tenantID, string(store.AgentDSH), ttl)
+}
+
+// IssueVirtualTokenForAgent mints a fresh per-boot virtual token for (tenantID, agentType),
+// revoking only any prior token for that same (tenantID, agentType) pair so DSH and Pi instances
+// belonging to the same user can run concurrently while sharing tenant quota accounting.
+func (p *Proxy) IssueVirtualTokenForAgent(tenantID, agentType string, ttl time.Duration) (string, error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", fmt.Errorf("llmproxy: generate virtual token: %w", err)
 	}
 	token := "dsh_vt_" + base64.RawURLEncoding.EncodeToString(raw)
+	agent := string(store.NormalizeAgentTypeOrDefault(agentType))
+	instKey := tokenInstanceKey(tenantID, agent)
 	now := time.Now().UTC()
 	var expiresAt time.Time
 	if ttl > 0 {
@@ -132,26 +147,41 @@ func (p *Proxy) IssueVirtualToken(tenantID string, ttl time.Duration) (string, e
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if prev, ok := p.byTenant[tenantID]; ok {
+	if prev, ok := p.byInstance[instKey]; ok {
 		delete(p.byToken, prev)
 	}
 	p.byToken[token] = TokenRecord{
 		TenantID:  tenantID,
+		AgentType: agent,
 		Token:     token,
 		IssuedAt:  now,
 		ExpiresAt: expiresAt,
 	}
-	p.byTenant[tenantID] = token
+	p.byInstance[instKey] = token
 	return token, nil
 }
 
-// RevokeTenant immediately invalidates the active virtual token for tenantID.
-func (p *Proxy) RevokeTenant(tenantID string) {
+// RevokeInstance immediately invalidates the active virtual token for (tenantID, agentType).
+func (p *Proxy) RevokeInstance(tenantID, agentType string) {
+	instKey := tokenInstanceKey(tenantID, agentType)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if prev, ok := p.byTenant[tenantID]; ok {
+	if prev, ok := p.byInstance[instKey]; ok {
 		delete(p.byToken, prev)
-		delete(p.byTenant, tenantID)
+		delete(p.byInstance, instKey)
+	}
+}
+
+// RevokeTenant immediately invalidates all active virtual tokens belonging to tenantID across all agent types.
+func (p *Proxy) RevokeTenant(tenantID string) {
+	prefix := tenantID + ":"
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for k, tok := range p.byInstance {
+		if strings.HasPrefix(k, prefix) {
+			delete(p.byToken, tok)
+			delete(p.byInstance, k)
+		}
 	}
 }
 

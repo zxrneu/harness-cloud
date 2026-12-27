@@ -193,6 +193,12 @@ export function initConfigView(deps: ConfigViewDeps): ConfigViewController {
           `<input type="checkbox" data-cfg-bool="${field.key}"${checked ? ' checked' : ''} />` +
           `<span class="switch-track" aria-hidden="true"></span>` +
         `</label>`;
+    } else if (field.type === 'select') {
+      const curVal = String(val ?? '');
+      const opts = (field.options ?? [])
+        .map((o) => `<option value="${esc(o.value)}"${o.value === curVal ? ' selected' : ''}>${esc(o.label)}</option>`)
+        .join('');
+      controlHTML = `<div class="text-control"><select data-cfg-select="${field.key}" aria-label="${esc(field.label)}">${opts}</select></div>`;
     } else if (field.type === 'secret') {
       const statusText = formatSecretStatusText(d.dynamic, draft.secretAction);
       controlHTML =
@@ -600,10 +606,16 @@ export function initConfigView(deps: ConfigViewDeps): ConfigViewController {
       const el = ev.target;
       if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
       const boolKey = el.getAttribute('data-cfg-bool') as NonSecretFieldKey | null;
+      const selectKey = el.getAttribute('data-cfg-select') as NonSecretFieldKey | null;
       if (boolKey && el instanceof HTMLInputElement) {
         delete draft.pendingResets[boolKey];
         draft.draftValues[boolKey] = el.checked;
         refreshSingleCardState(boolKey);
+      } else if (selectKey && el instanceof HTMLSelectElement) {
+        delete draft.pendingResets[selectKey];
+        draft.draftValues[selectKey] = el.value;
+        fieldErrors[selectKey] = '';
+        refreshSingleCardState(selectKey);
       } else if (el.getAttribute('data-cfg-unit') || el.getAttribute('data-cfg-bytes-unit')) {
         el.dispatchEvent(new Event('input', { bubbles: true }));
       }

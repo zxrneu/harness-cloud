@@ -4,6 +4,7 @@
       <div class="pill" id="pill" role="region" aria-label="dsh-cloud 云端工作区控制">
         <button type="button" class="pill-main" id="pill-open" aria-haspopup="dialog" aria-expanded="false" title="打开云端工作区面板 (Alt+Shift+C)">
           <span class="dot" id="pill-dot"></span>
+          <span class="pill-ws" id="pill-ws">DSH</span>
           <span class="pill-tenant" id="pill-tenant"></span>
           <span class="pill-tag" id="pill-tag" hidden></span>
         </button>
@@ -49,6 +50,17 @@
 
         <div class="drawer-body">
           <div id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+            <section class="section" id="ws-switcher-section" hidden>
+              <div class="section-head">
+                <h2 class="section-title">切换工作区</h2>
+              </div>
+              <div class="ws-switcher" role="navigation" aria-label="工作区切换">
+                <a class="ws-chip" data-ws="dsh" href="/w/dsh">DSH</a>
+                <a class="ws-chip" data-ws="pi-web" href="/w/pi-web">Pi Web</a>
+                <a class="ws-chip" data-ws="pi-roam" href="/w/pi-roam">Pi Roam</a>
+              </div>
+            </section>
+
             <section class="section">
               <div class="section-head">
                 <h2 class="section-title">运行状态</h2>

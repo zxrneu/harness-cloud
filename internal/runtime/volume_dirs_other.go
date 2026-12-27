@@ -55,6 +55,55 @@ func ensureTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirCho
 	return homeDir, nil
 }
 
+// ensurePiTenantVolumeTree creates and optionally chowns tenantDir/pi-home/{.pi/agent,.config/pi/server/default,workspaces/default}.
+func ensurePiTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirChownFunc) (string, error) {
+	if err := os.MkdirAll(tenantDir, 0o700); err != nil {
+		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
+	}
+	fi, err := os.Lstat(tenantDir)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", fmt.Errorf("%s: tenant dir %s is not a real directory", driverLabel, tenantDir)
+	}
+
+	homeDir := filepath.Join(tenantDir, "pi-home")
+	homeReal, err := ensureVolumeSubdirNoFollow(tenantDir, "pi-home", chownDir)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure pi tenant dir %s: %w", driverLabel, homeDir, err)
+	}
+	if !homeReal {
+		return "", fmt.Errorf("%s: pi tenant home dir %s is not a real directory", driverLabel, homeDir)
+	}
+
+	ensureNested := func(segs ...string) error {
+		cur := homeDir
+		for _, seg := range segs {
+			realDir, subErr := ensureVolumeSubdirNoFollow(cur, seg, chownDir)
+			if subErr != nil {
+				return fmt.Errorf("%s: ensure pi tenant dir %s: %w", driverLabel, filepath.Join(cur, seg), subErr)
+			}
+			if !realDir {
+				return nil
+			}
+			cur = filepath.Join(cur, seg)
+		}
+		return nil
+	}
+
+	if err := ensureNested(".pi", "agent"); err != nil {
+		return "", err
+	}
+	if err := ensureNested(".config", "pi", "server", "default"); err != nil {
+		return "", err
+	}
+	if err := ensureNested("workspaces", "default"); err != nil {
+		return "", err
+	}
+	return homeDir, nil
+}
+
 // ensureVolumeSubdirNoFollow ensures a single direct child directory under parent without
 // following symlinks. Returns isRealDir=true only when the child is a real (non-symlink) directory.
 func ensureVolumeSubdirNoFollow(parent, name string, chownDir volumeDirChownFunc) (isRealDir bool, err error) {

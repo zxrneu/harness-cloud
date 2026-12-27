@@ -7,11 +7,17 @@
   const byId = (id) => document.getElementById(id);
 
   let mustChange = false;
+  let piEnabled = false;
+  let currentAgent = 'dsh';
   let statusData = null;
   let diskData = null;
   let lastLogsText = '';
   let toastTimer = null;
   let copyDiagTimer = null;
+
+  function agentQuery() {
+    return 'agent=' + encodeURIComponent(currentAgent);
+  }
 
   // ---------- UI Helpers ----------
   function showMsg(el, kind, text) {
@@ -51,17 +57,62 @@
 
   function syncMustChangeUI() {
     byId('force-change-banner').hidden = !mustChange;
-    const wsBtn = byId('btn-open-workspace');
-    if (mustChange) {
-      wsBtn.setAttribute('aria-disabled', 'true');
-      wsBtn.setAttribute('tabindex', '-1');
-      wsBtn.style.pointerEvents = 'none';
-      wsBtn.style.opacity = '0.5';
+    ['btn-open-workspace', 'btn-open-pi-web', 'btn-open-pi-roam'].forEach((id) => {
+      const btn = byId(id);
+      if (!btn) return;
+      if (mustChange) {
+        btn.setAttribute('aria-disabled', 'true');
+        btn.setAttribute('tabindex', '-1');
+        btn.style.pointerEvents = 'none';
+        btn.style.opacity = '0.5';
+      } else {
+        btn.removeAttribute('aria-disabled');
+        btn.removeAttribute('tabindex');
+        btn.style.pointerEvents = '';
+        btn.style.opacity = '';
+      }
+    });
+  }
+
+  function syncPiUI(enabled) {
+    piEnabled = Boolean(enabled);
+    const piWeb = byId('btn-open-pi-web');
+    const piRoam = byId('btn-open-pi-roam');
+    const tabs = byId('agent-tabs');
+    const wsField = byId('default-workspace-field');
+    if (piWeb) piWeb.hidden = !piEnabled;
+    if (piRoam) piRoam.hidden = !piEnabled;
+    if (tabs) tabs.hidden = !piEnabled;
+    if (wsField) wsField.hidden = !piEnabled;
+    if (!piEnabled && currentAgent !== 'dsh') {
+      setActiveAgent('dsh', false);
+    }
+  }
+
+  function setActiveAgent(agent, reload) {
+    const next = agent === 'pi' && piEnabled ? 'pi' : 'dsh';
+    currentAgent = next;
+    const tabs = byId('agent-tabs');
+    if (tabs) {
+      tabs.querySelectorAll('[data-agent]').forEach((btn) => {
+        btn.setAttribute('aria-pressed', String(btn.dataset.agent === next));
+      });
+    }
+    const heading = byId('backup-heading');
+    const sub = byId('backup-sub');
+    const dirCode = byId('backup-dir-code');
+    if (next === 'pi') {
+      if (heading) heading.textContent = 'Pi Agent (~/.pi) 数据备份与迁移';
+      if (sub) sub.textContent = '导出或恢复 Pi Agent 的 ~/.pi 配置、技能与会话历史；操作前会自动静默停止运行中的 Pi 实例。';
+      if (dirCode) dirCode.textContent = '~/.pi';
     } else {
-      wsBtn.removeAttribute('aria-disabled');
-      wsBtn.removeAttribute('tabindex');
-      wsBtn.style.pointerEvents = '';
-      wsBtn.style.opacity = '';
+      if (heading) heading.textContent = '$DSH_HOME 数据备份与迁移';
+      if (sub) sub.textContent = '与 DeepSeek Harness 桌面端 ~/.dsh 100% 兼容。导出或恢复时会自动静默停止运行中的实例以确保数据一致性。';
+      if (dirCode) dirCode.textContent = '~/.dsh';
+    }
+    if (reload) {
+      loadStatus();
+      loadDiskUsage();
     }
   }
 
@@ -77,6 +128,17 @@
     const p = data.profile || {};
     byId('display-name').value = p.displayName || '';
     byId('email').value = p.email || '';
+    if (typeof p.piEnabled === 'boolean') {
+      syncPiUI(p.piEnabled);
+    }
+    const wsSel = byId('default-workspace');
+    if (wsSel && p.defaultWorkspace) {
+      wsSel.value = p.defaultWorkspace;
+    }
+    const wsBtn = byId('btn-open-workspace');
+    if (wsBtn && p.workspaceUrl) {
+      wsBtn.href = p.workspaceUrl;
+    }
     mustChange = Boolean(p.mustChangePassword);
     syncMustChangeUI();
   }
@@ -89,10 +151,13 @@
   }
 
   async function loadStatus() {
-    const res = await fetch('/cloud-api/v1/me/status', { credentials: 'same-origin', cache: 'no-store' });
+    const res = await fetch('/cloud-api/v1/me/status?' + agentQuery(), { credentials: 'same-origin', cache: 'no-store' });
     if (!res.ok) return;
     const s = await res.json();
     statusData = s;
+    if (typeof s.piEnabled === 'boolean') {
+      syncPiUI(s.piEnabled);
+    }
 
     const badge = byId('ws-state');
     badge.textContent = Common.stateLabel(s.state, 'stopped');
@@ -176,7 +241,7 @@
     byId('ws-disk').textContent = '统计中…';
     byId('btn-refresh-disk').disabled = true;
     try {
-      const res = await fetch('/cloud-api/v1/me/disk-usage', { credentials: 'same-origin', cache: 'no-store' });
+      const res = await fetch('/cloud-api/v1/me/disk-usage?' + agentQuery(), { credentials: 'same-origin', cache: 'no-store' });
       if (!res.ok) {
         byId('ws-disk').textContent = '统计失败';
         return;
@@ -214,7 +279,7 @@
     out.textContent = '正在加载运行日志…';
     notice.hidden = true;
     try {
-      const res = await fetch('/cloud-api/v1/me/logs?tail=' + encodeURIComponent(tail), {
+      const res = await fetch('/cloud-api/v1/me/logs?' + agentQuery() + '&tail=' + encodeURIComponent(tail), {
         credentials: 'same-origin',
         cache: 'no-store',
       });
@@ -367,7 +432,7 @@
     byId('btn-ws-restart').disabled = true;
     let retrying = false;
     try {
-      const url = `/cloud-api/v1/me/${action}` + (force ? '?force=1' : '');
+      const url = `/cloud-api/v1/me/${action}?` + agentQuery() + (force ? '&force=1' : '');
       const r = await fetch(url, { method: 'POST', credentials: 'same-origin' });
       if (r.status === 409 && !force) {
         const act = statusData && statusData.activity;
@@ -416,17 +481,29 @@
     const submitBtn = e.submitter || form.querySelector('button[type="submit"]');
     if (submitBtn) submitBtn.disabled = true;
     try {
+      const payload = {
+        displayName: byId('display-name').value,
+        email: byId('email').value,
+      };
+      const wsSel = byId('default-workspace');
+      if (piEnabled && wsSel && wsSel.value) {
+        payload.defaultWorkspace = wsSel.value;
+      }
       const r = await fetch('/cloud-api/v1/me/profile', {
         method: 'PATCH',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          displayName: byId('display-name').value,
-          email: byId('email').value,
-        }),
+        body: JSON.stringify(payload),
       });
-      if (r.ok) showMsg(byId('profile-msg'), 'ok', '个人资料已保存');
-      else showMsg(byId('profile-msg'), 'err', (await r.text()).trim() || '保存失败');
+      if (r.ok) {
+        const updated = await r.json().catch(() => null);
+        if (updated && updated.profile && updated.profile.workspaceUrl) {
+          byId('btn-open-workspace').href = updated.profile.workspaceUrl;
+        }
+        showMsg(byId('profile-msg'), 'ok', '个人资料已保存');
+      } else {
+        showMsg(byId('profile-msg'), 'err', (await r.text()).trim() || '保存失败');
+      }
     } catch (err) {
       showMsg(byId('profile-msg'), 'err', '保存请求失败：' + (err && err.message ? err.message : String(err)));
     } finally {
@@ -509,6 +586,13 @@
     }
   });
 
+  const agentTabs = byId('agent-tabs');
+  if (agentTabs) {
+    agentTabs.querySelectorAll('[data-agent]').forEach((btn) => {
+      btn.addEventListener('click', () => setActiveAgent(btn.dataset.agent, true));
+    });
+  }
+
   byId('btn-refresh-status').addEventListener('click', loadStatus);
   byId('btn-refresh-disk').addEventListener('click', loadDiskUsage);
   byId('btn-ws-start').addEventListener('click', () => runLifecycle('start', false));
@@ -522,7 +606,7 @@
       showToast('warn', '请先加载运行日志');
       return;
     }
-    const filename = `dsh-cloud-${USERNAME}-${new Date().toISOString().replace(/[:.]/g, '-')}.log`;
+    const filename = `dsh-cloud-${USERNAME}-${currentAgent}-${new Date().toISOString().replace(/[:.]/g, '-')}.log`;
     Common.downloadTextFile(filename, lastLogsText);
   });
 
@@ -550,6 +634,7 @@
       showMsg: showMsg,
       askConfirm: askConfirm,
       getMaxImportArchiveBytes: () => Number((statusData && statusData.maxImportArchiveBytes) || 536870912),
+      getAgent: () => currentAgent,
       loadStatus: loadStatus,
       loadDiskUsage: loadDiskUsage,
     });
@@ -560,5 +645,8 @@
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) loadStatus();
   });
+  if (new URLSearchParams(window.location.search).get('piUnavailable') === '1') {
+    showToast('warn', '当前节点未启用或不支持 Pi Agent 工作区，请使用 DeepSeek Harness 或联系管理员。');
+  }
   Promise.all([loadProfile(), loadStatus(), loadDiskUsage(), loadSessions()]);
 })();

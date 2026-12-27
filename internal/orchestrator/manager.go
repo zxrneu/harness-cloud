@@ -14,13 +14,16 @@ import (
 	"github.com/deepseek-ai/dsh-cloud/internal/store"
 )
 
-// GatewaySecretHeader carries the per-boot private secret to @deepseek-ai/dsh-cloud-guest.
+// GatewaySecretHeader carries the per-boot private secret to @deepseek-ai/dsh-cloud-guest and pi-cloud-shim.
 const GatewaySecretHeader = "x-dsh-cloud-gateway-secret"
 
-// GuestStatusPath is the exact status probe route served by @deepseek-ai/dsh-cloud-guest.
+// GuestStatusPath is the exact status probe route served by @deepseek-ai/dsh-cloud-guest and pi-cloud-shim.
 const GuestStatusPath = "/_dsh_cloud/status"
 
-// GuestActivity reports granular live workload counts from @deepseek-ai/dsh-cloud-guest.
+// PiRoamSSOPath is the internal shim endpoint that mints a one-time Pi Roam owner link redirect.
+const PiRoamSSOPath = "/_dsh_cloud/pi-roam-sso"
+
+// GuestActivity reports granular live workload counts from guest status probes.
 type GuestActivity struct {
 	RunningAgents    int `json:"runningAgents"`
 	QueuedAgents     int `json:"queuedAgents"`
@@ -28,7 +31,7 @@ type GuestActivity struct {
 	RunningTerminals int `json:"runningTerminals"`
 }
 
-// GuestStatus mirrors CloudGuestStatusSnapshot from @deepseek-ai/dsh-cloud-guest.
+// GuestStatus mirrors CloudGuestStatusSnapshot from @deepseek-ai/dsh-cloud-guest and pi-cloud-shim.
 type GuestStatus struct {
 	Ready           bool          `json:"ready"`
 	ActiveTasks     bool          `json:"activeTasks"`
@@ -36,9 +39,10 @@ type GuestStatus struct {
 	Activity        GuestActivity `json:"activity"`
 }
 
-// ActiveInstance holds the live handle and per-boot gateway secret for a running tenant.
+// ActiveInstance holds the live handle and per-boot gateway secret for one running (tenant, agent) instance.
 type ActiveInstance struct {
 	TenantID        string
+	AgentType       store.AgentType
 	GatewaySecret   string
 	Handle          *runtime.InstanceHandle
 	StartedAt       time.Time
@@ -50,6 +54,7 @@ type ActiveInstance struct {
 // TenantStatus summarizes both durable store state and live runtime state for Portal APIs.
 type TenantStatus struct {
 	TenantID              string              `json:"tenantId"`
+	AgentType             store.AgentType     `json:"agentType"`
 	State                 store.InstanceState `json:"state"`
 	Driver                string              `json:"driver"`
 	NodeID                string              `json:"nodeId"`
@@ -77,6 +82,12 @@ var ErrTenantDeleted = errors.New("tenant was deleted")
 // ErrMaxRunningInstancesReached indicates the node's configured concurrency limit prevents another boot.
 var ErrMaxRunningInstancesReached = errors.New("maximum running instances limit reached; retry later")
 
+// ErrPiDisabled indicates Pi Agent workspaces are disabled in node configuration.
+var ErrPiDisabled = errors.New("pi agent is disabled by administrator configuration")
+
+// ErrPiUnsupportedByDriver indicates the active runtime driver does not support Pi Agent containers.
+var ErrPiUnsupportedByDriver = errors.New("pi agent is currently supported only by the podman/docker runtime driver")
+
 type bootFlight struct {
 	done chan struct{}
 	inst *ActiveInstance
@@ -88,7 +99,7 @@ type quiesceEntry struct {
 	deleted bool
 }
 
-// Manager owns per-tenant instance lifecycles, singleflight cold starts, idle reaping, and schedule wakeups.
+// Manager owns per-tenant multi-agent instance lifecycles, singleflight cold starts, idle reaping, and schedule wakeups.
 type Manager struct {
 	cfgMu    sync.RWMutex
 	cfg      config.Config
@@ -104,11 +115,11 @@ type Manager struct {
 	schedResetCh  chan struct{}
 
 	mu           sync.Mutex
-	active       map[string]*ActiveInstance
-	booting      map[string]*bootFlight
-	stopping     map[string]chan struct{}
-	quiesced     map[string]*quiesceEntry
-	lastError    map[string]string
+	active       map[store.InstanceKey]*ActiveInstance
+	booting      map[store.InstanceKey]*bootFlight
+	stopping     map[store.InstanceKey]chan struct{}
+	quiesced     map[store.InstanceKey]*quiesceEntry
+	lastError    map[store.InstanceKey]string
 	shuttingDown bool
 }
 
@@ -128,11 +139,18 @@ func NewManager(cfg config.Config, st *store.Store, driver runtime.RuntimeDriver
 		shutdownCancel: shutdownCancel,
 		reaperResetCh:  make(chan struct{}, 1),
 		schedResetCh:   make(chan struct{}, 1),
-		active:         make(map[string]*ActiveInstance),
-		booting:        make(map[string]*bootFlight),
-		stopping:       make(map[string]chan struct{}),
-		quiesced:       make(map[string]*quiesceEntry),
-		lastError:      make(map[string]string),
+		active:         make(map[store.InstanceKey]*ActiveInstance),
+		booting:        make(map[store.InstanceKey]*bootFlight),
+		stopping:       make(map[store.InstanceKey]chan struct{}),
+		quiesced:       make(map[store.InstanceKey]*quiesceEntry),
+		lastError:      make(map[store.InstanceKey]string),
+	}
+}
+
+func instanceKey(tenantID string, agentType store.AgentType) store.InstanceKey {
+	return store.InstanceKey{
+		TenantID:  tenantID,
+		AgentType: store.NormalizeAgentTypeOrDefault(string(agentType)),
 	}
 }
 
@@ -140,6 +158,31 @@ func (m *Manager) config() config.Config {
 	m.cfgMu.RLock()
 	defer m.cfgMu.RUnlock()
 	return m.cfg
+}
+
+// PiAvailable reports whether Pi Agent is both enabled in config and supported by the active runtime driver.
+func (m *Manager) PiAvailable() bool {
+	cfg := m.config()
+	if !cfg.PiEnabled {
+		return false
+	}
+	return m.driverSupportsAgent(store.AgentPi)
+}
+
+func (m *Manager) driverSupportsAgent(agentType store.AgentType) bool {
+	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
+	if agent == store.AgentDSH {
+		return true
+	}
+	if m.driver == nil {
+		return false
+	}
+	if ensurer, ok := m.driver.(runtime.AgentVolumeEnsurer); ok {
+		return ensurer.SupportsAgent(string(agent))
+	}
+	// Built-in non-podman drivers only support DSH in this iteration; allow custom/mock drivers in tests
+	// only if they explicitly implement AgentVolumeEnsurer.
+	return false
 }
 
 // UpdateConfig hot-reloads the orchestrator's runtime configuration and resets background tickers when intervals change.
@@ -168,11 +211,22 @@ func (m *Manager) Driver() runtime.RuntimeDriver {
 	return m.driver
 }
 
-// RunningCount returns the number of currently running tenant instances.
+// RunningCount returns the number of currently running tenant instances across all agent types.
 func (m *Manager) RunningCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.active)
+}
+
+func (m *Manager) stopDriverInstance(ctx context.Context, tenantID string, agentType store.AgentType, runtimeID string, grace time.Duration) error {
+	if m.driver == nil {
+		return nil
+	}
+	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
+	if multi, ok := m.driver.(runtime.MultiAgentDriver); ok {
+		return multi.StopForAgent(ctx, tenantID, string(agent), runtimeID, grace)
+	}
+	return m.driver.Stop(ctx, tenantID, runtimeID, grace)
 }
 
 // ReconcileOnStartup stops orphaned containers from a previous dsh-cloud run and resets transient DB states.
@@ -182,9 +236,10 @@ func (m *Manager) ReconcileOnStartup(ctx context.Context) error {
 		m.logger.Warn("reconcile: list managed instances failed; continuing with DB reset", "error", err)
 	} else {
 		for _, item := range managed {
-			m.logger.Info("reconcile: stopping orphaned managed instance", "tenant", item.TenantID, "runtimeId", item.RuntimeID)
-			if stopErr := m.driver.Stop(ctx, item.TenantID, item.RuntimeID, m.config().StopGracePeriod); stopErr != nil {
-				m.logger.Warn("reconcile: stop orphaned instance failed", "tenant", item.TenantID, "error", stopErr)
+			agent := store.NormalizeAgentTypeOrDefault(item.AgentType)
+			m.logger.Info("reconcile: stopping orphaned managed instance", "tenant", item.TenantID, "agent", agent, "runtimeId", item.RuntimeID)
+			if stopErr := m.stopDriverInstance(ctx, item.TenantID, agent, item.RuntimeID, m.config().StopGracePeriod); stopErr != nil {
+				m.logger.Warn("reconcile: stop orphaned instance failed", "tenant", item.TenantID, "agent", agent, "error", stopErr)
 			}
 		}
 	}
@@ -197,20 +252,32 @@ func (m *Manager) StartBackgroundLoops(ctx context.Context) {
 	go m.scheduleWakeLoop(ctx)
 }
 
-// GetRunning returns the live ActiveInstance without triggering a cold start.
+// GetRunning returns the live DSH ActiveInstance without triggering a cold start.
 func (m *Manager) GetRunning(tenantID string) (*ActiveInstance, bool) {
+	return m.GetRunningForAgent(tenantID, store.AgentDSH)
+}
+
+// GetRunningForAgent returns the live ActiveInstance for (tenantID, agentType) without triggering a cold start.
+func (m *Manager) GetRunningForAgent(tenantID string, agentType store.AgentType) (*ActiveInstance, bool) {
+	key := instanceKey(tenantID, agentType)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	inst, ok := m.active[tenantID]
+	inst, ok := m.active[key]
 	return inst, ok
 }
 
-// TouchTraffic updates the tenant's in-memory timestamp immediately and debounces SQLite writes.
+// TouchTraffic updates the tenant's DSH in-memory timestamp immediately and debounces SQLite writes.
 func (m *Manager) TouchTraffic(tenantID string) {
+	m.TouchTrafficForAgent(tenantID, store.AgentDSH)
+}
+
+// TouchTrafficForAgent updates (tenantID, agentType)'s in-memory timestamp and debounces SQLite writes.
+func (m *Manager) TouchTrafficForAgent(tenantID string, agentType store.AgentType) {
+	key := instanceKey(tenantID, agentType)
 	now := time.Now().UTC()
 	shouldPersist := false
 	m.mu.Lock()
-	if inst, ok := m.active[tenantID]; ok {
+	if inst, ok := m.active[key]; ok {
 		inst.LastTrafficAt = now
 		if now.Sub(inst.LastPersistedAt) >= 10*time.Second {
 			inst.LastPersistedAt = now
@@ -219,18 +286,24 @@ func (m *Manager) TouchTraffic(tenantID string) {
 	}
 	m.mu.Unlock()
 	if shouldPersist {
-		_ = m.store.TouchTraffic(context.Background(), tenantID, now)
+		_ = m.store.TouchTrafficForAgent(context.Background(), key.TenantID, key.AgentType, now)
 	}
 }
 
 // EnsureTenantRecord guarantees the tenant's volume and SQLite control-plane row exist without
 // waking the instance or probing the live guest over HTTP.
 func (m *Manager) EnsureTenantRecord(ctx context.Context, tenantID string) (store.TenantRecord, error) {
+	return m.EnsureTenantRecordForAgent(ctx, tenantID, store.AgentDSH)
+}
+
+// EnsureTenantRecordForAgent guarantees the tenant's control-plane row and agent instance row exist.
+func (m *Manager) EnsureTenantRecordForAgent(ctx context.Context, tenantID string, agentType store.AgentType) (store.TenantRecord, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return store.TenantRecord{}, err
 	}
+	key := instanceKey(tenantID, agentType)
 	m.mu.Lock()
-	_, isQuiesced := m.quiesced[tenantID]
+	_, isQuiesced := m.quiesced[key]
 	m.mu.Unlock()
 	if isQuiesced {
 		return m.store.GetTenant(ctx, tenantID)
@@ -240,31 +313,37 @@ func (m *Manager) EnsureTenantRecord(ctx context.Context, tenantID string) (stor
 	if volErr != nil {
 		return store.TenantRecord{}, volErr
 	}
-	return m.store.EnsureTenant(ctx, store.TenantRecord{
+	return m.store.EnsureTenantForAgent(ctx, store.TenantRecord{
 		TenantID:       tenantID,
 		NodeID:         cfg.NodeID,
 		Driver:         m.driver.Name(),
 		VolumePath:     vol,
 		DiskQuotaBytes: cfg.DefaultDiskQuotaBytes,
 		LLMTokenQuota:  cfg.DefaultLLMTokenQuota,
-	})
+	}, key.AgentType)
 }
 
-// Status returns the current TenantStatus for Portal endpoints.
+// Status returns the current DSH TenantStatus for Portal endpoints.
 func (m *Manager) Status(ctx context.Context, tenantID string) (TenantStatus, error) {
+	return m.StatusForAgent(ctx, tenantID, store.AgentDSH)
+}
+
+// StatusForAgent returns the current TenantStatus for (tenantID, agentType).
+func (m *Manager) StatusForAgent(ctx context.Context, tenantID string, agentType store.AgentType) (TenantStatus, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return TenantStatus{}, err
 	}
+	key := instanceKey(tenantID, agentType)
 
 	m.mu.Lock()
-	_, isQuiesced := m.quiesced[tenantID]
+	_, isQuiesced := m.quiesced[key]
 	m.mu.Unlock()
 
-	tenant, err := m.EnsureTenantRecord(ctx, tenantID)
+	tenant, err := m.EnsureTenantRecordForAgent(ctx, tenantID, key.AgentType)
 	if err != nil {
 		return TenantStatus{}, err
 	}
-	instRec, err := m.store.GetInstance(ctx, tenantID)
+	instRec, err := m.store.GetInstanceForAgent(ctx, tenantID, key.AgentType)
 	if err != nil {
 		return TenantStatus{}, err
 	}
@@ -272,6 +351,7 @@ func (m *Manager) Status(ctx context.Context, tenantID string) (TenantStatus, er
 	cfg := m.config()
 	out := TenantStatus{
 		TenantID:              tenant.TenantID,
+		AgentType:             key.AgentType,
 		State:                 instRec.State,
 		Driver:                tenant.Driver,
 		NodeID:                tenant.NodeID,
@@ -286,7 +366,7 @@ func (m *Manager) Status(ctx context.Context, tenantID string) (TenantStatus, er
 	}
 
 	m.mu.Lock()
-	live, isRunning := m.active[tenantID]
+	live, isRunning := m.active[key]
 	var liveTrafficAt time.Time
 	var liveStartedAt time.Time
 	var liveMinAwake time.Time
@@ -299,9 +379,9 @@ func (m *Manager) Status(ctx context.Context, tenantID string) (TenantStatus, er
 		liveHandle = live.Handle
 		liveSecret = live.GatewaySecret
 	}
-	_, isBooting := m.booting[tenantID]
-	_, isStopping := m.stopping[tenantID]
-	lastErr := m.lastError[tenantID]
+	_, isBooting := m.booting[key]
+	_, isStopping := m.stopping[key]
+	lastErr := m.lastError[key]
 	m.mu.Unlock()
 
 	out.LastError = lastErr
@@ -342,61 +422,65 @@ type RefreshSummary struct {
 	Failed        []string `json:"failed"`
 }
 
-// RefreshRunningInstances gracefully restarts all currently running tenant instances so they pick up
-// newly generated cloud-llm.patch.yml overlays. Instances with active tasks are skipped unless force is true.
+// RefreshRunningInstances gracefully restarts all currently running tenant instances across all agent types
+// so they pick up newly generated LLM overlays (cloud-llm.patch.yml / models.json).
 func (m *Manager) RefreshRunningInstances(ctx context.Context, force bool) RefreshSummary {
 	m.mu.Lock()
-	ids := make([]string, 0, len(m.active))
-	for id := range m.active {
-		ids = append(ids, id)
+	keys := make([]store.InstanceKey, 0, len(m.active))
+	for k := range m.active {
+		keys = append(keys, k)
 	}
 	m.mu.Unlock()
 
 	summary := RefreshSummary{
-		TotalRunning:  len(ids),
+		TotalRunning:  len(keys),
 		Restarted:     []string{},
 		SkippedActive: []string{},
 		Failed:        []string{},
 	}
-	for _, id := range ids {
-		if err := m.StopInstance(ctx, id, force); err != nil {
+	for _, k := range keys {
+		label := k.TenantID
+		if k.AgentType != store.AgentDSH {
+			label = k.TenantID + ":" + string(k.AgentType)
+		}
+		if err := m.StopInstanceForAgent(ctx, k.TenantID, k.AgentType, force); err != nil {
 			if errors.Is(err, ErrActiveTasksBlockStop) {
-				summary.SkippedActive = append(summary.SkippedActive, id)
+				summary.SkippedActive = append(summary.SkippedActive, label)
 				continue
 			}
-			summary.Failed = append(summary.Failed, id+": "+err.Error())
+			summary.Failed = append(summary.Failed, label+": "+err.Error())
 			continue
 		}
-		if _, err := m.EnsureRunning(ctx, id); err != nil {
-			summary.Failed = append(summary.Failed, id+": "+err.Error())
+		if _, err := m.EnsureRunningForAgent(ctx, k.TenantID, k.AgentType); err != nil {
+			summary.Failed = append(summary.Failed, label+": "+err.Error())
 			continue
 		}
-		summary.Restarted = append(summary.Restarted, id)
+		summary.Restarted = append(summary.Restarted, label)
 	}
 	return summary
 }
 
-// Shutdown gracefully stops all active and in-flight booting tenant instances.
+// Shutdown gracefully stops all active and in-flight booting tenant instances across all agent types.
 func (m *Manager) Shutdown(ctx context.Context) {
 	m.mu.Lock()
 	m.shuttingDown = true
-	seen := make(map[string]struct{}, len(m.active)+len(m.booting))
-	for id := range m.active {
-		seen[id] = struct{}{}
+	seen := make(map[store.InstanceKey]struct{}, len(m.active)+len(m.booting))
+	for k := range m.active {
+		seen[k] = struct{}{}
 	}
-	for id := range m.booting {
-		seen[id] = struct{}{}
+	for k := range m.booting {
+		seen[k] = struct{}{}
 	}
 	m.mu.Unlock()
 	m.shutdownCancel()
 
 	var wg sync.WaitGroup
-	for id := range seen {
+	for k := range seen {
 		wg.Add(1)
-		go func(tid string) {
+		go func(key store.InstanceKey) {
 			defer wg.Done()
-			_ = m.StopInstance(ctx, tid, true)
-		}(id)
+			_ = m.StopInstanceForAgent(ctx, key.TenantID, key.AgentType, true)
+		}(k)
 	}
 	wg.Wait()
 }

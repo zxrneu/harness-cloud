@@ -307,3 +307,122 @@ func TestImportLLMProvidersMergeAndReplace(t *testing.T) {
 		t.Fatalf("expected replace mode to write empty APIKey verbatim and set IsDefault, got %+v", dsAfter)
 	}
 }
+
+func TestLegacySchemaMigrationAndMultiAgentInstances(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.sqlite")
+
+	// 1. Seed a legacy single-PK instances table and users table without default_workspace.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	legacyDDL := `
+CREATE TABLE tenants (
+	tenant_id TEXT PRIMARY KEY,
+	node_id TEXT NOT NULL,
+	driver TEXT NOT NULL,
+	volume_path TEXT NOT NULL,
+	disk_quota_bytes INTEGER NOT NULL,
+	llm_token_quota INTEGER NOT NULL DEFAULT 0,
+	llm_tokens_used INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE instances (
+	tenant_id TEXT PRIMARY KEY REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+	state TEXT NOT NULL,
+	runtime_id TEXT NOT NULL DEFAULT '',
+	endpoint TEXT NOT NULL DEFAULT '',
+	last_traffic_at TEXT NOT NULL,
+	next_scheduled_at TEXT,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE users (
+	username TEXT PRIMARY KEY,
+	display_name TEXT NOT NULL DEFAULT '',
+	email TEXT NOT NULL DEFAULT '',
+	password_hash TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'active',
+	must_change_password INTEGER NOT NULL DEFAULT 0,
+	last_login_at TEXT,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+INSERT INTO tenants VALUES ('alice', 'node-1', 'podman', '/tmp/alice/home', 1024, 5000, 123, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO instances VALUES ('alice', 'stopped', '', '', '2026-01-01T00:00:00Z', NULL, '2026-01-01T00:00:00Z');
+INSERT INTO users VALUES ('alice', 'Alice', 'alice@example.com', 'hash', 'active', 0, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	// 2. Open with store.Open (triggers idempotent migrations) and re-open to verify idempotency.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close first open: %v", err)
+	}
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open second time (idempotency): %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	user, err := st.GetUser(ctx, "alice")
+	if err != nil {
+		t.Fatalf("GetUser(alice): %v", err)
+	}
+	if user.DefaultWorkspace != string(WorkspaceDSH) {
+		t.Fatalf("expected migrated user default_workspace=dsh, got %q", user.DefaultWorkspace)
+	}
+	if _, err := st.UpdateUserDefaultWorkspace(ctx, "alice", string(WorkspacePiRoam)); err != nil {
+		t.Fatalf("UpdateUserDefaultWorkspace: %v", err)
+	}
+	user, _ = st.GetUser(ctx, "alice")
+	if user.DefaultWorkspace != string(WorkspacePiRoam) {
+		t.Fatalf("expected updated default_workspace=pi-roam, got %q", user.DefaultWorkspace)
+	}
+
+	// 3. Coexistence of (alice, dsh) and (alice, pi) instances.
+	if err := st.EnsureInstance(ctx, "alice", AgentPi); err != nil {
+		t.Fatalf("EnsureInstance(alice, pi): %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpdateInstanceStateForAgent(ctx, "alice", AgentPi, StateRunning, "cid-pi", "http://127.0.0.1:41000", now); err != nil {
+		t.Fatalf("UpdateInstanceStateForAgent pi: %v", err)
+	}
+	dshInst, err := st.GetInstanceForAgent(ctx, "alice", AgentDSH)
+	if err != nil || dshInst.State != StateStopped || dshInst.AgentType != AgentDSH {
+		t.Fatalf("unexpected dsh instance: %+v err=%v", dshInst, err)
+	}
+	piInst, err := st.GetInstanceForAgent(ctx, "alice", AgentPi)
+	if err != nil || piInst.State != StateRunning || piInst.RuntimeID != "cid-pi" || piInst.AgentType != AgentPi {
+		t.Fatalf("unexpected pi instance: %+v err=%v", piInst, err)
+	}
+
+	// 4. ListTenantInstances returns both rows; ListAdminUsers returns alice once (no duplicate join rows).
+	allInsts, err := st.ListTenantInstances(ctx)
+	if err != nil || len(allInsts) != 2 {
+		t.Fatalf("ListTenantInstances: len=%d err=%v", len(allInsts), err)
+	}
+	adminUsers, err := st.ListAdminUsers(ctx, now)
+	if err != nil || len(adminUsers) != 1 || adminUsers[0].User.Username != "alice" {
+		t.Fatalf("ListAdminUsers should not duplicate user across agent rows: got %d (%+v) err=%v", len(adminUsers), adminUsers, err)
+	}
+
+	// 5. DeleteTenant cascades both instance rows.
+	if err := st.DeleteTenant(ctx, "alice"); err != nil {
+		t.Fatalf("DeleteTenant: %v", err)
+	}
+	if _, err := st.GetInstanceForAgent(ctx, "alice", AgentPi); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected pi instance cascaded on delete, got %v", err)
+	}
+}
+

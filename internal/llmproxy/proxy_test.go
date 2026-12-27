@@ -482,3 +482,81 @@ func TestManagedProviderQueryMergeAndMultiChunkJSONUsageTap(t *testing.T) {
 		t.Fatalf("LLMTokensUsed = %d, want 42 (multi-chunk JSON containing data: must not switch to SSE mode)", tenant.LLMTokensUsed)
 	}
 }
+
+func TestMultiAgentVirtualTokensAndSharedQuota(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"usage":{"prompt_tokens":10,"completion_tokens":15,"total_tokens":25}}`)
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "multi-agent.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	_, _ = st.EnsureTenant(context.Background(), store.TenantRecord{
+		TenantID: "alice", NodeID: "n1", Driver: "podman", VolumePath: t.TempDir(), LLMTokenQuota: 50,
+	})
+
+	proxy, err := New(upstream.URL, "sk-master", st)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	dshTok, err := proxy.IssueVirtualTokenForAgent("alice", string(store.AgentDSH), 0)
+	if err != nil {
+		t.Fatalf("IssueVirtualTokenForAgent dsh: %v", err)
+	}
+	piTok, err := proxy.IssueVirtualTokenForAgent("alice", string(store.AgentPi), 0)
+	if err != nil {
+		t.Fatalf("IssueVirtualTokenForAgent pi: %v", err)
+	}
+	if dshTok == piTok {
+		t.Fatal("expected distinct virtual tokens for dsh and pi")
+	}
+
+	// Both DSH and Pi tokens work concurrently and charge the same tenant quota (25 + 25 = 50).
+	call := func(tok string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/internal/llm/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		proxy.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := call(dshTok); code != http.StatusOK {
+		t.Fatalf("dsh call expected 200, got %d", code)
+	}
+	if code := call(piTok); code != http.StatusOK {
+		t.Fatalf("pi call expected 200, got %d", code)
+	}
+	// Shared quota (50) is now exhausted for BOTH agents.
+	if code := call(dshTok); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for dsh after shared quota hit, got %d", code)
+	}
+	if code := call(piTok); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for pi after shared quota hit, got %d", code)
+	}
+
+	// Raise quota, then verify RevokeInstance only revokes pi while leaving dsh valid.
+	bigQuota := int64(1000)
+	_, _ = st.UpdateTenantQuotas(context.Background(), "alice", &bigQuota, nil, false)
+	proxy.RevokeInstance("alice", string(store.AgentPi))
+	if code := call(piTok); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked pi token, got %d", code)
+	}
+	if code := call(dshTok); code != http.StatusOK {
+		t.Fatalf("expected dsh token to remain valid after pi revoke, got %d", code)
+	}
+
+	// Re-issue pi token, then verify RevokeTenant invalidates both.
+	piTok2, _ := proxy.IssueVirtualTokenForAgent("alice", string(store.AgentPi), 0)
+	proxy.RevokeTenant("alice")
+	if code := call(dshTok); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for dsh after RevokeTenant, got %d", code)
+	}
+	if code := call(piTok2); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for pi after RevokeTenant, got %d", code)
+	}
+}
+

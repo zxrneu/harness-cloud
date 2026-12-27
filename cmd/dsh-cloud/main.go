@@ -101,6 +101,8 @@ func main() {
 		OIDCJWKSURL:           effective.OIDCJWKSURL,
 		SecureCookie:          effective.IsPublicHTTPS(),
 		AllowSelfRegistration: effective.AllowSelfRegistration,
+		PiEnabled:             manager.PiAvailable(),
+		DefaultWorkspace:      effective.DefaultWorkspace,
 		SessionTTL:            effective.SessionTTL,
 		RememberSessionTTL:    effective.RememberSessionTTL,
 	})
@@ -130,6 +132,9 @@ func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
 	fs.StringVar(&cfg.ContainerNetwork, "container-network", cfg.ContainerNetwork, "Optional shared container network for sibling tenant containers (direct container DNS instead of loopback -p)")
 	fs.StringVar(&cfg.Driver, "driver", cfg.Driver, "Runtime driver: podman, firecracker, cubesandbox, or local")
 	fs.StringVar(&cfg.ContainerImage, "image", cfg.ContainerImage, "OCI container image running standard dsh --profile web")
+	fs.StringVar(&cfg.PiContainerImage, "pi-image", cfg.PiContainerImage, "OCI container image running Pi Agent (pi-web + Pi Roam)")
+	fs.BoolVar(&cfg.PiEnabled, "enable-pi", cfg.PiEnabled, "Enable Pi Agent workspaces (Pi Web & Pi Roam) when supported by the runtime driver")
+	fs.StringVar(&cfg.DefaultWorkspace, "default-workspace", cfg.DefaultWorkspace, "Default workspace for new users: dsh, pi-web, or pi-roam")
 	fs.StringVar(&cfg.CubeSandboxAPIURL, "cube-api-url", cfg.CubeSandboxAPIURL, "CubeSandbox CubeAPI base URL (e.g. http://192.168.110.20:13000)")
 	fs.StringVar(&cfg.CubeSandboxProxyURL, "cube-proxy-url", cfg.CubeSandboxProxyURL, "CubeSandbox CubeProxy base URL (e.g. http://192.168.110.20:18080)")
 	fs.StringVar(&cfg.CubeSandboxTemplateID, "cube-template-id", cfg.CubeSandboxTemplateID, "CubeSandbox template ID for tenant dsh MicroVMs")
@@ -138,7 +143,7 @@ func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
 	fs.StringVar(&cfg.DevRepoMount, "dev-repo-mount", cfg.DevRepoMount, "Optional read-only host deepseek-harness repository mount for local development")
 	fs.DurationVar(&cfg.IdleTimeout, "idle-timeout", cfg.IdleTimeout, "Idle duration before scale-to-zero")
 	fs.BoolVar(&cfg.AllowSelfRegistration, "allow-self-registration", cfg.AllowSelfRegistration, "Allow public user self-registration at /auth/register")
-	fs.BoolVar(&cfg.WorkspaceShellEnabled, "workspace-shell", cfg.WorkspaceShellEnabled, "Inject unobtrusive cloud workspace shell into /u/<tenant>/ HTML pages")
+	fs.BoolVar(&cfg.WorkspaceShellEnabled, "workspace-shell", cfg.WorkspaceShellEnabled, "Inject unobtrusive cloud workspace shell into workspace HTML pages")
 	fs.BoolVar(&cfg.AllowUserLogs, "allow-user-logs", cfg.AllowUserLogs, "Allow end users to inspect their own redacted instance logs")
 	fs.StringVar(&cfg.AdminUsername, "admin-username", cfg.AdminUsername, "Administrator username for /admin/login")
 	fs.StringVar(&cfg.AdminPassword, "admin-password", cfg.AdminPassword, "Administrator password for /admin/login")
@@ -152,6 +157,7 @@ func initDriver(cfg config.Config) (runtime.RuntimeDriver, *cubesandbox.Driver, 
 		return runtime.NewPodmanDriver(runtime.PodmanConfig{
 			Binary:           cfg.PodmanBinary,
 			Image:            cfg.ContainerImage,
+			PiImage:          cfg.PiContainerImage,
 			DataDir:          cfg.DataDir,
 			HostDataDir:      cfg.HostDataDir,
 			ContainerNetwork: cfg.ContainerNetwork,
@@ -253,6 +259,7 @@ func subscribeRuntimeConfig(
 		portalHandler.SetMaxImportBytes(newCfg.MaxImportArchiveBytes)
 		portalHandler.SetAllowUserLogs(newCfg.AllowUserLogs)
 		authenticator.UpdateDynamicAuth(newCfg.AllowSelfRegistration, newCfg.SessionTTL, newCfg.RememberSessionTTL, newCfg.OIDCIssuer, newCfg.OIDCJWKSURL)
+		authenticator.UpdateWorkspaceSettings(manager.PiAvailable(), newCfg.DefaultWorkspace)
 		if oldCfg.UpstreamLLMBaseURL != newCfg.UpstreamLLMBaseURL || oldCfg.MasterDeepSeekAPIKey != newCfg.MasterDeepSeekAPIKey {
 			if err := llmProxy.UpdateLegacyUpstream(newCfg.UpstreamLLMBaseURL, newCfg.MasterDeepSeekAPIKey); err != nil {
 				logger.Warn("failed to hot-reload legacy LLM upstream", "error", err)
@@ -267,7 +274,7 @@ func buildPublicMux(
 	adminHandler *admin.Handler,
 	portalHandler *portal.Handler,
 	proxy *gateway.Proxy,
-) *http.ServeMux {
+) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -278,8 +285,35 @@ func buildPublicMux(
 	portalHandler.Register(mux)
 	proxy.RegisterAssets(mux)
 	mux.HandleFunc("/u/", proxy.ServeTenant)
-	mux.HandleFunc("GET /{$}", proxy.ServeRoot)
-	return mux
+	mux.HandleFunc("GET /w/{workspace}", proxy.ServeWorkspaceSwitch)
+	mux.HandleFunc("GET /{$}", proxy.ServeRootOrPi)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isReservedPlatformPath(r.URL.Path) {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		proxy.ServeRootOrPi(w, r)
+	})
+}
+
+func isReservedPlatformPath(p string) bool {
+	if p == "/healthz" {
+		return true
+	}
+	for _, prefix := range []string{
+		"/auth",
+		"/admin",
+		"/account",
+		"/cloud-api",
+		"/cloud-assets",
+		"/u",
+		"/w",
+	} {
+		if p == prefix || strings.HasPrefix(p, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func serveAndShutdown(

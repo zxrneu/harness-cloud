@@ -27,6 +27,7 @@ var ErrTenantMaintenanceBusy = errors.New("tenant maintenance operation already 
 // AdminInstanceView merges durable SQLite tenant/instance metadata with live runtime state and guest telemetry.
 type AdminInstanceView struct {
 	TenantID        string              `json:"tenantId"`
+	AgentType       store.AgentType     `json:"agentType"`
 	State           store.InstanceState `json:"state"`
 	Driver          string              `json:"driver"`
 	NodeID          string              `json:"nodeId"`
@@ -52,6 +53,7 @@ type AdminInstanceView struct {
 // DiskUsageView reports on-demand disk consumption for a tenant's persistent volume.
 type DiskUsageView struct {
 	TenantID   string    `json:"tenantId"`
+	AgentType  string    `json:"agentType,omitempty"`
 	VolumePath string    `json:"volumePath"`
 	UsedBytes  int64     `json:"usedBytes"`
 	FileCount  int       `json:"fileCount"`
@@ -63,6 +65,7 @@ type DiskUsageView struct {
 // InstanceLogsView reports recent stdout/stderr logs fetched from a tenant's runtime driver.
 type InstanceLogsView struct {
 	TenantID  string              `json:"tenantId"`
+	AgentType store.AgentType     `json:"agentType"`
 	Driver    string              `json:"driver"`
 	State     store.InstanceState `json:"state"`
 	Supported bool                `json:"supported"`
@@ -90,7 +93,7 @@ type liveProbeTarget struct {
 	secret string
 }
 
-// ListInstances returns all persisted tenants merged with live runtime state and bounded concurrent guest probes.
+// ListInstances returns all persisted tenant instances across agent types merged with live runtime state.
 func (m *Manager) ListInstances(ctx context.Context) ([]AdminInstanceView, error) {
 	records, err := m.store.ListTenantInstances(ctx)
 	if err != nil {
@@ -137,12 +140,18 @@ func (m *Manager) ListInstances(ctx context.Context) ([]AdminInstanceView, error
 	return views, nil
 }
 
-// GetInstanceDetail returns one existing tenant's full admin view without side-effect creation.
+// GetInstanceDetail returns one existing tenant's DSH admin view without side-effect creation.
 func (m *Manager) GetInstanceDetail(ctx context.Context, tenantID string) (AdminInstanceView, error) {
+	return m.GetInstanceDetailForAgent(ctx, tenantID, store.AgentDSH)
+}
+
+// GetInstanceDetailForAgent returns one existing tenant's admin view for agentType.
+func (m *Manager) GetInstanceDetailForAgent(ctx context.Context, tenantID string, agentType store.AgentType) (AdminInstanceView, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return AdminInstanceView{}, err
 	}
-	rec, err := m.store.GetTenantInstance(ctx, tenantID)
+	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
+	rec, err := m.store.GetTenantInstanceForAgent(ctx, tenantID, agent)
 	if err != nil {
 		return AdminInstanceView{}, err
 	}
@@ -208,105 +217,179 @@ func (m *Manager) PrepareTenantRecord(ctx context.Context, tenantID string, llmT
 	}, nil
 }
 
-// ProvisionTenant pre-creates a new tenant volume and SQLite record, optionally starting the instance immediately.
+// ProvisionTenant pre-creates a new tenant volume and DSH SQLite record, optionally starting the instance immediately.
 func (m *Manager) ProvisionTenant(ctx context.Context, tenantID string, llmTokenQuota, diskQuotaBytes *int64, startNow bool) (AdminInstanceView, error) {
+	return m.ProvisionTenantForAgent(ctx, tenantID, store.AgentDSH, llmTokenQuota, diskQuotaBytes, startNow)
+}
+
+// ProvisionTenantForAgent pre-creates a tenant (or adds an agent instance row for an existing tenant when agentType == pi),
+// optionally starting the instance immediately.
+func (m *Manager) ProvisionTenantForAgent(ctx context.Context, tenantID string, agentType store.AgentType, llmTokenQuota, diskQuotaBytes *int64, startNow bool) (AdminInstanceView, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return AdminInstanceView{}, err
 	}
-	if _, err := m.store.GetTenant(ctx, tenantID); err == nil {
-		return AdminInstanceView{}, ErrTenantAlreadyExists
+	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
+	if agent == store.AgentPi {
+		cfg := m.config()
+		if !cfg.PiEnabled {
+			return AdminInstanceView{}, ErrPiDisabled
+		}
+		if m.driver != nil && !m.driverSupportsAgent(store.AgentPi) {
+			return AdminInstanceView{}, ErrPiUnsupportedByDriver
+		}
+	}
+
+	tenantExists := false
+	existingTenant, err := m.store.GetTenant(ctx, tenantID)
+	if err == nil {
+		tenantExists = true
+		if _, instErr := m.store.GetInstanceForAgent(ctx, tenantID, agent); instErr == nil {
+			return AdminInstanceView{}, ErrTenantAlreadyExists
+		} else if !errors.Is(instErr, sql.ErrNoRows) {
+			return AdminInstanceView{}, instErr
+		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return AdminInstanceView{}, err
 	}
 
-	tenantRec, err := m.PrepareTenantRecord(ctx, tenantID, llmTokenQuota, diskQuotaBytes)
-	if err != nil {
-		return AdminInstanceView{}, err
-	}
-
-	if _, err := m.store.CreateTenant(ctx, tenantRec); err != nil {
-		if errors.Is(err, store.ErrTenantAlreadyExists) {
-			return AdminInstanceView{}, ErrTenantAlreadyExists
+	if tenantExists {
+		if agent == store.AgentPi && m.driver != nil {
+			if _, err := m.ensureAgentVolume(ctx, tenantID, store.AgentPi, existingTenant.DiskQuotaBytes); err != nil {
+				return AdminInstanceView{}, err
+			}
 		}
-		return AdminInstanceView{}, err
+		if err := m.store.EnsureInstance(ctx, tenantID, agent); err != nil {
+			return AdminInstanceView{}, err
+		}
+	} else {
+		tenantRec, err := m.PrepareTenantRecord(ctx, tenantID, llmTokenQuota, diskQuotaBytes)
+		if err != nil {
+			return AdminInstanceView{}, err
+		}
+		if agent == store.AgentPi && m.driver != nil {
+			if _, err := m.ensureAgentVolume(ctx, tenantID, store.AgentPi, tenantRec.DiskQuotaBytes); err != nil {
+				return AdminInstanceView{}, err
+			}
+		}
+
+		if _, err := m.store.CreateTenantForAgent(ctx, tenantRec, agent); err != nil {
+			if errors.Is(err, store.ErrTenantAlreadyExists) {
+				return AdminInstanceView{}, ErrTenantAlreadyExists
+			}
+			return AdminInstanceView{}, err
+		}
 	}
 
 	if startNow {
 		if m.driver == nil {
 			return AdminInstanceView{}, errors.New("tenant created, but runtime driver is not configured")
 		}
-		if _, err := m.EnsureRunning(ctx, tenantID); err != nil {
+		if _, err := m.EnsureRunningForAgent(ctx, tenantID, agent); err != nil {
 			return AdminInstanceView{}, fmt.Errorf("tenant created, but failed to start: %w", err)
 		}
 	}
 
-	return m.GetInstanceDetail(ctx, tenantID)
+	return m.GetInstanceDetailForAgent(ctx, tenantID, agent)
 }
 
-// StartExistingInstance wakes an already-registered tenant without auto-creating unknown tenant IDs.
+// StartExistingInstance wakes an already-registered tenant's DSH instance.
 func (m *Manager) StartExistingInstance(ctx context.Context, tenantID string) (AdminInstanceView, error) {
+	return m.StartExistingInstanceForAgent(ctx, tenantID, store.AgentDSH)
+}
+
+// StartExistingInstanceForAgent wakes an already-registered tenant's instance for agentType.
+func (m *Manager) StartExistingInstanceForAgent(ctx context.Context, tenantID string, agentType store.AgentType) (AdminInstanceView, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return AdminInstanceView{}, err
 	}
+	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
 	if _, err := m.store.GetTenant(ctx, tenantID); err != nil {
 		return AdminInstanceView{}, err
 	}
 	if m.driver == nil {
 		return AdminInstanceView{}, errors.New("runtime driver is not configured")
 	}
-	if _, err := m.EnsureRunning(ctx, tenantID); err != nil {
+	if _, err := m.EnsureRunningForAgent(ctx, tenantID, agent); err != nil {
 		return AdminInstanceView{}, err
 	}
-	return m.GetInstanceDetail(ctx, tenantID)
+	return m.GetInstanceDetailForAgent(ctx, tenantID, agent)
 }
 
-// StopExistingInstance stops an already-registered tenant instance.
+// StopExistingInstance stops an already-registered tenant's DSH instance.
 func (m *Manager) StopExistingInstance(ctx context.Context, tenantID string, force bool) (AdminInstanceView, error) {
+	return m.StopExistingInstanceForAgent(ctx, tenantID, store.AgentDSH, force)
+}
+
+// StopExistingInstanceForAgent stops an already-registered tenant's instance for agentType.
+func (m *Manager) StopExistingInstanceForAgent(ctx context.Context, tenantID string, agentType store.AgentType, force bool) (AdminInstanceView, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return AdminInstanceView{}, err
 	}
+	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
 	if _, err := m.store.GetTenant(ctx, tenantID); err != nil {
 		return AdminInstanceView{}, err
 	}
-	if err := m.StopInstance(ctx, tenantID, force); err != nil {
+	if err := m.StopInstanceForAgent(ctx, tenantID, agent, force); err != nil {
 		return AdminInstanceView{}, err
 	}
-	return m.GetInstanceDetail(ctx, tenantID)
+	return m.GetInstanceDetailForAgent(ctx, tenantID, agent)
 }
 
-// RestartInstance gracefully (or forcibly) restarts an existing tenant instance.
+// RestartInstance gracefully (or forcibly) restarts an existing tenant's DSH instance.
 func (m *Manager) RestartInstance(ctx context.Context, tenantID string, force bool) (AdminInstanceView, error) {
+	return m.RestartInstanceForAgent(ctx, tenantID, store.AgentDSH, force)
+}
+
+// RestartInstanceForAgent gracefully (or forcibly) restarts an existing tenant's instance for agentType.
+func (m *Manager) RestartInstanceForAgent(ctx context.Context, tenantID string, agentType store.AgentType, force bool) (AdminInstanceView, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return AdminInstanceView{}, err
 	}
+	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
 	if _, err := m.store.GetTenant(ctx, tenantID); err != nil {
 		return AdminInstanceView{}, err
 	}
 	if m.driver == nil {
 		return AdminInstanceView{}, errors.New("runtime driver is not configured")
 	}
-	if err := m.StopInstance(ctx, tenantID, force); err != nil {
+	if err := m.StopInstanceForAgent(ctx, tenantID, agent, force); err != nil {
 		return AdminInstanceView{}, err
 	}
-	if _, err := m.EnsureRunning(ctx, tenantID); err != nil {
+	if _, err := m.EnsureRunningForAgent(ctx, tenantID, agent); err != nil {
 		return AdminInstanceView{}, err
 	}
-	return m.GetInstanceDetail(ctx, tenantID)
+	return m.GetInstanceDetailForAgent(ctx, tenantID, agent)
 }
 
 // UpdateTenantQuotas updates per-tenant LLM token/disk quotas and optionally resets cumulative token usage.
 func (m *Manager) UpdateTenantQuotas(ctx context.Context, tenantID string, llmTokenQuota, diskQuotaBytes *int64, resetUsedTokens bool) (AdminInstanceView, error) {
+	return m.UpdateTenantQuotasForAgent(ctx, tenantID, store.AgentDSH, llmTokenQuota, diskQuotaBytes, resetUsedTokens)
+}
+
+// UpdateTenantQuotasForAgent updates shared per-tenant quotas and returns the refreshed instance view
+// for agentType (falling back to the other agent if the requested instance row does not exist).
+func (m *Manager) UpdateTenantQuotasForAgent(ctx context.Context, tenantID string, agentType store.AgentType, llmTokenQuota, diskQuotaBytes *int64, resetUsedTokens bool) (AdminInstanceView, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return AdminInstanceView{}, err
 	}
 	if _, err := m.store.UpdateTenantQuotas(ctx, tenantID, llmTokenQuota, diskQuotaBytes, resetUsedTokens); err != nil {
 		return AdminInstanceView{}, err
 	}
-	return m.GetInstanceDetail(ctx, tenantID)
+	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
+	if _, instErr := m.store.GetInstanceForAgent(ctx, tenantID, agent); errors.Is(instErr, sql.ErrNoRows) {
+		alt := store.AgentPi
+		if agent == store.AgentPi {
+			alt = store.AgentDSH
+		}
+		if _, altErr := m.store.GetInstanceForAgent(ctx, tenantID, alt); altErr == nil {
+			agent = alt
+		}
+	}
+	return m.GetInstanceDetailForAgent(ctx, tenantID, agent)
 }
 
-// DeleteTenant stops/quiesces a tenant, deletes its control-plane DB records and runtime secrets,
-// and optionally removes the host volume strictly confined to <DataDir>/tenants/<tenantID>.
+// DeleteTenant stops/quiesces all agent instances for a tenant, deletes its control-plane DB records
+// and runtime secrets, and optionally removes the host volumes strictly confined to <DataDir>/tenants/<tenantID>.
 func (m *Manager) DeleteTenant(ctx context.Context, tenantID string, force bool, deleteVolume bool) error {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return err
@@ -315,13 +398,21 @@ func (m *Manager) DeleteTenant(ctx context.Context, tenantID string, force bool,
 		return err
 	}
 
-	qEntry, releaseQuiesce, err := m.acquireQuiesce(tenantID)
+	qDSH, releaseDSH, err := m.acquireQuiesce(instanceKey(tenantID, store.AgentDSH))
 	if err != nil {
 		return err
 	}
-	defer releaseQuiesce()
+	defer releaseDSH()
+	qPi, releasePi, err := m.acquireQuiesce(instanceKey(tenantID, store.AgentPi))
+	if err != nil {
+		return err
+	}
+	defer releasePi()
 
-	if err := m.StopInstance(ctx, tenantID, force); err != nil {
+	if err := m.StopInstanceForAgent(ctx, tenantID, store.AgentDSH, force); err != nil {
+		return err
+	}
+	if err := m.StopInstanceForAgent(ctx, tenantID, store.AgentPi, force); err != nil {
 		return err
 	}
 	if m.llmProxy != nil {
@@ -330,10 +421,12 @@ func (m *Manager) DeleteTenant(ctx context.Context, tenantID string, force bool,
 	if err := m.store.DeleteTenant(ctx, tenantID); err != nil {
 		return err
 	}
-	qEntry.deleted = true
+	qDSH.deleted = true
+	qPi.deleted = true
 
 	m.mu.Lock()
-	delete(m.lastError, tenantID)
+	delete(m.lastError, instanceKey(tenantID, store.AgentDSH))
+	delete(m.lastError, instanceKey(tenantID, store.AgentPi))
 	m.mu.Unlock()
 
 	if cleaner, ok := m.driver.(interface{ ClearLogs(string) }); ok {
@@ -357,8 +450,13 @@ func (m *Manager) DeleteTenant(ctx context.Context, tenantID string, force bool,
 	return nil
 }
 
-// ComputeDiskUsage calculates on-demand disk consumption for a tenant's volume path.
+// ComputeDiskUsage calculates total on-demand disk consumption across a tenant's persistent volumes.
 func (m *Manager) ComputeDiskUsage(ctx context.Context, tenantID string) (DiskUsageView, error) {
+	return m.ComputeDiskUsageForAgent(ctx, tenantID, "all")
+}
+
+// ComputeDiskUsageForAgent calculates disk consumption for "dsh", "pi", or "all" (both home and pi-home).
+func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string, agentScope string) (DiskUsageView, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return DiskUsageView{}, err
 	}
@@ -367,14 +465,20 @@ func (m *Manager) ComputeDiskUsage(ctx context.Context, tenantID string) (DiskUs
 		return DiskUsageView{}, err
 	}
 
+	scope := strings.ToLower(strings.TrimSpace(agentScope))
+	if scope == "" {
+		scope = "all"
+	}
+
 	out := DiskUsageView{
 		TenantID:   rec.TenantID,
+		AgentType:  scope,
 		VolumePath: rec.VolumePath,
 		QuotaBytes: rec.DiskQuotaBytes,
 		ComputedAt: time.Now().UTC(),
 	}
 
-	if reader, ok := m.driver.(runtime.DiskUsageReader); ok {
+	if reader, ok := m.driver.(runtime.DiskUsageReader); ok && scope != "pi" {
 		usage, uErr := reader.ComputeDiskUsage(ctx, tenantID)
 		if uErr != nil {
 			return DiskUsageView{}, fmt.Errorf("orchestrator: compute driver disk usage: %w", uErr)
@@ -386,37 +490,63 @@ func (m *Manager) ComputeDiskUsage(ctx context.Context, tenantID string) (DiskUs
 		return out, nil
 	}
 
-	info, statErr := os.Lstat(rec.VolumePath)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return out, nil
+	cfg := m.config()
+	piPath := filepath.Join(cfg.DataDir, "tenants", tenantID, "pi-home")
+	var roots []string
+	switch scope {
+	case "pi":
+		out.VolumePath = piPath
+		roots = []string{piPath}
+	case "dsh":
+		roots = []string{rec.VolumePath}
+	default:
+		roots = []string{rec.VolumePath}
+		if piPath != rec.VolumePath {
+			roots = append(roots, piPath)
 		}
-		return DiskUsageView{}, fmt.Errorf("orchestrator: stat tenant volume: %w", statErr)
-	}
-	out.Exists = true
-	if !info.IsDir() {
-		if info.Mode().IsRegular() {
-			out.UsedBytes = info.Size()
-			out.FileCount = 1
-		}
-		return out, nil
 	}
 
-	walkErr := filepath.WalkDir(rec.VolumePath, func(_ string, d fs.DirEntry, err error) error {
+	for _, root := range roots {
+		exists, used, files, walkErr := walkVolumeUsage(ctx, root)
+		if walkErr != nil {
+			return DiskUsageView{}, walkErr
+		}
+		if exists {
+			out.Exists = true
+			out.UsedBytes += used
+			out.FileCount += files
+		}
+	}
+	out.ComputedAt = time.Now().UTC()
+	return out, nil
+}
+
+func walkVolumeUsage(ctx context.Context, root string) (exists bool, usedBytes int64, fileCount int, err error) {
+	info, statErr := os.Lstat(root)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return false, 0, 0, nil
+		}
+		return false, 0, 0, fmt.Errorf("orchestrator: stat tenant volume: %w", statErr)
+	}
+	if !info.IsDir() {
+		if info.Mode().IsRegular() {
+			return true, info.Size(), 1, nil
+		}
+		return true, 0, 0, nil
+	}
+
+	walkErr := filepath.WalkDir(root, func(_ string, d fs.DirEntry, wErr error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if err != nil {
-			// Skip transient files removed while walking live workspaces.
-			if errors.Is(err, os.ErrNotExist) {
+		if wErr != nil {
+			if errors.Is(wErr, os.ErrNotExist) {
 				return nil
 			}
-			return err
+			return wErr
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if d.IsDir() {
+		if d.Type()&os.ModeSymlink != 0 || d.IsDir() {
 			return nil
 		}
 		fi, infoErr := d.Info()
@@ -427,20 +557,24 @@ func (m *Manager) ComputeDiskUsage(ctx context.Context, tenantID string) (DiskUs
 			return infoErr
 		}
 		if fi.Mode().IsRegular() {
-			out.UsedBytes += fi.Size()
-			out.FileCount++
+			usedBytes += fi.Size()
+			fileCount++
 		}
 		return nil
 	})
 	if walkErr != nil {
-		return DiskUsageView{}, fmt.Errorf("orchestrator: walk tenant volume: %w", walkErr)
+		return false, 0, 0, fmt.Errorf("orchestrator: walk tenant volume: %w", walkErr)
 	}
-	out.ComputedAt = time.Now().UTC()
-	return out, nil
+	return true, usedBytes, fileCount, nil
 }
 
-// ReadInstanceLogs fetches recent stdout/stderr logs for a tenant if supported by the active driver.
+// ReadInstanceLogs fetches recent stdout/stderr logs for a tenant's DSH instance.
 func (m *Manager) ReadInstanceLogs(ctx context.Context, tenantID string, tail int) (InstanceLogsView, error) {
+	return m.ReadInstanceLogsForAgent(ctx, tenantID, store.AgentDSH, tail)
+}
+
+// ReadInstanceLogsForAgent fetches recent stdout/stderr logs for (tenantID, agentType).
+func (m *Manager) ReadInstanceLogsForAgent(ctx context.Context, tenantID string, agentType store.AgentType, tail int) (InstanceLogsView, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return InstanceLogsView{}, err
 	}
@@ -450,7 +584,8 @@ func (m *Manager) ReadInstanceLogs(ctx context.Context, tenantID string, tail in
 	if tail > 2000 {
 		tail = 2000
 	}
-	rec, err := m.store.GetTenantInstance(ctx, tenantID)
+	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
+	rec, err := m.store.GetTenantInstanceForAgent(ctx, tenantID, agent)
 	if err != nil {
 		return InstanceLogsView{}, err
 	}
@@ -461,14 +596,16 @@ func (m *Manager) ReadInstanceLogs(ctx context.Context, tenantID string, tail in
 
 	driverName := m.DriverName()
 	out := InstanceLogsView{
-		TenantID: tenantID,
-		Driver:   driverName,
-		State:    view.State,
-		Tail:     tail,
+		TenantID:  tenantID,
+		AgentType: agent,
+		Driver:    driverName,
+		State:     view.State,
+		Tail:      tail,
 	}
 
-	reader, ok := m.driver.(runtime.LogReader)
-	if !ok {
+	multi, hasMulti := m.driver.(runtime.MultiAgentDriver)
+	reader, hasReader := m.driver.(runtime.LogReader)
+	if !hasMulti && !hasReader {
 		out.Supported = false
 		out.Message = fmt.Sprintf("当前 %s 运行时驱动暂不支持在线查看实例日志。", driverName)
 		return out, nil
@@ -484,7 +621,12 @@ func (m *Manager) ReadInstanceLogs(ctx context.Context, tenantID string, tail in
 		return out, nil
 	}
 
-	logs, err := reader.ReadLogs(ctx, tenantID, view.RuntimeID, tail)
+	var logs string
+	if hasMulti {
+		logs, err = multi.ReadLogsForAgent(ctx, tenantID, string(agent), view.RuntimeID, tail)
+	} else {
+		logs, err = reader.ReadLogs(ctx, tenantID, view.RuntimeID, tail)
+	}
 	if err != nil {
 		if errors.Is(err, runtime.ErrLogsUnsupported) {
 			out.Supported = false
@@ -506,14 +648,22 @@ func (m *Manager) ReadInstanceLogs(ctx context.Context, tenantID string, tail in
 
 func (m *Manager) buildAdminViewLocked(rec store.TenantInstanceRecord) (AdminInstanceView, *liveProbeTarget) {
 	tenantID := rec.Tenant.TenantID
+	agent := store.NormalizeAgentTypeOrDefault(string(rec.Instance.AgentType))
+	key := instanceKey(tenantID, agent)
+	volumePath := rec.Tenant.VolumePath
+	if agent == store.AgentPi {
+		volumePath = filepath.Join(m.config().DataDir, "tenants", tenantID, "pi-home")
+	}
+
 	view := AdminInstanceView{
 		TenantID:        tenantID,
+		AgentType:       agent,
 		State:           rec.Instance.State,
 		Driver:          rec.Tenant.Driver,
 		NodeID:          rec.Tenant.NodeID,
 		RuntimeID:       rec.Instance.RuntimeID,
 		Endpoint:        rec.Instance.Endpoint,
-		VolumePath:      rec.Tenant.VolumePath,
+		VolumePath:      volumePath,
 		DiskQuotaBytes:  rec.Tenant.DiskQuotaBytes,
 		LLMTokenQuota:   rec.Tenant.LLMTokenQuota,
 		LLMTokensUsed:   rec.Tenant.LLMTokensUsed,
@@ -521,15 +671,15 @@ func (m *Manager) buildAdminViewLocked(rec store.TenantInstanceRecord) (AdminIns
 		NextScheduledAt: rec.Instance.NextScheduledAt,
 		CreatedAt:       rec.Tenant.CreatedAt,
 		UpdatedAt:       rec.Tenant.UpdatedAt,
-		LastError:       m.lastError[tenantID],
+		LastError:       m.lastError[key],
 	}
-	if _, isQuiesced := m.quiesced[tenantID]; isQuiesced {
+	if _, isQuiesced := m.quiesced[key]; isQuiesced {
 		view.Quiesced = true
 	}
 
-	live, isRunning := m.active[tenantID]
-	_, isBooting := m.booting[tenantID]
-	_, isStopping := m.stopping[tenantID]
+	live, isRunning := m.active[key]
+	_, isBooting := m.booting[key]
+	_, isStopping := m.stopping[key]
 
 	var target *liveProbeTarget
 	if isStopping {
