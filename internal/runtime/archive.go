@@ -325,19 +325,25 @@ func ArchiveDir(srcDir string, dst io.Writer, skip func(slashRel string, info os
 			return err
 		}
 		hdr.Name = slashRel
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
 		if !info.Mode().IsRegular() {
-			return nil
+			return tw.WriteHeader(hdr)
 		}
+		// Open regular files before writing the tar header so an unreadable first file fails
+		// before flushing gzip header bytes to dst, and close immediately instead of deferring.
 		f, err := os.Open(path)
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		_, err = io.Copy(tw, f)
-		return err
+		if err := tw.WriteHeader(hdr); err != nil {
+			_ = f.Close()
+			return err
+		}
+		_, copyErr := io.Copy(tw, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
 	})
 	if walkErr != nil {
 		// Do not close tw/gz on failure so callers with lazy response headers do not receive

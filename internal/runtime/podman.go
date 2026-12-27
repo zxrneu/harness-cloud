@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -67,7 +68,6 @@ func (d *PodmanDriver) EnsureVolume(_ context.Context, tenantID string, _ int64)
 	homeDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID, "home")
 	dirs := []string{
 		homeDir,
-		filepath.Join(homeDir, ".dsh"),
 		filepath.Join(homeDir, "workspaces"),
 		filepath.Join(homeDir, "workspaces", "default"),
 	}
@@ -76,8 +76,26 @@ func (d *PodmanDriver) EnsureVolume(_ context.Context, tenantID string, _ int64)
 			return "", fmt.Errorf("podman: ensure tenant dir %s: %w", sub, err)
 		}
 		if d.uid() == 0 {
-			_ = d.chownPath(sub, guestContainerUID, guestContainerGID)
+			if fi, lstatErr := os.Lstat(sub); lstatErr == nil && fi.Mode()&os.ModeSymlink == 0 {
+				_ = d.lchownPath(sub, guestContainerUID, guestContainerGID)
+			}
 		}
+	}
+	// Only create .dsh when absent; leave symlinks untouched (never follow or chown them) so
+	// callers handle them safely (import replaces atomically, export/Start reject symlinks).
+	dshDir := filepath.Join(homeDir, ".dsh")
+	if fi, err := os.Lstat(dshDir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("podman: stat tenant dir %s: %w", dshDir, err)
+		}
+		if err := os.MkdirAll(dshDir, 0o700); err != nil {
+			return "", fmt.Errorf("podman: ensure tenant dir %s: %w", dshDir, err)
+		}
+		if d.uid() == 0 {
+			_ = d.lchownPath(dshDir, guestContainerUID, guestContainerGID)
+		}
+	} else if d.uid() == 0 && fi.Mode()&os.ModeSymlink == 0 {
+		_ = d.lchownPath(dshDir, guestContainerUID, guestContainerGID)
 	}
 	return homeDir, nil
 }

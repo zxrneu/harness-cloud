@@ -213,3 +213,50 @@ func TestLocalProcessDriverReplacesDirAndWaitsAfterSIGKILL(t *testing.T) {
 		t.Fatal("expected process to be reaped and removed from d.procs before Stop returned after SIGKILL")
 	}
 }
+
+func TestLocalProcessDriverEnsureVolumePreservesSymlinkedDsh(t *testing.T) {
+	dataDir := t.TempDir()
+	drv := NewLocalProcessDriver(LocalConfig{DataDir: dataDir})
+
+	homeDir, err := drv.EnsureVolume(context.Background(), "alice", 0)
+	if err != nil {
+		t.Fatalf("initial EnsureVolume: %v", err)
+	}
+	dshDir := filepath.Join(homeDir, ".dsh")
+	if fi, err := os.Lstat(dshDir); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected initial .dsh dir, got fi=%v err=%v", fi, err)
+	}
+
+	// Replace .dsh with a dangling symlink; EnsureVolume must succeed and leave it untouched.
+	if err := os.RemoveAll(dshDir); err != nil {
+		t.Fatalf("remove .dsh: %v", err)
+	}
+	if err := os.Symlink("/nonexistent/dangling/target", dshDir); err != nil {
+		t.Fatalf("create dangling symlink: %v", err)
+	}
+	gotHome, err := drv.EnsureVolume(context.Background(), "alice", 0)
+	if err != nil {
+		t.Fatalf("EnsureVolume with dangling .dsh symlink failed: %v", err)
+	}
+	if gotHome != homeDir {
+		t.Fatalf("EnsureVolume returned %q, want %q", gotHome, homeDir)
+	}
+	if fi, err := os.Lstat(dshDir); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected dangling .dsh symlink to remain untouched, got fi=%v err=%v", fi, err)
+	}
+
+	// Replace .dsh with a valid symlink to an external directory; EnsureVolume must still leave it untouched.
+	outside := t.TempDir()
+	if err := os.Remove(dshDir); err != nil {
+		t.Fatalf("remove dangling symlink: %v", err)
+	}
+	if err := os.Symlink(outside, dshDir); err != nil {
+		t.Fatalf("create valid symlink: %v", err)
+	}
+	if _, err := drv.EnsureVolume(context.Background(), "alice", 0); err != nil {
+		t.Fatalf("EnsureVolume with valid .dsh symlink failed: %v", err)
+	}
+	if target, err := os.Readlink(dshDir); err != nil || target != outside {
+		t.Fatalf("expected valid .dsh symlink to remain %q, got target=%q err=%v", outside, target, err)
+	}
+}

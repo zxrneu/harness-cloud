@@ -222,7 +222,8 @@ func resolveCubeLLMProxyURL(cfg config.Config) string {
 	if host == "" {
 		host = config.DefaultLLMProxyContainerHost
 	}
-	return fmt.Sprintf("http://%s:%d/internal/llm", host, llmPort)
+	host = strings.Trim(host, "[]")
+	return fmt.Sprintf("http://%s/internal/llm", net.JoinHostPort(host, strconv.Itoa(llmPort)))
 }
 
 func subscribeRuntimeConfig(

@@ -332,3 +332,75 @@ func TestPodmanDriverRootModeRecursivelyChownsDshSkippingSymlinks(t *testing.T) 
 		t.Fatalf("symlinks and their targets must never be chowned: %v", chowned)
 	}
 }
+
+func TestPodmanDriverEnsureVolumeDanglingAndValidSymlinkSafety(t *testing.T) {
+	dataDir := t.TempDir()
+	d := NewPodmanDriver(PodmanConfig{
+		Binary:  "docker",
+		Image:   "localhost/dsh-cloud-guest:latest",
+		DataDir: dataDir,
+	})
+	d.goos = "linux"
+	d.getuid = func() int { return 0 }
+	d.getgid = func() int { return 0 }
+
+	chowned := make(map[string]bool)
+	d.chown = func(p string, uid, gid int) error {
+		if uid != guestContainerUID || gid != guestContainerGID {
+			t.Fatalf("unexpected chown %d:%d on %s", uid, gid, p)
+		}
+		chowned[p] = true
+		return nil
+	}
+
+	// 1. Fresh volume creates and chowns home, workspaces, workspaces/default, and .dsh.
+	homeDir, err := d.EnsureVolume(context.Background(), "frank", 0)
+	if err != nil {
+		t.Fatalf("initial EnsureVolume: %v", err)
+	}
+	dshDir := filepath.Join(homeDir, ".dsh")
+	for _, want := range []string{
+		homeDir,
+		filepath.Join(homeDir, "workspaces"),
+		filepath.Join(homeDir, "workspaces", "default"),
+		dshDir,
+	} {
+		if !chowned[want] {
+			t.Errorf("expected initial EnsureVolume to chown %s", want)
+		}
+	}
+
+	// 2. Dangling .dsh symlink must NOT error and must NOT be chowned.
+	if err := os.RemoveAll(dshDir); err != nil {
+		t.Fatalf("remove .dsh: %v", err)
+	}
+	if err := os.Symlink("/nonexistent/dangling/target", dshDir); err != nil {
+		t.Fatalf("create dangling symlink: %v", err)
+	}
+	clear(chowned)
+	if _, err := d.EnsureVolume(context.Background(), "frank", 0); err != nil {
+		t.Fatalf("EnsureVolume with dangling .dsh symlink failed: %v", err)
+	}
+	if chowned[dshDir] {
+		t.Fatalf("dangling .dsh symlink must not be chowned: %v", chowned)
+	}
+	if fi, err := os.Lstat(dshDir); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected dangling .dsh symlink to remain untouched, got fi=%v err=%v", fi, err)
+	}
+
+	// 3. Valid .dsh symlink pointing to an external host directory must NOT be followed or chowned.
+	outsideDir := t.TempDir()
+	if err := os.Remove(dshDir); err != nil {
+		t.Fatalf("remove dangling symlink: %v", err)
+	}
+	if err := os.Symlink(outsideDir, dshDir); err != nil {
+		t.Fatalf("create valid symlink: %v", err)
+	}
+	clear(chowned)
+	if _, err := d.EnsureVolume(context.Background(), "frank", 0); err != nil {
+		t.Fatalf("EnsureVolume with valid .dsh symlink failed: %v", err)
+	}
+	if chowned[dshDir] || chowned[outsideDir] {
+		t.Fatalf("symlinked .dsh and its host target must never be chowned: %v", chowned)
+	}
+}

@@ -471,6 +471,7 @@ func relaxSingleCSPPolicy(policy string, scriptNonce string) (string, bool) {
 	policyChanged := false
 	hasScriptDir := false
 	hasConnectDir := false
+	hasDefaultDir := false
 	defaultBlocksSelf := false
 	var defaultTokens []string
 
@@ -500,9 +501,13 @@ func relaxSingleCSPPolicy(policy string, scriptNonce string) (string, bool) {
 				policyChanged = true
 			}
 		case "default-src":
-			defaultTokens = tokens[1:]
-			if !cspTokensAllowSelf(defaultTokens) {
-				defaultBlocksSelf = true
+			// CSP3 first-directive-wins: ignore duplicate default-src directives in the same policy.
+			if !hasDefaultDir {
+				hasDefaultDir = true
+				defaultTokens = tokens[1:]
+				if !cspTokensAllowSelf(defaultTokens) {
+					defaultBlocksSelf = true
+				}
 			}
 		}
 	}
@@ -540,6 +545,7 @@ func buildInheritedDirective(name string, defaultTokens []string, extraToken str
 	out := make([]string, 0, len(defaultTokens)+2)
 	out = append(out, name)
 	hasExtra := false
+	isNonceExtra := strings.HasPrefix(extraToken, "'nonce-")
 	for _, tok := range defaultTokens {
 		lower := strings.ToLower(tok)
 		if lower == "'none'" {
@@ -548,7 +554,7 @@ func buildInheritedDirective(name string, defaultTokens []string, extraToken str
 		if stripScriptKeywords && isScriptOnlyCSPToken(lower) {
 			continue
 		}
-		if strings.EqualFold(tok, extraToken) {
+		if (isNonceExtra && tok == extraToken) || (!isNonceExtra && strings.EqualFold(tok, extraToken)) {
 			hasExtra = true
 		}
 		out = append(out, tok)

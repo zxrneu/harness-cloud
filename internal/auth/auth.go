@@ -584,8 +584,8 @@ func ClientIP(r *http.Request) string {
 }
 
 // IsCrossSiteRequest reports whether a browser marked the request as cross-site via Fetch Metadata,
-// sent a cross-origin Origin header, or (when both Sec-Fetch-Site and Origin are absent) sent a
-// cross-origin Referer header.
+// sent a cross-origin Origin header, or (when Origin is absent and Sec-Fetch-Site is absent or
+// same-site) sent a cross-origin Referer header.
 func IsCrossSiteRequest(r *http.Request) bool {
 	secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
 	if strings.EqualFold(secFetchSite, "cross-site") {
@@ -602,7 +602,7 @@ func IsCrossSiteRequest(r *http.Request) bool {
 		}
 		return !strings.EqualFold(u.Host, strings.TrimSpace(r.Host))
 	}
-	if secFetchSite == "" {
+	if secFetchSite == "" || strings.EqualFold(secFetchSite, "same-site") {
 		if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
 			u, err := url.Parse(ref)
 			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {

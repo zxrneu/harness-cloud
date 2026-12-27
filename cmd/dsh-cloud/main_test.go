@@ -660,3 +660,53 @@ func TestServeAndShutdownReturnsErrorOnOccupiedPort(t *testing.T) {
 		t.Fatal("expected serveAndShutdown to return non-nil error when ListenAddr is already in use")
 	}
 }
+
+func TestResolveCubeLLMProxyURL(t *testing.T) {
+	cases := []struct {
+		name          string
+		containerHost string
+		listenAddr    string
+		want          string
+	}{
+		{
+			name:          "ipv4_container_host",
+			containerHost: "10.0.0.5",
+			listenAddr:    "0.0.0.0:18091",
+			want:          "http://10.0.0.5:18091/internal/llm",
+		},
+		{
+			name:          "hostname_with_custom_port",
+			containerHost: "host.docker.internal",
+			listenAddr:    "127.0.0.1:19091",
+			want:          "http://host.docker.internal:19091/internal/llm",
+		},
+		{
+			name:          "bare_ipv6_container_host",
+			containerHost: "fd00::1",
+			listenAddr:    ":18091",
+			want:          "http://[fd00::1]:18091/internal/llm",
+		},
+		{
+			name:          "bracketed_ipv6_container_host",
+			containerHost: "[fd00::1]",
+			listenAddr:    ":18091",
+			want:          "http://[fd00::1]:18091/internal/llm",
+		},
+		{
+			name:          "ipv6_listen_addr_fallback",
+			containerHost: "",
+			listenAddr:    "[fd00::2]:19092",
+			want:          "http://[fd00::2]:19092/internal/llm",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.LLMProxyContainerHost = tc.containerHost
+			cfg.LLMProxyListenAddr = tc.listenAddr
+			if got := resolveCubeLLMProxyURL(cfg); got != tc.want {
+				t.Fatalf("resolveCubeLLMProxyURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

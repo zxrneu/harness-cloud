@@ -1011,3 +1011,29 @@ func TestArchiveRejectsFileDirPathCollisions(t *testing.T) {
 		})
 	}
 }
+
+func TestArchiveDirUnreadableFirstRegularFileWritesZeroBytes(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read 0000 regular files")
+	}
+	srcDir := t.TempDir()
+	unreadable := filepath.Join(srcDir, "a-secret.txt")
+	if err := os.WriteFile(unreadable, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.Chmod(unreadable, 0o000); err != nil {
+		t.Fatalf("Chmod 0000: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(unreadable, 0o600)
+	})
+
+	var buf bytes.Buffer
+	err := ArchiveDir(srcDir, &buf, nil)
+	if err == nil {
+		t.Fatal("expected ArchiveDir to fail on unreadable regular file")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("expected 0 bytes written when first regular file cannot be opened, got %d bytes", buf.Len())
+	}
+}

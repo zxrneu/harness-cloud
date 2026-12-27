@@ -622,4 +622,52 @@ func TestRelaxCSPMultiPolicyInheritanceConnectSrcAndStrictDynamic(t *testing.T) 
 			t.Fatalf("expected injected script tag to carry generated nonce %q, got: %s", genNonce, body)
 		}
 	})
+
+	t.Run("duplicate_default_src_first_directive_wins", func(t *testing.T) {
+		h := http.Header{
+			"Content-Security-Policy": []string{"default-src 'none'; default-src https://ignored.example"},
+		}
+		relaxCSPForSameOriginScript(h)
+		got := h.Get("Content-Security-Policy")
+		if strings.Contains(got, "script-src https://ignored.example") || strings.Contains(got, "connect-src https://ignored.example") {
+			t.Fatalf("duplicate default-src must not override first default-src: %q", got)
+		}
+		if !strings.Contains(got, "script-src 'self'") || !strings.Contains(got, "connect-src 'self'") {
+			t.Fatalf("expected script-src 'self' and connect-src 'self' from first default-src 'none', got %q", got)
+		}
+
+		h2 := http.Header{
+			"Content-Security-Policy": []string{"default-src https://first.example; default-src 'self'"},
+		}
+		relaxCSPForSameOriginScript(h2)
+		got2 := h2.Get("Content-Security-Policy")
+		if !strings.Contains(got2, "script-src https://first.example 'self'") || !strings.Contains(got2, "connect-src https://first.example 'self'") {
+			t.Fatalf("expected first default-src https://first.example to win over second default-src 'self', got %q", got2)
+		}
+	})
+
+	t.Run("case_sensitive_nonce_match_in_inherited_default_src", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Content-Type":            []string{"text/html; charset=utf-8"},
+				"Content-Security-Policy": []string{"script-src 'strict-dynamic' 'nonce-AbC123', default-src 'strict-dynamic' 'nonce-abc123'"},
+			},
+			Body: io.NopCloser(strings.NewReader("<html><body><p>App</p></body></html>")),
+		}
+		if err := maybeInjectWorkspaceShell(resp, "alice"); err != nil {
+			t.Fatalf("maybeInjectWorkspaceShell: %v", err)
+		}
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		if !strings.Contains(string(bodyBytes), `nonce="AbC123"`) {
+			t.Fatalf("expected script tag to carry nonce=\"AbC123\", got: %s", string(bodyBytes))
+		}
+		policies := strings.Split(resp.Header.Get("Content-Security-Policy"), ",")
+		if len(policies) != 2 {
+			t.Fatalf("expected 2 policies, got %q", resp.Header.Get("Content-Security-Policy"))
+		}
+		if !strings.Contains(policies[1], "'nonce-AbC123'") {
+			t.Fatalf("second policy must case-sensitively append 'nonce-AbC123' despite existing 'nonce-abc123': %q", policies[1])
+		}
+	})
 }

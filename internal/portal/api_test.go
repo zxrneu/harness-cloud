@@ -1192,3 +1192,98 @@ func TestPortalExportPreWriteErrorReturns500Not200EmptyGzip(t *testing.T) {
 		t.Fatalf("expected ArchiveDir to write 0 bytes on pre-write walk error, got %d bytes", buf.Len())
 	}
 }
+
+func TestPortalImportOverDanglingDshSymlinkWithRealLocalProcessDriver(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "local-dangling.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "", st)
+
+	// Exercise the real LocalProcessDriver (not noopDriver) so EnsureVolume runs inside WithQuiescedTenant.
+	drv := runtime.NewLocalProcessDriver(runtime.LocalConfig{DataDir: dir})
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
+	tok, _, err := authenticator.IssueSessionToken("alice", "alice")
+	if err != nil {
+		t.Fatalf("IssueSessionToken: %v", err)
+	}
+	mux := http.NewServeMux()
+	NewHandler(authenticator, mgr, 1<<20).Register(mux)
+
+	volPath, err := drv.EnsureVolume(context.Background(), "alice", 0)
+	if err != nil {
+		t.Fatalf("EnsureVolume: %v", err)
+	}
+	liveDsh := filepath.Join(volPath, ".dsh")
+	if err := os.RemoveAll(liveDsh); err != nil {
+		t.Fatalf("remove .dsh: %v", err)
+	}
+	if err := os.Symlink("/nonexistent/dangling/target", liveDsh); err != nil {
+		t.Fatalf("create dangling symlink: %v", err)
+	}
+
+	// Export must still refuse the symlinked .dsh directory with 500 (not 200 gzip).
+	recExport := httptest.NewRecorder()
+	reqExport := httptest.NewRequest(http.MethodGet, "/cloud-api/v1/me/dsh-home/export", nil)
+	reqExport.Header.Set("Authorization", "Bearer "+tok)
+	mux.ServeHTTP(recExport, reqExport)
+	if recExport.Code != http.StatusInternalServerError {
+		t.Fatalf("export with dangling .dsh symlink: got %d ct=%q, want 500", recExport.Code, recExport.Header().Get("Content-Type"))
+	}
+	if strings.Contains(recExport.Header().Get("Content-Type"), "application/gzip") {
+		t.Fatalf("failed export must not emit application/gzip header: %q", recExport.Header().Get("Content-Type"))
+	}
+
+	// Import must succeed with 200 OK and atomically replace the dangling symlink with a real directory.
+	validTarGz := makeTestTarGz(t, "settings.yml", []byte("recovered: true\n"))
+	recImport := httptest.NewRecorder()
+	reqImport := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/me/dsh-home/import?force=1", bytes.NewReader(validTarGz))
+	reqImport.Header.Set("Authorization", "Bearer "+tok)
+	mux.ServeHTTP(recImport, reqImport)
+	if recImport.Code != http.StatusOK {
+		t.Fatalf("import over dangling .dsh symlink with real LocalProcessDriver: got %d body=%q, want 200", recImport.Code, recImport.Body.String())
+	}
+	fi, err := os.Lstat(liveDsh)
+	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected real .dsh directory after import, got fi=%v err=%v", fi, err)
+	}
+	gotSettings, err := os.ReadFile(filepath.Join(liveDsh, "settings.yml"))
+	if err != nil || string(gotSettings) != "recovered: true\n" {
+		t.Fatalf("expected imported settings.yml, got %q err=%v", string(gotSettings), err)
+	}
+}
+
+func TestLazyArchiveWriterIgnoresZeroLengthWrites(t *testing.T) {
+	rec := httptest.NewRecorder()
+	lw := &lazyArchiveWriter{w: rec, filename: "test.tar.gz"}
+
+	for _, empty := range [][]byte{nil, {}} {
+		n, err := lw.Write(empty)
+		if err != nil || n != 0 {
+			t.Fatalf("zero-length Write(%v) = (%d, %v), want (0, nil)", empty, n, err)
+		}
+		if lw.wrote {
+			t.Fatal("zero-length Write must not mark lazyArchiveWriter as written")
+		}
+		if rec.Header().Get("Content-Type") != "" || rec.Header().Get("Content-Disposition") != "" {
+			t.Fatalf("zero-length Write must not set download headers: %v", rec.Header())
+		}
+	}
+
+	n, err := lw.Write([]byte("payload"))
+	if err != nil || n != 7 || !lw.wrote {
+		t.Fatalf("non-empty Write = (%d, %v) wrote=%v, want (7, nil) wrote=true", n, err, lw.wrote)
+	}
+	if rec.Header().Get("Content-Type") != "application/gzip" {
+		t.Fatalf("Content-Type = %q, want application/gzip", rec.Header().Get("Content-Type"))
+	}
+}

@@ -277,6 +277,9 @@ type lazyArchiveWriter struct {
 }
 
 func (lw *lazyArchiveWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if !lw.wrote {
 		lw.w.Header().Set("Content-Type", "application/gzip")
 		lw.w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", lw.filename))

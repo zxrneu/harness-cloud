@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -56,9 +57,20 @@ func (d *LocalProcessDriver) Name() string { return "local" }
 // EnsureVolume creates the tenant's isolated /home/dsh equivalent directory with 0700 permissions.
 func (d *LocalProcessDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
 	homeDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID, "home")
-	for _, sub := range []string{homeDir, filepath.Join(homeDir, ".dsh"), filepath.Join(homeDir, "workspaces", "default")} {
+	for _, sub := range []string{homeDir, filepath.Join(homeDir, "workspaces"), filepath.Join(homeDir, "workspaces", "default")} {
 		if err := os.MkdirAll(sub, 0o700); err != nil {
 			return "", fmt.Errorf("local: ensure tenant dir %s: %w", sub, err)
+		}
+	}
+	// Only create .dsh when absent; leave symlinks/existing entries untouched so callers
+	// (such as import atomic swap, export symlink rejection, or Start containment checks) handle them safely.
+	dshDir := filepath.Join(homeDir, ".dsh")
+	if _, err := os.Lstat(dshDir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("local: stat tenant dir %s: %w", dshDir, err)
+		}
+		if err := os.MkdirAll(dshDir, 0o700); err != nil {
+			return "", fmt.Errorf("local: ensure tenant dir %s: %w", dshDir, err)
 		}
 	}
 	return homeDir, nil

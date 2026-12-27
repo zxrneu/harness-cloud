@@ -786,6 +786,9 @@ func TestIsCrossSiteRequestRefererFallback(t *testing.T) {
 		{"same_origin_referer_case_insensitive", "Cloud.Example.COM", "", "", "https://cloud.example.com/account", false},
 		{"empty_referer_allowed", "cloud.example.com", "", "", "", false},
 		{"same_origin_sec_fetch_does_not_fail_on_empty_origin", "cloud.example.com", "same-origin", "", "http://other.example/", false},
+		{"same_site_cross_origin_referer_rejected", "cloud.example.com", "same-site", "", "https://evil-sub.example.com/attack", true},
+		{"same_site_same_origin_referer_allowed", "cloud.example.com", "same-site", "", "https://cloud.example.com/account", false},
+		{"same_site_empty_referer_allowed", "cloud.example.com", "same-site", "", "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
