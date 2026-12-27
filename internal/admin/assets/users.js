@@ -111,13 +111,15 @@ export function initUsersModule(deps = {}) {
     function openCreateDialog(prefillUsername = '') {
         const form = byId('create-user-form');
         form.reset();
+        const pwdInput = byId('cu-password');
+        pwdInput.type = 'password';
         byId('cu-error').hidden = true;
         const unameInput = byId('cu-username');
         unameInput.value = prefillUsername;
         byId('cu-must-change').checked = true;
         createDialog.showModal();
         if (prefillUsername) {
-            byId('cu-password').focus();
+            pwdInput.focus();
         }
         else {
             unameInput.focus();
@@ -126,11 +128,13 @@ export function initUsersModule(deps = {}) {
     function openResetDialog(username) {
         resetTargetUsername = username;
         byId('reset-password-form').reset();
+        const pwdInput = byId('rp-password');
+        pwdInput.type = 'password';
         byId('rp-error').hidden = true;
         byId('rp-username').textContent = username;
         byId('rp-must-change').checked = true;
         resetDialog.showModal();
-        byId('rp-password').focus();
+        pwdInput.focus();
     }
     function openDeleteDialog(username) {
         deleteTargetUsername = username;

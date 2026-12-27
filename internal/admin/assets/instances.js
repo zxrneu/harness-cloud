@@ -1,4 +1,4 @@
-import { askConfirm, byId, fetchJSON, showToast } from './dom.js';
+import { askConfirm, byId, fetchJSON, onAuthExpired, showToast } from './dom.js';
 import { errorMessage, esc, formatAbsoluteTime, formatRelativeTime, formatTokensCompact, formatUptime, } from './format.js';
 import { createInstanceDrawer } from './instance_drawer.js';
 import { createInstanceModals } from './instance_modals.js';
@@ -34,8 +34,11 @@ export function initInstancesModule(deps) {
     let activeFilter = 'all';
     let searchQuery = '';
     let pollPaused = false;
+    let authExpired = false;
     let pollTimer = null;
     let loadingList = false;
+    let reloadRequested = false;
+    let reloadSilent = true;
     const busyTenants = new Set();
     let defaultTokenQuota = 0;
     let defaultDiskQuotaBytes = 0;
@@ -66,7 +69,7 @@ export function initInstancesModule(deps) {
         }
     }
     function shouldPoll() {
-        if (pollPaused)
+        if (authExpired || pollPaused)
             return false;
         if (!isViewActive())
             return false;
@@ -90,9 +93,10 @@ export function initInstancesModule(deps) {
         }, POLL_INTERVAL_MS);
     }
     function updatePollButtonUI() {
-        pollBtn.setAttribute('aria-pressed', String(!pollPaused));
-        pollDot.classList.toggle('is-paused', pollPaused);
-        pollLabel.textContent = pollPaused ? '轮询已暂停' : '自动刷新 5s';
+        const stopped = authExpired || pollPaused;
+        pollBtn.setAttribute('aria-pressed', String(!stopped));
+        pollDot.classList.toggle('is-paused', stopped);
+        pollLabel.textContent = authExpired ? '会话已过期' : pollPaused ? '轮询已暂停' : '自动刷新 5s';
     }
     function renderSummary() {
         if (!data)
@@ -201,8 +205,13 @@ export function initInstancesModule(deps) {
             .join('');
     }
     async function loadInstances(opts) {
-        if (loadingList)
+        if (loadingList) {
+            reloadRequested = true;
+            if (!opts?.silent) {
+                reloadSilent = false;
+            }
             return;
+        }
         loadingList = true;
         try {
             const resp = await fetchJSON('/cloud-api/v1/admin/instances');
@@ -222,6 +231,16 @@ export function initInstancesModule(deps) {
         }
         finally {
             loadingList = false;
+            if (reloadRequested && !authExpired) {
+                const nextSilent = reloadSilent;
+                reloadRequested = false;
+                reloadSilent = true;
+                void loadInstances({ silent: nextSilent });
+            }
+            else {
+                reloadRequested = false;
+                reloadSilent = true;
+            }
         }
     }
     async function runLifecycleAction(tenantId, action, force = false) {
@@ -307,6 +326,8 @@ export function initInstancesModule(deps) {
             void loadInstances();
         });
         pollBtn.addEventListener('click', () => {
+            if (authExpired)
+                return;
             pollPaused = !pollPaused;
             updatePollButtonUI();
             if (!pollPaused) {
@@ -349,6 +370,12 @@ export function initInstancesModule(deps) {
             else {
                 clearPollTimer();
             }
+        });
+        onAuthExpired(() => {
+            authExpired = true;
+            reloadRequested = false;
+            clearPollTimer();
+            updatePollButtonUI();
         });
     }
     bindEvents();

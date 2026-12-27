@@ -448,6 +448,8 @@ export function parseCpuVcpuToMilli(vcpu) {
     return Number.isFinite(milli) ? milli : 0;
 }
 export function parseBytesInput(num, unit) {
+    if (typeof num === 'string' && num.trim() === '')
+        return -1;
     const mult = unit === 'GiB' ? GIB : MIB;
     const bytes = Math.round(Number(num) * mult);
     return Number.isFinite(bytes) ? bytes : -1;

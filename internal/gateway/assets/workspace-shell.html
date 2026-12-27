@@ -24,7 +24,7 @@
                 <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
               </svg>
             </div>
-            <div style="min-width:0;">
+            <div class="drawer-title-meta">
               <h1 class="drawer-title" id="drawer-title">云端工作区</h1>
               <div class="drawer-sub">
                 <span id="drawer-tenant"></span>
@@ -72,7 +72,7 @@
                 <div class="progress"><div class="progress-bar" id="ov-token-bar"></div></div>
               </div>
               <div class="note warn" id="ov-token-hint" hidden></div>
-              <div class="meter-row" style="margin-top:12px;">
+              <div class="meter-row meter-row-spaced">
                 <div class="meter-head"><span>工作区磁盘空间</span><span id="ov-disk">展开自动统计…</span></div>
                 <div class="progress"><div class="progress-bar" id="ov-disk-bar"></div></div>
               </div>
@@ -90,7 +90,7 @@
               </div>
               <div class="note warn" id="force-box" hidden>
                 <div id="force-text">检测到活跃任务，是否强制继续？</div>
-                <div class="btn-row" style="margin-top:8px;">
+                <div class="btn-row force-actions">
                   <button type="button" class="btn btn-sm btn-danger" id="btn-force-confirm">强制执行</button>
                   <button type="button" class="btn btn-sm" id="btn-force-cancel">取消</button>
                 </div>
@@ -107,13 +107,13 @@
                 <h2 class="section-title">一键诊断摘要</h2>
                 <button type="button" class="btn btn-sm btn-primary" id="btn-copy-diag">复制诊断信息</button>
               </div>
-              <div class="note" style="margin-top:0;">遇到异常时可复制包含状态、配额、驱动与最近错误的诊断包发给管理员（不含敏感密钥）。</div>
+              <div class="note note-flush">遇到异常时可复制包含状态、配额、驱动与最近错误的诊断包发给管理员（不含敏感密钥）。</div>
             </section>
 
             <section class="section">
               <div class="section-head">
                 <h2 class="section-title">实例运行日志（已脱敏）</h2>
-                <div style="display:flex;gap:5px;align-items:center;">
+                <div class="log-controls">
                   <select class="select" id="log-tail" aria-label="日志行数">
                     <option value="100">100 行</option>
                     <option value="200" selected>200 行</option>
@@ -130,7 +130,7 @@
         </div>
 
         <footer class="drawer-footer">
-          <a href="/account" class="btn btn-primary" style="flex:1;">个人工作台与备份恢复</a>
+          <a href="/account" class="btn btn-primary drawer-footer-primary">个人工作台与备份恢复</a>
           <button type="button" class="btn" id="btn-logout">退出登录</button>
         </footer>
       </div>

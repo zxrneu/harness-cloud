@@ -293,6 +293,7 @@ export function createInstanceDrawer(deps) {
             ev.preventDefault();
             if (!selectedTenantId)
                 return;
+            const tenantId = selectedTenantId;
             const checked = validateQuotaUpdateInput(dqTokenInput.value, dqDiskNumInput.value, dqDiskUnitSelect.value);
             if (!checked.ok) {
                 notify(checked.error, false);
@@ -301,7 +302,7 @@ export function createInstanceDrawer(deps) {
             const saveBtn = byId('drawer-btn-save-quotas');
             saveBtn.disabled = true;
             try {
-                const res = await fetchJSON(`/cloud-api/v1/admin/instances/${encodeURIComponent(selectedTenantId)}/quotas`, {
+                const res = await fetchJSON(`/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/quotas`, {
                     method: 'PATCH',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -309,10 +310,12 @@ export function createInstanceDrawer(deps) {
                         diskQuotaBytes: checked.diskQuotaBytes,
                     }),
                 });
-                quotaDirty = false;
-                notify(`已更新租户 ${selectedTenantId} 配额`, true);
+                notify(`已更新租户 ${tenantId} 配额`, true);
                 deps.onInstanceUpdated(res.instance);
-                renderDrawer(res.instance, true);
+                if (selectedTenantId === tenantId && drawerDialog.open) {
+                    quotaDirty = false;
+                    renderDrawer(res.instance, true);
+                }
             }
             catch (err) {
                 notify(`保存配额失败：${errorMessage(err)}`, false);
@@ -340,7 +343,9 @@ export function createInstanceDrawer(deps) {
                 });
                 notify(`已将租户 ${tenantId} 的 Token 计数归零`, true);
                 deps.onInstanceUpdated(updated.instance);
-                renderDrawer(updated.instance, !quotaDirty);
+                if (selectedTenantId === tenantId && drawerDialog.open) {
+                    renderDrawer(updated.instance, !quotaDirty);
+                }
                 await deps.onReloadList({ silent: true });
             }
             catch (err) {

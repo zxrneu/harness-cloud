@@ -1,5 +1,26 @@
 export const THEME_KEY = 'dsh-admin-color-scheme';
+export const AUTH_EXPIRED_EVENT = 'dsh-admin-auth-expired';
 let toastTimer = null;
+const authExpiredHandlers = new Set();
+export function onAuthExpired(handler) {
+    authExpiredHandlers.add(handler);
+    return () => {
+        authExpiredHandlers.delete(handler);
+    };
+}
+export function notifyAuthExpired() {
+    authExpiredHandlers.forEach((fn) => {
+        try {
+            fn();
+        }
+        catch {
+            // Never allow one listener error to prevent other handlers from stopping polls.
+        }
+    });
+    if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
+    }
+}
 // Typed DOM lookup helper (always called lazily inside functions; never at module load).
 export function byId(id) {
     const el = document.getElementById(id);
@@ -13,6 +34,9 @@ export async function fetchJSON(url, init) {
     const text = await resp.text();
     const trimmed = text.trim();
     if (!resp.ok) {
+        if (resp.status === 401) {
+            notifyAuthExpired();
+        }
         let msg = trimmed;
         if (trimmed.startsWith('{')) {
             try {

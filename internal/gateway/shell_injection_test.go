@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -670,4 +672,121 @@ func TestRelaxCSPMultiPolicyInheritanceConnectSrcAndStrictDynamic(t *testing.T) 
 			t.Fatalf("second policy must case-sensitively append 'nonce-AbC123' despite existing 'nonce-abc123': %q", policies[1])
 		}
 	})
+}
+
+func TestWorkspaceShellNoInlineStylesAndBundleContracts(t *testing.T) {
+	htmlText := string(workspaceShellHTMLRaw)
+	cssText := string(workspaceShellCSSRaw)
+
+	// 1. workspace-shell.html must contain zero inline style="..." attributes so strict
+	//    `style-src 'self'` CSPs never log inline-style violations.
+	inlineStyleRe := regexp.MustCompile(`(?i)\bstyle\s*=`)
+	if loc := inlineStyleRe.FindStringIndex(htmlText); loc != nil {
+		snippetEnd := loc[1] + 40
+		if snippetEnd > len(htmlText) {
+			snippetEnd = len(htmlText)
+		}
+		t.Fatalf("workspace-shell.html must not contain inline style attributes; found %q", htmlText[loc[0]:snippetEnd])
+	}
+
+	// 2. Semantic layout classes replacing inline styles must exist in both HTML and CSS.
+	for _, cls := range []string{
+		"drawer-title-meta",
+		"meter-row-spaced",
+		"force-actions",
+		"note-flush",
+		"log-controls",
+		"drawer-footer-primary",
+	} {
+		if !strings.Contains(htmlText, cls) {
+			t.Errorf("workspace-shell.html missing expected class %q", cls)
+		}
+		if !strings.Contains(cssText, "."+cls) {
+			t.Errorf("workspace-shell.css missing rule for .%s", cls)
+		}
+	}
+
+	// 3. When node is installed, verify composed workspace-shell.js parses cleanly and leaks
+	//    zero unexpected globals onto the host page's window/globalThis.
+	t.Run("composed_bundle_syntax_and_zero_global_leaks", func(t *testing.T) {
+		nodePath, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node not available on PATH")
+		}
+		const probeScript = `
+const fs = require('node:fs');
+const vm = require('node:vm');
+const code = fs.readFileSync(0, 'utf8');
+new vm.Script(code, { filename: 'workspace-shell.js' });
+
+const defined = new Map();
+const appended = [];
+const fakeEl = () => ({ innerHTML: '', setAttribute() {}, getAttribute() { return ''; } });
+const fakeDoc = {
+  readyState: 'loading',
+  currentScript: null,
+  getElementById() { return null; },
+  createElement() { return fakeEl(); },
+  querySelector() { return null; },
+  addEventListener() {},
+  body: { appendChild(el) { appended.push(el); } },
+};
+const fakeWin = {
+  location: { pathname: '/u/alice/', href: 'http://127.0.0.1/u/alice/' },
+  addEventListener() {},
+  removeEventListener() {},
+};
+const sandbox = {
+  window: fakeWin,
+  document: fakeDoc,
+  HTMLElement: class HTMLElement {},
+  customElements: {
+    get(name) { return defined.get(name); },
+    define(name, ctor) { defined.set(name, ctor); },
+  },
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+};
+sandbox.globalThis = sandbox;
+const beforeKeys = new Set(Object.keys(sandbox));
+const beforeWinKeys = new Set(Object.keys(fakeWin));
+vm.runInNewContext(code, sandbox, { filename: 'workspace-shell.js' });
+const leakedSandbox = Object.keys(sandbox).filter((k) => !beforeKeys.has(k));
+const leakedWin = Object.keys(fakeWin).filter((k) => !beforeWinKeys.has(k));
+if (leakedSandbox.length > 0) {
+  throw new Error('leaked globalThis keys: ' + leakedSandbox.join(', '));
+}
+if (leakedWin.length !== 1 || leakedWin[0] !== '__dshCloudShellMounted') {
+  throw new Error('unexpected window keys: ' + leakedWin.join(', '));
+}
+if (fakeWin.__dshCloudShellMounted !== true) {
+  throw new Error('expected window.__dshCloudShellMounted === true');
+}
+`
+		cmd := exec.Command(nodePath, "-e", probeScript)
+		cmd.Stdin = bytes.NewReader(workspaceShellJS)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("node bundle probe failed: %v\noutput: %s", err, string(out))
+		}
+	})
+}
+
+func TestWakingPageFallbackGuard(t *testing.T) {
+	rec := httptest.NewRecorder()
+	serveWakingPage(rec, "alice")
+	body := rec.Body.String()
+	for _, want := range []string{
+		"stoppedWithoutErrorCount",
+		"stoppedWithoutErrorCount >= 4",
+		"showError(data.lastError)",
+		"showError('')",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("waking page missing fallback guard marker %q", want)
+		}
+	}
 }

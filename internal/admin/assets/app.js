@@ -1,5 +1,5 @@
 import { initConfigView } from './config_view.js';
-import { bindSecretToggleDelegation, byId, initTheme } from './dom.js';
+import { bindSecretToggleDelegation, byId, initTheme, onAuthExpired, showToast } from './dom.js';
 import { initInstancesModule } from './instances.js';
 import { initLLMView } from './llm_view.js';
 import { initUsersModule } from './users.js';
@@ -29,6 +29,7 @@ function isViewId(v) {
     return v === 'instances' || v === 'users' || v === 'config' || v === 'llm' || v === 'overview';
 }
 let activeView = 'instances';
+let authExpiredHandled = false;
 const sidebarEl = byId('sidebar');
 const mobileMenuBtn = byId('btn-mobile-menu');
 const instancesCtrl = initInstancesModule({
@@ -111,6 +112,16 @@ function initShellEvents() {
             ev.preventDefault();
             ev.returnValue = '';
         }
+    });
+    onAuthExpired(() => {
+        if (authExpiredHandled)
+            return;
+        authExpiredHandled = true;
+        if (configCtrl.hasUnsavedChanges()) {
+            showToast('管理员登录会话已过期，自动刷新已停止；请在新标签页重新登录 /admin/login 后再保存当前修改。', false);
+            return;
+        }
+        window.location.href = '/admin/login';
     });
 }
 // Boot

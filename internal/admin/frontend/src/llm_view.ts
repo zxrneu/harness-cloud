@@ -1,4 +1,4 @@
-import { askConfirm, byId, fetchJSON, showRefreshBanner, showToast } from './dom.js';
+import { askConfirm, byId, fetchJSON, notifyAuthExpired, showRefreshBanner, showToast } from './dom.js';
 import { errorMessage, esc, parseDownloadFilename } from './format.js';
 import {
   LEVELS,
@@ -128,7 +128,14 @@ export function initLLMView(): LLMViewController {
     byId<HTMLInputElement>('f-name').value = p ? p.displayName : '';
     byId<HTMLSelectElement>('f-protocol').value = p ? p.protocol : 'anthropic-messages';
     byId<HTMLInputElement>('f-url').value = p ? p.baseUrl : '';
-    byId<HTMLInputElement>('f-key').value = '';
+    const keyInput = byId<HTMLInputElement>('f-key');
+    keyInput.value = '';
+    keyInput.type = 'password';
+    const keyToggle = document.querySelector<HTMLButtonElement>('button[data-toggle-secret="f-key"]');
+    if (keyToggle) {
+      keyToggle.setAttribute('aria-pressed', 'false');
+      keyToggle.setAttribute('aria-label', '显示 API Key');
+    }
     byId<HTMLInputElement>('f-enabled').checked = p ? Boolean(p.enabled) : true;
     byId<HTMLInputElement>('f-default').checked = p ? Boolean(p.isDefault) : false;
     byId<HTMLHeadingElement>('llm-form-title').textContent = p ? `编辑提供商：${p.providerId}` : '新增 LLM 提供商';
@@ -319,9 +326,8 @@ export function initLLMView(): LLMViewController {
       if (!presetKey) return;
       const preset = getLLMPreset(presetKey);
       if (!preset) return;
-      const idEl = byId<HTMLInputElement>('f-id');
-      idEl.readOnly = false;
-      idEl.value = preset.providerId;
+      fillProviderForm(null);
+      byId<HTMLInputElement>('f-id').value = preset.providerId;
       byId<HTMLInputElement>('f-name').value = preset.displayName;
       byId<HTMLSelectElement>('f-protocol').value = preset.protocol;
       byId<HTMLInputElement>('f-url').value = preset.baseUrl;
@@ -405,6 +411,7 @@ export function initLLMView(): LLMViewController {
         body: JSON.stringify(providerId ? { providerId } : {}),
       });
       if (!resp.ok) {
+        if (resp.status === 401) notifyAuthExpired();
         const msg = (await resp.text()).trim();
         throw new Error(msg || `HTTP ${resp.status}`);
       }
@@ -554,6 +561,8 @@ export function initLLMView(): LLMViewController {
         previewAbort.abort();
         previewAbort = null;
       }
+      previewBtn.disabled = false;
+      previewBtn.textContent = '校验并预览';
     };
 
     const renderPreviewErrors = (errors: ImportValidationError[]): void => {
@@ -621,6 +630,7 @@ export function initLLMView(): LLMViewController {
         });
         if (mySeq !== previewSeq || !dialog.open) return false;
         if (!resp.ok) {
+          if (resp.status === 401) notifyAuthExpired();
           const errs = await readImportErrorResponse(resp, '校验失败');
           if (mySeq !== previewSeq || !dialog.open) return false;
           renderPreviewErrors(errs);
@@ -648,8 +658,6 @@ export function initLLMView(): LLMViewController {
 
     const resetDialogState = (): void => {
       cancelPendingPreview();
-      previewBtn.disabled = false;
-      previewBtn.textContent = '校验并预览';
       modeRadios.forEach((r) => {
         r.checked = r.value === 'merge';
       });
@@ -690,7 +698,8 @@ export function initLLMView(): LLMViewController {
     });
 
     jsonArea.addEventListener('input', () => {
-      if (previewValidated && lastPreviewKey !== `${getMode()}:${jsonArea.value.trim()}`) {
+      cancelPendingPreview();
+      if (lastPreviewKey !== `${getMode()}:${jsonArea.value.trim()}`) {
         invalidatePreview();
       }
     });
@@ -716,8 +725,8 @@ export function initLLMView(): LLMViewController {
       if (submitting) return;
       const currentKey = `${getMode()}:${jsonArea.value.trim()}`;
       if (!previewValidated || lastPreviewKey !== currentKey) {
-        const ok = await runPreview();
-        if (!ok) return;
+        await runPreview();
+        return;
       }
       const parsed = parseImportJSONText(jsonArea.value);
       if (!parsed.ok) {
@@ -741,6 +750,7 @@ export function initLLMView(): LLMViewController {
           }),
         });
         if (!resp.ok) {
+          if (resp.status === 401) notifyAuthExpired();
           const errs = await readImportErrorResponse(resp, '导入失败');
           invalidatePreview();
           renderPreviewErrors(errs);

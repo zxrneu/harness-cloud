@@ -100,7 +100,9 @@
       var lastStatus = null;
       var lastErrText = '';
       var stopped = false;
+      var stoppedWithoutErrorCount = 0;
       var pollTimer = null;
+      var copyTimer = null;
 
       function schedulePoll(delay) {
         if (pollTimer) clearTimeout(pollTimer);
@@ -142,6 +144,7 @@
         if (retryBtn.disabled) return;
         retryBtn.disabled = true;
         stopped = false;
+        stoppedWithoutErrorCount = 0;
         if (pollTimer) clearTimeout(pollTimer);
         startAt = Date.now();
         errorEl.hidden = true;
@@ -183,7 +186,11 @@
         ].join('\n');
         var done = function () {
           copyBtn.textContent = '已复制 ✓';
-          setTimeout(function () { copyBtn.textContent = '复制诊断信息'; }, 2000);
+          if (copyTimer) clearTimeout(copyTimer);
+          copyTimer = setTimeout(function () {
+            copyTimer = null;
+            copyBtn.textContent = '复制诊断信息';
+          }, 2000);
         };
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(text).then(done, function () { copyFallback(text); done(); });
@@ -211,6 +218,7 @@
             if (data.state) {
               statusEl.textContent = '状态：' + data.state + (data.driver ? ' · ' + data.driver : '');
               if (data.state === 'running') {
+                stoppedWithoutErrorCount = 0;
                 stopped = true;
                 clearInterval(timer);
                 step2.className = 'wake-step is-done';
@@ -218,9 +226,19 @@
                 window.location.replace(target);
                 return;
               }
-              if (data.state === 'stopped' && data.lastError) {
-                showError(data.lastError);
-                return;
+              if (data.state === 'stopped') {
+                if (data.lastError) {
+                  stoppedWithoutErrorCount = 0;
+                  showError(data.lastError);
+                  return;
+                }
+                stoppedWithoutErrorCount += 1;
+                if (stoppedWithoutErrorCount >= 4) {
+                  showError('');
+                  return;
+                }
+              } else {
+                stoppedWithoutErrorCount = 0;
               }
             }
             schedulePoll(750);

@@ -243,12 +243,20 @@ describe('display, unit conversion, and filter helpers', () => {
     assert.equal(formatSecretStatusText(defaults, 'reset'), '待恢复启动默认');
   });
 
-  it('converts vCPU and bytes inputs safely', () => {
+  it('converts vCPU and bytes inputs safely and rejects blank bytes strings', () => {
     assert.equal(parseCpuVcpuToMilli('2.5'), 2500);
     assert.equal(parseCpuVcpuToMilli('abc'), 0);
     assert.equal(parseBytesInput('2', 'GiB'), 2 * GIB);
     assert.equal(parseBytesInput('128', 'MiB'), 128 * MIB);
+    assert.equal(parseBytesInput('0', 'GiB'), 0);
+    assert.equal(parseBytesInput(0, 'GiB'), 0);
+    assert.equal(parseBytesInput('', 'GiB'), -1);
+    assert.equal(parseBytesInput('   ', 'MiB'), -1);
     assert.equal(parseBytesInput('abc', 'GiB'), -1);
+    assert.notEqual(
+      validateFieldValue(FIELD_BY_KEY.defaultDiskQuotaBytes, parseBytesInput('', 'GiB')),
+      '',
+    );
   });
 
   it('handles search, group visibility, and driver-ignored flags', () => {

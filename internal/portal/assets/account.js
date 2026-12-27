@@ -11,6 +11,7 @@
   let diskData = null;
   let lastLogsText = '';
   let toastTimer = null;
+  let copyDiagTimer = null;
 
   // ---------- UI Helpers ----------
   function showMsg(el, kind, text) {
@@ -53,10 +54,12 @@
     const wsBtn = byId('btn-open-workspace');
     if (mustChange) {
       wsBtn.setAttribute('aria-disabled', 'true');
+      wsBtn.setAttribute('tabindex', '-1');
       wsBtn.style.pointerEvents = 'none';
       wsBtn.style.opacity = '0.5';
     } else {
       wsBtn.removeAttribute('aria-disabled');
+      wsBtn.removeAttribute('tabindex');
       wsBtn.style.pointerEvents = '';
       wsBtn.style.opacity = '';
     }
@@ -218,14 +221,37 @@
         cache: 'no-store',
       });
       if (res.status === 403) {
-        notice.className = 'alert alert-warn';
-        notice.textContent = '管理员已关闭用户自助查看原始日志功能；你仍可点击「一键复制诊断摘要」向管理员反馈问题。';
-        notice.hidden = false;
-        out.textContent = '（未开放原始日志查看）';
+        const text = (await res.text()).trim();
+        let parsed = null;
+        if (text.startsWith('{')) {
+          try { parsed = JSON.parse(text); } catch (_) {}
+        }
         lastLogsText = '';
+        if (parsed && parsed.disabled === true) {
+          notice.className = 'alert alert-warn';
+          notice.dataset.reason = 'disabled';
+          notice.textContent = '管理员已关闭用户自助查看原始日志功能；你仍可点击「一键复制诊断摘要」向管理员反馈问题。';
+          notice.hidden = false;
+          out.textContent = '（未开放原始日志查看）';
+          return;
+        }
+        delete notice.dataset.reason;
+        if (text.toLowerCase().includes('password change required')) {
+          notice.className = 'alert alert-warn';
+          notice.textContent = '请先修改初始密码后再查看工作区日志。';
+          notice.hidden = false;
+          out.textContent = '（需先完成初始密码修改）';
+          return;
+        }
+        const errMsg = (parsed && typeof parsed.error === 'string' && parsed.error.trim()) || text || '无权查看运行日志';
+        notice.className = 'alert alert-danger';
+        notice.textContent = errMsg;
+        notice.hidden = false;
+        out.textContent = '';
         return;
       }
       if (!res.ok) {
+        delete notice.dataset.reason;
         notice.className = 'alert alert-danger';
         notice.textContent = (await res.text()).trim() || '读取日志失败';
         notice.hidden = false;
@@ -235,6 +261,7 @@
       const data = await res.json();
       lastLogsText = data.logs || '';
       if (data.message) {
+        delete notice.dataset.reason;
         notice.className = 'alert alert-warn';
         notice.textContent = data.message;
         notice.hidden = false;
@@ -242,6 +269,7 @@
       out.textContent = lastLogsText || '（暂无输出日志）';
       out.scrollTop = out.scrollHeight;
     } catch (e) {
+      delete notice.dataset.reason;
       notice.className = 'alert alert-danger';
       notice.textContent = '日志请求异常：' + (e && e.message ? e.message : String(e));
       notice.hidden = false;
@@ -291,19 +319,26 @@
       btn.className = 'btn btn-secondary btn-sm';
       btn.textContent = s.isCurrent ? '退出此设备' : '下线';
       btn.addEventListener('click', async () => {
-        const r = await fetch('/cloud-api/v1/me/sessions/' + encodeURIComponent(s.sessionId), {
-          method: 'DELETE',
-          credentials: 'same-origin',
-        });
-        if (r.ok) {
-          if (s.isCurrent) {
-            window.location.href = '/auth/login';
-            return;
+        btn.disabled = true;
+        try {
+          const r = await fetch('/cloud-api/v1/me/sessions/' + encodeURIComponent(s.sessionId), {
+            method: 'DELETE',
+            credentials: 'same-origin',
+          });
+          if (r.ok) {
+            if (s.isCurrent) {
+              window.location.href = '/auth/login';
+              return;
+            }
+            showToast('ok', '已下线指定设备');
+            loadSessions();
+          } else {
+            showToast('err', (await r.text()).trim() || '下线失败');
           }
-          showToast('ok', '已下线指定设备');
-          loadSessions();
-        } else {
-          showToast('err', await r.text());
+        } catch (e) {
+          showToast('err', '下线请求失败：' + (e && e.message ? e.message : String(e)));
+        } finally {
+          btn.disabled = false;
         }
       });
 
@@ -354,50 +389,76 @@
   // ---------- Event Wiring ----------
   byId('profile-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const r = await fetch('/cloud-api/v1/me/profile', {
-      method: 'PATCH',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        displayName: byId('display-name').value,
-        email: byId('email').value,
-      }),
-    });
-    if (r.ok) showMsg(byId('profile-msg'), 'ok', '个人资料已保存');
-    else showMsg(byId('profile-msg'), 'err', (await r.text()).trim() || '保存失败');
+    const form = e.currentTarget;
+    const submitBtn = e.submitter || form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const r = await fetch('/cloud-api/v1/me/profile', {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: byId('display-name').value,
+          email: byId('email').value,
+        }),
+      });
+      if (r.ok) showMsg(byId('profile-msg'), 'ok', '个人资料已保存');
+      else showMsg(byId('profile-msg'), 'err', (await r.text()).trim() || '保存失败');
+    } catch (err) {
+      showMsg(byId('profile-msg'), 'err', '保存请求失败：' + (err && err.message ? err.message : String(err)));
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
 
   byId('password-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const r = await fetch('/cloud-api/v1/me/password', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        currentPassword: byId('current-password').value,
-        newPassword: byId('new-password').value,
-        confirmPassword: byId('confirm-password').value,
-      }),
-    });
-    if (r.ok) {
-      byId('password-form').reset();
-      mustChange = false;
-      syncMustChangeUI();
-      showMsg(byId('password-msg'), 'ok', '密码已更新，其他设备会话已自动下线');
-      loadSessions();
-    } else {
-      showMsg(byId('password-msg'), 'err', (await r.text()).trim() || '密码更新失败');
+    const form = e.currentTarget;
+    const submitBtn = e.submitter || form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const r = await fetch('/cloud-api/v1/me/password', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPassword: byId('current-password').value,
+          newPassword: byId('new-password').value,
+          confirmPassword: byId('confirm-password').value,
+        }),
+      });
+      if (r.ok) {
+        form.reset();
+        mustChange = false;
+        syncMustChangeUI();
+        showMsg(byId('password-msg'), 'ok', '密码已更新，其他设备会话已自动下线');
+        loadSessions();
+      } else {
+        showMsg(byId('password-msg'), 'err', (await r.text()).trim() || '密码更新失败');
+      }
+    } catch (err) {
+      showMsg(byId('password-msg'), 'err', '密码更新请求失败：' + (err && err.message ? err.message : String(err)));
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
   byId('btn-revoke-others').addEventListener('click', async () => {
-    const r = await fetch('/cloud-api/v1/me/sessions/revoke-others', { method: 'POST', credentials: 'same-origin' });
-    if (r.ok) {
-      const d = await r.json();
-      showToast('ok', `已下线 ${d.revoked || 0} 个其他设备`);
-      loadSessions();
-    } else {
-      showToast('err', await r.text());
+    const btn = byId('btn-revoke-others');
+    btn.disabled = true;
+    try {
+      const r = await fetch('/cloud-api/v1/me/sessions/revoke-others', { method: 'POST', credentials: 'same-origin' });
+      if (r.ok) {
+        const d = await r.json();
+        showToast('ok', `已下线 ${d.revoked || 0} 个其他设备`);
+        loadSessions();
+      } else {
+        showToast('err', (await r.text()).trim() || '下线其他设备失败');
+      }
+    } catch (err) {
+      showToast('err', '下线其他设备请求失败：' + (err && err.message ? err.message : String(err)));
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -409,8 +470,20 @@
       true
     );
     if (!ok) return;
-    const r = await fetch('/cloud-api/v1/me/logout-all', { method: 'POST', credentials: 'same-origin' });
-    if (r.ok) window.location.href = '/auth/login';
+    const btn = byId('btn-logout-all');
+    btn.disabled = true;
+    try {
+      const r = await fetch('/cloud-api/v1/me/logout-all', { method: 'POST', credentials: 'same-origin' });
+      if (r.ok) {
+        window.location.href = '/auth/login';
+        return;
+      }
+      showToast('err', (await r.text()).trim() || '退出全部设备失败');
+    } catch (err) {
+      showToast('err', '退出全部设备请求失败：' + (err && err.message ? err.message : String(err)));
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   byId('btn-refresh-status').addEventListener('click', loadStatus);
@@ -438,9 +511,13 @@
     });
     await Common.copyToClipboard(text);
     const btn = byId('btn-copy-diag');
-    const prev = btn.textContent;
+    if (!btn.dataset.defaultLabel) btn.dataset.defaultLabel = btn.textContent;
     btn.textContent = '已复制 ✓';
-    setTimeout(() => { btn.textContent = prev; }, 2200);
+    if (copyDiagTimer) clearTimeout(copyDiagTimer);
+    copyDiagTimer = setTimeout(() => {
+      copyDiagTimer = null;
+      btn.textContent = btn.dataset.defaultLabel || '一键复制诊断摘要';
+    }, 2200);
   });
 
   if (globalThis.DshAccountBackup) {

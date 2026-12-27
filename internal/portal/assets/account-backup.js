@@ -204,6 +204,8 @@
           return;
         }
         showMsg(byId('backup-msg'), 'err', (await r.text()).trim() || '启动失败');
+      } catch (e) {
+        showMsg(byId('backup-msg'), 'err', '启动请求失败：' + (e && e.message ? e.message : String(e)));
       } finally {
         btn.disabled = false;
         btn.textContent = '立即启动并进入工作区';

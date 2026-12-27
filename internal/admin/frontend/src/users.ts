@@ -145,13 +145,15 @@ export function initUsersModule(deps: UsersModuleDeps = {}): UsersModuleControll
   function openCreateDialog(prefillUsername = ''): void {
     const form = byId<HTMLFormElement>('create-user-form');
     form.reset();
+    const pwdInput = byId<HTMLInputElement>('cu-password');
+    pwdInput.type = 'password';
     byId<HTMLDivElement>('cu-error').hidden = true;
     const unameInput = byId<HTMLInputElement>('cu-username');
     unameInput.value = prefillUsername;
     byId<HTMLInputElement>('cu-must-change').checked = true;
     createDialog.showModal();
     if (prefillUsername) {
-      byId<HTMLInputElement>('cu-password').focus();
+      pwdInput.focus();
     } else {
       unameInput.focus();
     }
@@ -160,11 +162,13 @@ export function initUsersModule(deps: UsersModuleDeps = {}): UsersModuleControll
   function openResetDialog(username: string): void {
     resetTargetUsername = username;
     byId<HTMLFormElement>('reset-password-form').reset();
+    const pwdInput = byId<HTMLInputElement>('rp-password');
+    pwdInput.type = 'password';
     byId<HTMLDivElement>('rp-error').hidden = true;
     byId<HTMLElement>('rp-username').textContent = username;
     byId<HTMLInputElement>('rp-must-change').checked = true;
     resetDialog.showModal();
-    byId<HTMLInputElement>('rp-password').focus();
+    pwdInput.focus();
   }
 
   function openDeleteDialog(username: string): void {

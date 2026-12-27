@@ -1,12 +1,34 @@
 import type { ConfirmOptions, ConfirmResult, ThemePreference } from './types';
 
 export const THEME_KEY = 'dsh-admin-color-scheme';
+export const AUTH_EXPIRED_EVENT = 'dsh-admin-auth-expired';
 
 export interface HttpError extends Error {
   status?: number;
 }
 
 let toastTimer: number | null = null;
+const authExpiredHandlers = new Set<() => void>();
+
+export function onAuthExpired(handler: () => void): () => void {
+  authExpiredHandlers.add(handler);
+  return () => {
+    authExpiredHandlers.delete(handler);
+  };
+}
+
+export function notifyAuthExpired(): void {
+  authExpiredHandlers.forEach((fn) => {
+    try {
+      fn();
+    } catch {
+      // Never allow one listener error to prevent other handlers from stopping polls.
+    }
+  });
+  if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
+  }
+}
 
 // Typed DOM lookup helper (always called lazily inside functions; never at module load).
 export function byId<T extends HTMLElement>(id: string): T {
@@ -22,6 +44,9 @@ export async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> 
   const text = await resp.text();
   const trimmed = text.trim();
   if (!resp.ok) {
+    if (resp.status === 401) {
+      notifyAuthExpired();
+    }
     let msg = trimmed;
     if (trimmed.startsWith('{')) {
       try {

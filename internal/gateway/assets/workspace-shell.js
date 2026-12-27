@@ -36,6 +36,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       this.lastLogsText = '';
       this.pollTimer = null;
       this.tickTimer = null;
+      this.copyDiagTimer = null;
       this.pendingForceAction = null;
       this.dismissedStoppedCycle = false;
       this.userInitiatedStop = false;
@@ -45,6 +46,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       this.dragActive = false;
       this.posState = this.loadPosition();
       this._cleanups = [];
+      this._cancelDrag = null;
       this._rendered = false;
     }
 
@@ -68,6 +70,13 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       if (this.tickTimer) {
         clearInterval(this.tickTimer);
         this.tickTimer = null;
+      }
+      if (this.copyDiagTimer) {
+        clearTimeout(this.copyDiagTimer);
+        this.copyDiagTimer = null;
+      }
+      if (this._cancelDrag) {
+        this._cancelDrag();
       }
       this._cleanups.forEach((fn) => fn());
       this._cleanups = [];
@@ -169,25 +178,69 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       const closeBtn = this.$('drawer-close');
       const wakeDialog = this.$('wake-dialog');
 
-      // Pointer drag on floating pill; capture pointer ONLY once movement exceeds drag threshold
-      // so normal clicks on child buttons (openBtn) are never retargeted by pointer capture.
+      // Pointer drag on floating pill; bind move/up/cancel dynamically on window during drag
+      // so fast drags leaving the pill hitbox never drop or leak sticky pointerDown state,
+      // while deferring pointer capture until movement > 6px so normal clicks reach openBtn.
       let pointerDown = false;
+      let activePointerId = null;
       let moved = false;
+      let suppressNextClick = false;
+      let windowListenersAttached = false;
       let startX = 0, startY = 0, origLeft = 0, origTop = 0;
 
-      pill.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0 || e.target === collapseBtn) return;
-        pointerDown = true;
-        moved = false;
-        const rect = wrap.getBoundingClientRect();
-        startX = e.clientX;
-        startY = e.clientY;
-        origLeft = rect.left;
-        origTop = rect.top;
-      });
+      const detachDragWindowListeners = () => {
+        if (!windowListenersAttached) return;
+        windowListenersAttached = false;
+        window.removeEventListener('pointermove', onWindowPointerMove);
+        window.removeEventListener('pointerup', endDrag);
+        window.removeEventListener('pointercancel', endDrag);
+      };
 
-      pill.addEventListener('pointermove', (e) => {
+      const attachDragWindowListeners = () => {
+        if (windowListenersAttached) return;
+        windowListenersAttached = true;
+        window.addEventListener('pointermove', onWindowPointerMove);
+        window.addEventListener('pointerup', endDrag);
+        window.addEventListener('pointercancel', endDrag);
+      };
+
+      const endDrag = (e) => {
+        if (!pointerDown) {
+          detachDragWindowListeners();
+          return;
+        }
+        if (e && activePointerId !== null && typeof e.pointerId === 'number' && e.pointerId !== activePointerId) {
+          return;
+        }
+        const pid = activePointerId;
+        const didMove = moved;
+        pointerDown = false;
+        activePointerId = null;
+        moved = false;
+        detachDragWindowListeners();
+        this.dragActive = false;
+        wrap.classList.remove('dragging');
+        if (didMove) {
+          suppressNextClick = true;
+          setTimeout(() => { suppressNextClick = false; }, 0);
+          try { if (typeof pid === 'number') pill.releasePointerCapture(pid); } catch (_) {}
+          const rect = wrap.getBoundingClientRect();
+          const vw = window.innerWidth || 1280;
+          const vh = window.innerHeight || 720;
+          this.posState.side = rect.left + rect.width / 2 >= vw / 2 ? 'right' : 'left';
+          this.posState.yRatio = (rect.top + rect.height / 2) / vh;
+          this.savePosition();
+          this.applyPosition();
+        }
+      };
+
+      const onWindowPointerMove = (e) => {
         if (!pointerDown) return;
+        if (activePointerId !== null && e.pointerId !== activePointerId) return;
+        if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+          endDrag(e);
+          return;
+        }
         const dx = e.clientX - startX;
         const dy = e.clientY - startY;
         if (!moved && Math.hypot(dx, dy) > 6) {
@@ -204,29 +257,33 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
         const nextTop = Math.min(vh - rect.height - 6, Math.max(6, origTop + dy));
         wrap.style.left = nextLeft + 'px';
         wrap.style.top = nextTop + 'px';
-      });
+      };
 
-      const endDrag = (e) => {
-        if (!pointerDown) return;
-        pointerDown = false;
-        this.dragActive = false;
-        wrap.classList.remove('dragging');
-        if (moved) {
-          try { if (e && typeof e.pointerId === 'number') pill.releasePointerCapture(e.pointerId); } catch (_) {}
-          const rect = wrap.getBoundingClientRect();
-          const vw = window.innerWidth || 1280;
-          const vh = window.innerHeight || 720;
-          this.posState.side = rect.left + rect.width / 2 >= vw / 2 ? 'right' : 'left';
-          this.posState.yRatio = (rect.top + rect.height / 2) / vh;
-          this.savePosition();
-          this.applyPosition();
+      this._cancelDrag = () => {
+        if (pointerDown) {
+          endDrag();
+        } else {
+          detachDragWindowListeners();
         }
       };
-      pill.addEventListener('pointerup', endDrag);
-      pill.addEventListener('pointercancel', endDrag);
+
+      pill.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || e.target === collapseBtn) return;
+        if (pointerDown) endDrag();
+        pointerDown = true;
+        activePointerId = e.pointerId;
+        moved = false;
+        suppressNextClick = false;
+        const rect = wrap.getBoundingClientRect();
+        startX = e.clientX;
+        startY = e.clientY;
+        origLeft = rect.left;
+        origTop = rect.top;
+        attachDragWindowListeners();
+      });
 
       openBtn.addEventListener('click', () => {
-        if (moved) { moved = false; return; }
+        if (suppressNextClick) { suppressNextClick = false; return; }
         this.openDrawer();
       });
 
@@ -765,12 +822,32 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
           cache: 'no-store',
         });
         if (res.status === 403) {
-          note.className = 'note warn';
-          note.textContent = '管理员已关闭用户自助查看原始日志功能；你仍可使用上方「复制诊断信息」向管理员反馈问题。';
-          note.hidden = false;
-          out.textContent = '（未开放原始日志查看）';
+          const text = (await res.text()).trim();
+          let parsed = null;
+          if (text.startsWith('{')) {
+            try { parsed = JSON.parse(text); } catch (_) {}
+          }
           this.lastLogsText = '';
-          this.logsLoaded = true;
+          if (parsed && parsed.disabled === true) {
+            note.className = 'note warn';
+            note.textContent = '管理员已关闭用户自助查看原始日志功能；你仍可使用上方「复制诊断信息」向管理员反馈问题。';
+            note.hidden = false;
+            out.textContent = '（未开放原始日志查看）';
+            this.logsLoaded = true;
+            return;
+          }
+          if (text.toLowerCase().includes('password change required')) {
+            note.className = 'note warn';
+            note.textContent = '请先修改初始密码后再查看工作区日志。';
+            note.hidden = false;
+            out.textContent = '（需先完成初始密码修改）';
+            return;
+          }
+          const errMsg = (parsed && typeof parsed.error === 'string' && parsed.error.trim()) || text || '无权查看运行日志';
+          note.className = 'note danger';
+          note.textContent = errMsg;
+          note.hidden = false;
+          out.textContent = '';
           return;
         }
         if (!res.ok) {
@@ -816,9 +893,13 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       });
       await Common.copyToClipboard(text);
       const btn = this.$('btn-copy-diag');
-      const prev = btn.textContent;
+      if (!btn.dataset.defaultLabel) btn.dataset.defaultLabel = btn.textContent;
       btn.textContent = '已复制 ✓';
-      setTimeout(() => { btn.textContent = prev; }, 2200);
+      if (this.copyDiagTimer) clearTimeout(this.copyDiagTimer);
+      this.copyDiagTimer = setTimeout(() => {
+        this.copyDiagTimer = null;
+        btn.textContent = btn.dataset.defaultLabel || '复制诊断信息';
+      }, 2200);
     }
 
     submitLogout() {
