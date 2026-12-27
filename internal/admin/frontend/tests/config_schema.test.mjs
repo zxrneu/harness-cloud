@@ -263,7 +263,7 @@ describe('display, unit conversion, and filter helpers', () => {
   });
 
   it('handles search, group visibility, and driver-ignored flags', () => {
-    assert.equal(matchesConfigSearch(FIELD_BY_KEY.idleTimeout, 'DSH_CLOUD_IDLE'), true);
+    assert.equal(matchesConfigSearch(FIELD_BY_KEY.idleTimeout, 'HARNESS_CLOUD_IDLE'), true);
     assert.equal(matchesConfigSearch(FIELD_BY_KEY.idleTimeout, '休眠'), true);
     assert.equal(matchesConfigSearch(FIELD_BY_KEY.idleTimeout, 'oidc'), false);
 

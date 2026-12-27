@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/config"
-	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
+	"github.com/zxrneu/harness-cloud/internal/config"
+	"github.com/zxrneu/harness-cloud/internal/httputil"
 )
 
 // StaticConfigView exposes read-only startup and node metadata (secrets strictly redacted).

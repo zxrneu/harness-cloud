@@ -266,7 +266,7 @@
       : (typeof navigator !== 'undefined' ? navigator.userAgent : '');
     const nowIso = cfg.nowIso || new Date().toISOString();
     const lines = [
-      '=== dsh-cloud 用户诊断摘要 ===',
+      '=== Harness Cloud 用户诊断摘要 ===',
       '时间: ' + nowIso,
       '租户: ' + (cfg.tenant || ''),
     ];

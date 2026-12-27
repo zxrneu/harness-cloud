@@ -21,15 +21,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/admin"
-	"github.com/deepseek-ai/dsh-cloud/internal/auth"
-	"github.com/deepseek-ai/dsh-cloud/internal/config"
-	"github.com/deepseek-ai/dsh-cloud/internal/gateway"
-	"github.com/deepseek-ai/dsh-cloud/internal/llmproxy"
-	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
-	"github.com/deepseek-ai/dsh-cloud/internal/portal"
-	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/admin"
+	"github.com/zxrneu/harness-cloud/internal/auth"
+	"github.com/zxrneu/harness-cloud/internal/config"
+	"github.com/zxrneu/harness-cloud/internal/gateway"
+	"github.com/zxrneu/harness-cloud/internal/llmproxy"
+	"github.com/zxrneu/harness-cloud/internal/orchestrator"
+	"github.com/zxrneu/harness-cloud/internal/portal"
+	"github.com/zxrneu/harness-cloud/internal/runtime"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 const (

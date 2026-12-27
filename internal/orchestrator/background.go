@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/runtime"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 // ReapIdleOnce checks all running instances across all agent types and stops any that are idle with no active tasks.

@@ -1,43 +1,50 @@
-# dsh-cloud — Lightweight Multi-User Orchestrator
+# Harness Cloud (`harness-cloud`) — Lightweight Multi-Agent Cloud Orchestrator
 
 English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-cloud` is a single-binary Go control plane, reverse proxy gateway, and host-side LLM egress proxy that runs unmodified standard `dsh --profile web` on demand inside per-tenant isolated runtimes:
+`harness-cloud` (formerly `dsh-cloud`) is a single-binary Go control plane, reverse proxy gateway, and host-side LLM egress proxy that runs multiple Coding Agent Harnesses on demand inside per-tenant isolated runtimes:
 
-- **Phase 1 — Podman (`--driver podman`)**: rootless per-tenant containers with cgroup limits and inner `dsh-sandbox-local` (`Landlock`).
+- **DeepSeek Harness (`dsh`)**: Runs unmodified standard `dsh --profile web` mounted under `/u/<tenant>/`, with a dedicated persistent `/home/dsh` volume (`.dsh` + `workspaces/`).
+- **Pi Agent (`pi`)**: Preinstalls `@earendil-works/pi-coding-agent` (`pi` CLI), `@agegr/pi-web` (`/w/pi-web`), and official **Pi Roam** (`/w/pi-roam` with seamless owner SSO) inside an isolated per-tenant `pi-home` volume (`.pi/agent` + `.config/pi`), sharing tenant quotas and the host LLM egress proxy while running independently alongside DSH.
+
+Supported execution backends:
+- **Phase 1 — Podman / Docker (`--driver podman`)**: Rootless per-tenant containers supporting both DSH and Pi Agent with cgroup limits, pasta network isolation, and inner sandboxing.
 - **Phase 2 — Firecracker MicroVM (`--driver firecracker`)**: Linux KVM MicroVMs with read-only `ext4` rootfs, per-tenant sparse `ext4` `/home/dsh`, `virtio-vsock` ingress, and `nftables` TAP egress isolation (`bwrap` + `Landlock`).
-- **Local Development (`--driver local`)**: per-tenant isolated host Node.js child processes for fast iteration on macOS or Linux without container builds.
+- **CubeSandbox MicroVM (`--driver cubesandbox`)**: Direct E2B-compatible CubeAPI + CubeProxy/`envd` remote KVM MicroVM management (see [`docs/cubesandbox-driver.zh.md`](docs/cubesandbox-driver.zh.md)).
+- **Local Development (`--driver local`)**: Per-tenant isolated host Node.js child processes for fast DSH iteration on macOS or Linux without container builds.
 
-Each tenant owns one persistent `/home/dsh` volume holding `/home/dsh/.dsh` (`$DSH_HOME`), installed plugins, and `/home/dsh/workspaces/*`, keeping full compatibility with standard DeepSeek Harness Desktop data layouts and workflows.
+> **Backward compatibility**: All `HARNESS_CLOUD_*` environment variables automatically fall back to legacy `DSH_CLOUD_*` values; upgraded hosts automatically reuse existing `~/.dsh-cloud-data`, `dsh-cloud.sqlite`, and active session cookies with zero downtime.
 
 ## Architecture
 
-- **Per-user isolation unit**: 1 tenant = 1 persistent `/home/dsh` volume + 1 on-demand instance; inner `dsh-sandbox-local` continues confining agent commands to workspace roots so agent processes cannot mutate `/home/dsh/.dsh`.
-- **Single-domain path-prefix gateway**: Serves all tenants under `/u/<tenant>/` with bare-path `302` redirect (`/u/<tenant>` -> `/u/<tenant>/`), prefix stripping, `Host` preservation, `Set-Cookie` `Path=/u/<tenant>/` rewriting, bidirectional WebSocket tunneling, singleflight cold-start coalescing, and a cold-start waking screen.
-- **Unified authentication and private upstream secret**: Verifies HS256 gateway session cookies or RS256 OIDC JWTs (via JWKS), rejects cross-tenant paths with `403`, strips spoofed `x-dsh-cloud-*` headers, and injects a per-boot 256-bit secret verified in constant time by [`@deepseek-ai/dsh-cloud-guest`](guest-plugin/README.md).
-- **Host LLM egress proxy & Admin LLM Catalog**: Issues a per-boot `dsh_vt_*` virtual token to each instance. Supports both legacy single-upstream fallback (`DEEPSEEK_API_KEY` + `DSH_CLOUD_UPSTREAM_LLM_URL`) and centrally managed multi-provider catalogs configured in `/admin` (`openai-completions`, `openai-responses`, `anthropic-messages`, `google-generative-ai`). Real upstream API keys remain host-only in SQLite while tenant token quotas are enforced on the host and user BYOK remains available in `Settings -> Models`.
-- **Scale-to-zero and schedule wake**: Reaps idle instances only when both gateway traffic is idle and `/_dsh_cloud/status` reports `activeTasks: false` (no running/queued agents, active jobs, or running terminals), persists `nextScheduledAt` in SQLite, and wakes stopped instances ahead of due `dsh-schedule` tasks.
-- **Desktop `$DSH_HOME` portability**: `/cloud-api/v1/me/dsh-home/export` and `/cloud-api/v1/me/dsh-home/import` acquire an exclusive quiesce lock, stop the instance cleanly, and stream or validate and atomically swap Desktop-compatible `.dsh` `.tar.gz` archives (excluding rebuildable `cache/` and `node_modules/`).
+- **Per-tenant, per-agent isolation**: Each tenant owns isolated persistent volumes (`home/` for DSH, `pi-home/` for Pi Agent) and independent on-demand containers while sharing tenant disk and LLM token quotas.
+- **Single-domain multi-workspace gateway**: Serves DSH under `/u/<tenant>/` and Pi Web / Pi Roam at root `/` via `/w/pi-web` and `/w/pi-roam` (deterministic subpath routing, Pi Roam automatic owner SSO, PWA Service Worker neutralization, bidirectional WebSocket tunneling, singleflight cold-start coalescing, and a waking screen).
+- **Unified authentication and private upstream secret**: Verifies HS256 gateway session cookies or RS256 OIDC JWTs (via JWKS), rejects cross-tenant access with `403`, strips spoofed `x-dsh-cloud-*` headers, and injects a per-boot 256-bit secret verified in constant time by [`@deepseek-ai/dsh-cloud-guest`](guest-plugin/README.md) (DSH) and [`pi-guest-shim`](pi-guest-shim/server.mjs) (Pi).
+- **Host LLM egress proxy & Admin LLM Catalog**: Issues per-boot `dsh_vt_*` virtual tokens per `(tenant, agentType)`. Supports legacy single-upstream fallback (`DEEPSEEK_API_KEY` + `HARNESS_CLOUD_UPSTREAM_LLM_URL`) and centrally managed multi-provider catalogs in `/admin` (rendered into `cloud-llm.patch.yml` for DSH and `models.json` with `$DEEPSEEK_API_KEY` interpolation for Pi, while preserving user BYOK providers).
+- **Scale-to-zero and schedule wake**: Reaps idle instances only when both gateway traffic is idle and `/_dsh_cloud/status` reports `activeTasks: false`, persists `nextScheduledAt` in SQLite, and wakes stopped instances ahead of due schedules.
+- **Workspace portability**: Supports quiesced `.tar.gz` export/import for both `$DSH_HOME` (`/cloud-api/v1/me/dsh-home/export|import`) and Pi `.pi` (`/cloud-api/v1/me/pi-home/export|import`).
 
 ## Repository Layout
 
 ```text
 .
-├── cmd/dsh-cloud/          # CLI entrypoint and HTTP server wiring
+├── cmd/harness-cloud/      # CLI entrypoint and HTTP server wiring
 ├── internal/
 │   ├── admin/              # /admin web console (TypeScript frontend/src/ -> go:embed assets/) & instances*/config*/llm/* APIs
-│   ├── auth/               # HS256 session cookies, RS256 OIDC JWKS, dedicated admin auth
-│   ├── config/             # CLI flags, DSH_CLOUD_* env vars, and runtime-config.json override store
-│   ├── gateway/            # /u/<tenant>/ reverse proxy, WS tunnel, waking screen
-│   ├── llmproxy/           # Host-side virtual-token LLM egress proxy and token accounting
-│   ├── orchestrator/       # Lifecycle manager, singleflight boot, idle reaper, schedule wake, LLM patch renderer
-│   ├── portal/             # /cloud-api/v1/me/* lifecycle and $DSH_HOME export/import
-│   ├── runtime/            # RuntimeDriver interface: podman, firecracker, local
-│   └── store/              # SQLite WAL persistence (tenants, instances, llm_providers)
+│   ├── auth/               # HS256 session cookies, RS256 OIDC JWKS, default workspace preference, dedicated admin auth
+│   ├── config/             # CLI flags, HARNESS_CLOUD_* (legacy DSH_CLOUD_* fallback) env vars, runtime-config.json store
+│   ├── gateway/            # /u/<tenant>/, /w/{workspace}, root Pi routing, WS tunnel, workspace shell, waking screen
+│   ├── llmproxy/           # Host-side multi-agent virtual-token LLM egress proxy and shared tenant token accounting
+│   ├── orchestrator/       # Multi-agent lifecycle manager, singleflight boot, idle reaper, schedule wake, DSH/Pi LLM renderers
+│   ├── portal/             # /account workbench, /cloud-api/v1/me/* lifecycle and .dsh / .pi export/import
+│   ├── runtime/            # RuntimeDriver / MultiAgentDriver interface: podman, firecracker, cubesandbox, local
+│   └── store/              # SQLite WAL persistence (tenants, composite-PK instances, users, llm_providers)
 ├── guest-plugin/           # @deepseek-ai/dsh-cloud-guest Cordis plugin (auth + /_dsh_cloud/status)
-├── images/                 # Containerfile, entrypoint.sh, cloud-guest.patch.yml, build-firecracker-rootfs.sh
+├── pi-guest-shim/          # Pi Agent in-container shim (:3080 auth, lazy pi-web/pi-roam, Roam SSO, models.json merger)
+├── images/                 # DSH Containerfile, Pi Containerfile.pi, control-plane Containerfile.cloud, entrypoints
+├── deploy/                 # Compose deployment templates (podman-socket / docker-socket) & .env.example
 ├── third_party/
 │   └── deepseek-harness/   # Git submodule: unmodified standard deepseek-harness runtime
 └── docs/                   # Architecture design notes
@@ -55,64 +62,71 @@ cd third_party/deepseek-harness && pnpm install && pnpm run build
 cd ../..
 ```
 
-### Option A: Local Process Mode (Fastest for Development)
+### Option A: Local Process Mode (Fastest for DSH Development)
 
-Run `dsh-cloud` directly against the `third_party/deepseek-harness` submodule without building a container image (the `local` driver auto-detects `third_party/deepseek-harness`, and can still be overridden with `--dev-repo-mount`):
+Run `harness-cloud` directly against the `third_party/deepseek-harness` submodule without building a container image (the `local` driver auto-detects `third_party/deepseek-harness`, and can still be overridden with `--dev-repo-mount`):
 
 ```sh
-go run ./cmd/dsh-cloud \
+go run ./cmd/harness-cloud \
   --driver local \
   --listen 127.0.0.1:8090 \
-  --data-dir /tmp/dsh-cloud-data
+  --data-dir /tmp/harness-cloud-data
 ```
 
-### Option B: Podman Mode (Phase 1 — Container Isolation)
-
-Build the shared OCI image using `third_party/deepseek-harness` as the primary build context and this repository as the `dsh_cloud` build context, then launch `dsh-cloud`:
+### Option B: Podman / Docker Mode (Recommended — Full DSH + Pi Agent Support)
 
 ```sh
-# 1. Build the shared guest OCI image (make sure `pnpm run build` has run in third_party/deepseek-harness)
+# 1. Build the shared DSH guest OCI image (make sure `pnpm run build` has run in third_party/deepseek-harness)
 podman build \
   -f images/Containerfile \
   --build-context dsh_cloud=. \
-  -t localhost/dsh-cloud-guest:latest \
+  -t localhost/harness-cloud-dsh:latest \
   third_party/deepseek-harness
 
-# 2. Launch dsh-cloud
-go run ./cmd/dsh-cloud \
+# 2. Build the Pi Agent guest OCI image (preinstalls pi CLI, @agegr/pi-web, and official Pi Roam)
+podman build \
+  -f images/Containerfile.pi \
+  -t localhost/harness-cloud-pi:latest \
+  .
+
+# 3. Launch harness-cloud with both DSH and Pi Agent enabled
+go run ./cmd/harness-cloud \
   --driver podman \
   --listen 127.0.0.1:8090 \
-  --data-dir ~/.dsh-cloud-data \
-  --image localhost/dsh-cloud-guest:latest
+  --data-dir ~/.harness-cloud-data \
+  --image localhost/harness-cloud-dsh:latest \
+  --pi-image localhost/harness-cloud-pi:latest \
+  --enable-pi
 ```
 
-> **macOS note**: `podman machine` only shares host paths under `/Users` by default (not `/tmp`), so keep `--data-dir` under `$HOME` (e.g. the default `~/.dsh-cloud-data`).
+> **macOS note**: `podman machine` only shares host paths under `/Users` by default (not `/tmp`), so keep `--data-dir` under `$HOME` (e.g. the default `~/.harness-cloud-data`).
 
 ### Option C: Containerized Control Plane (Host Socket / Sibling Containers, Unprivileged)
 
-The `dsh-cloud` control plane itself can run as a minimal (~50 MB) OCI image bundling `podman-remote` and `docker-cli`, mounting the host `podman.sock` or `docker.sock` without `--privileged` or nested container storage:
+The `harness-cloud` control plane itself can run as a minimal (~50 MB) OCI image bundling `podman-remote` and `docker-cli`, mounting the host `podman.sock` or `docker.sock` without `--privileged` or nested container storage:
 
 ```sh
 # 1. Build the control-plane OCI image
-podman build -f images/Containerfile.cloud -t localhost/dsh-cloud:latest .
+podman build -f images/Containerfile.cloud -t localhost/harness-cloud:latest .
 
 # 2. Linux Rootless Podman (recommended: preserves pasta zero-shared-bridge isolation)
 systemctl --user enable --now podman.socket
-mkdir -p "$HOME/.dsh-cloud-data"
-podman run -d --name dsh-cloud --network=host --userns=keep-id --security-opt label=disable \
+mkdir -p "$HOME/.harness-cloud-data"
+podman run -d --name harness-cloud --network=host --userns=keep-id --security-opt label=disable \
   -v "/run/user/$(id -u)/podman/podman.sock:/run/podman/podman.sock" \
-  -v "$HOME/.dsh-cloud-data:/data" \
-  -e DSH_CLOUD_HOST_DATA_DIR="$HOME/.dsh-cloud-data" \
-  -e DSH_CLOUD_IMAGE=localhost/dsh-cloud-guest:latest \
-  localhost/dsh-cloud:latest
+  -v "$HOME/.harness-cloud-data:/data" \
+  -e HARNESS_CLOUD_HOST_DATA_DIR="$HOME/.harness-cloud-data" \
+  -e HARNESS_CLOUD_IMAGE=localhost/harness-cloud-dsh:latest \
+  -e HARNESS_CLOUD_PI_IMAGE=localhost/harness-cloud-pi:latest \
+  localhost/harness-cloud:latest
 ```
 
 See [`deploy/compose.yaml`](deploy/compose.yaml) and [`docs/container-deployment.zh.md`](docs/container-deployment.zh.md) for Docker Compose, macOS Docker Desktop / Podman Machine, and security boundary details.
 
 ### First Sign-In & Admin Console
 
-- **Tenant workspace**: Open `http://127.0.0.1:8090/auth/register` to register a user account (or sign in at `http://127.0.0.1:8090/auth/login` using an admin-provisioned account) and wake your isolated DSH workspace at `/u/<username>/`. Manage passwords and active devices at `/account`.
-- **Admin console**: Open `http://127.0.0.1:8090/admin` and sign in with the configured `--admin-username` / `--admin-password` (or `DSH_CLOUD_ADMIN_TOKEN`) to access **Instance Management**, **User Management**, **Dynamic Config Center**, **Unified LLM Catalog**, and **Read-Only Node Overview** (with Dark / Light / System theme switching).
+- **Tenant workspaces**: Open `http://127.0.0.1:8090/auth/register` to register a user account and pick a default workspace (DeepSeek Harness / Pi Web / Pi Roam). Switch engines anytime via `/w/dsh`, `/w/pi-web`, `/w/pi-roam`, or the floating workspace drawer, and manage lifecycle, `.dsh` / `.pi` backups, and sessions at `/account`.
+- **Admin console**: Open `http://127.0.0.1:8090/admin` and sign in with the configured `--admin-username` / `--admin-password` (or `HARNESS_CLOUD_ADMIN_TOKEN`) to access **Instance Management**, **User Management**, **Dynamic Config Center**, **Unified LLM Catalog**, and **Read-Only Node Overview** (with Dark / Light / System theme switching).
 
 ## Admin Console: Instance Management, Dynamic Config & Unified LLM
 

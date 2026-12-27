@@ -340,7 +340,7 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, agentTy
 		if agentType == "pi" {
 			image = strings.TrimSpace(d.cfg.PiImage)
 			if image == "" {
-				image = "localhost/dsh-cloud-pi:latest"
+				image = "localhost/harness-cloud-pi:latest"
 			}
 		} else {
 			image = strings.TrimSpace(d.cfg.Image)

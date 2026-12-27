@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/httputil"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 // Register mounts all public user authentication routes (/auth/login, /auth/register, /auth/logout, /auth/assets/{name}).

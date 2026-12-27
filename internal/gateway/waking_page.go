@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 //go:embed assets/waking.html

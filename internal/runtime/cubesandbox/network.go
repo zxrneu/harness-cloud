@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
+	"github.com/zxrneu/harness-cloud/internal/runtime"
 )
 
 func (d *Driver) buildGuestHandle(sandboxID, upstreamHost string) *runtime.InstanceHandle {

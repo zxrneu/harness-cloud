@@ -12,10 +12,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/auth"
-	"github.com/deepseek-ai/dsh-cloud/internal/config"
-	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/auth"
+	"github.com/zxrneu/harness-cloud/internal/config"
+	"github.com/zxrneu/harness-cloud/internal/runtime"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 // ErrTenantAlreadyExists is returned when provisioning a tenant ID that already exists in SQLite.

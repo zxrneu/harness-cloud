@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -141,3 +142,72 @@ func TestValidateCubeSandboxAndMaxRunningInstances(t *testing.T) {
 		}
 	})
 }
+
+func TestHarnessCloudEnvPrecedenceAndLegacyFallback(t *testing.T) {
+	t.Run("legacy DSH_CLOUD_* env vars continue working as fallback", func(t *testing.T) {
+		t.Setenv("HARNESS_CLOUD_LISTEN", "")
+		t.Setenv("HARNESS_CLOUD_DRIVER", "")
+		t.Setenv("HARNESS_CLOUD_PI_ENABLED", "")
+		t.Setenv("HARNESS_CLOUD_IDLE_TIMEOUT", "")
+		t.Setenv("HARNESS_CLOUD_CPU_MILLI", "")
+
+		t.Setenv("DSH_CLOUD_LISTEN", "127.0.0.1:9191")
+		t.Setenv("DSH_CLOUD_DRIVER", "local")
+		t.Setenv("DSH_CLOUD_PI_ENABLED", "false")
+		t.Setenv("DSH_CLOUD_IDLE_TIMEOUT", "25m")
+		t.Setenv("DSH_CLOUD_CPU_MILLI", "3500")
+
+		cfg := Default()
+		if cfg.ListenAddr != "127.0.0.1:9191" || cfg.Driver != "local" || cfg.PiEnabled || cfg.IdleTimeout.Minutes() != 25 || cfg.DefaultCPUMilli != 3500 {
+			t.Fatalf("legacy DSH_CLOUD_* fallback failed: %+v", cfg)
+		}
+	})
+
+	t.Run("HARNESS_CLOUD_* takes precedence over DSH_CLOUD_*", func(t *testing.T) {
+		t.Setenv("DSH_CLOUD_LISTEN", "127.0.0.1:9191")
+		t.Setenv("DSH_CLOUD_IMAGE", "localhost/legacy:v1")
+		t.Setenv("DSH_CLOUD_PI_ENABLED", "false")
+		t.Setenv("DSH_CLOUD_DEFAULT_WORKSPACE", "dsh")
+
+		t.Setenv("HARNESS_CLOUD_LISTEN", "0.0.0.0:8181")
+		t.Setenv("HARNESS_CLOUD_IMAGE", "localhost/harness-cloud-dsh:v2")
+		t.Setenv("HARNESS_CLOUD_PI_ENABLED", "true")
+		t.Setenv("HARNESS_CLOUD_DEFAULT_WORKSPACE", "pi-roam")
+
+		cfg := Default()
+		if cfg.ListenAddr != "0.0.0.0:8181" || cfg.ContainerImage != "localhost/harness-cloud-dsh:v2" || !cfg.PiEnabled || cfg.DefaultWorkspace != "pi-roam" {
+			t.Fatalf("HARNESS_CLOUD_* precedence failed: %+v", cfg)
+		}
+	})
+
+	t.Run("resolveDefaultDataDir reuses legacy ~/.dsh-cloud-data when present and defaults to ~/.harness-cloud-data otherwise", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+		t.Setenv("HARNESS_CLOUD_DATA_DIR", "")
+		t.Setenv("DSH_CLOUD_DATA_DIR", "")
+
+		// Fresh host -> ~/.harness-cloud-data
+		if got := Default().DataDir; got != filepath.Join(fakeHome, ".harness-cloud-data") {
+			t.Fatalf("fresh host DataDir = %q, want %q", got, filepath.Join(fakeHome, ".harness-cloud-data"))
+		}
+
+		// Legacy host with existing ~/.dsh-cloud-data -> automatically reuses it!
+		legacyDir := filepath.Join(fakeHome, ".dsh-cloud-data")
+		if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+			t.Fatalf("mkdir legacyDir: %v", err)
+		}
+		if got := Default().DataDir; got != legacyDir {
+			t.Fatalf("upgraded host DataDir = %q, want legacy %q", got, legacyDir)
+		}
+
+		// Once ~/.harness-cloud-data exists, prefer the new directory.
+		newDir := filepath.Join(fakeHome, ".harness-cloud-data")
+		if err := os.MkdirAll(newDir, 0o700); err != nil {
+			t.Fatalf("mkdir newDir: %v", err)
+		}
+		if got := Default().DataDir; got != newDir {
+			t.Fatalf("migrated host DataDir = %q, want new %q", got, newDir)
+		}
+	})
+}
+

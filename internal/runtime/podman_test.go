@@ -701,7 +701,7 @@ func TestPodmanDriverPiStartStopAndLogsIsolation(t *testing.T) {
 		"-e DSH_CLOUD_LLM_MODELS_JSON=/run/dsh-cloud-llm/models.json",
 		"-e DSH_CLOUD_DEFAULT_PROVIDER=dsh-cloud",
 		"-e DSH_CLOUD_DEFAULT_MODEL=deepseek-chat",
-		"localhost/dsh-cloud-pi:latest",
+		"localhost/harness-cloud-pi:latest",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("pi run args missing %q:\n%s", want, joined)

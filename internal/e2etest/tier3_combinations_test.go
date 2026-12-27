@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/zxrneu/harness-cloud/internal/auth"
 )
 
 func TestTier3_DynamicConfigLiveSubscriptionPropagation(t *testing.T) {

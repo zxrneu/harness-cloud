@@ -75,69 +75,81 @@ type Config struct {
 	CubeSandboxTimeout     time.Duration
 }
 
-// Default returns safe local-development defaults overridden by environment variables.
+// Default returns safe local-development defaults overridden by HARNESS_CLOUD_* (or legacy DSH_CLOUD_*) environment variables.
 func Default() Config {
-	defaultDataDir := filepath.Join(os.TempDir(), "dsh-cloud-data")
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		defaultDataDir = filepath.Join(home, ".dsh-cloud-data")
-	}
+	defaultDataDir := resolveDefaultDataDir()
 	return Config{
-		ListenAddr:             envOr("DSH_CLOUD_LISTEN", "127.0.0.1:8090"),
-		LLMProxyListenAddr:     envOr("DSH_CLOUD_LLM_PROXY_LISTEN", "127.0.0.1:18091"),
-		LLMProxyContainerHost:  envOr("DSH_CLOUD_LLM_PROXY_CONTAINER_HOST", DefaultLLMProxyContainerHost),
-		PublicBaseURL:          envOr("DSH_CLOUD_PUBLIC_URL", "http://127.0.0.1:8090"),
-		DataDir:                envOr("DSH_CLOUD_DATA_DIR", defaultDataDir),
-		NodeID:                 envOr("DSH_CLOUD_NODE_ID", "node-local-1"),
-		Driver:                 envOr("DSH_CLOUD_DRIVER", "podman"),
-		PodmanBinary:           envOr("DSH_CLOUD_PODMAN_BIN", "podman"),
-		ContainerImage:         envOr("DSH_CLOUD_IMAGE", "localhost/dsh-cloud-guest:latest"),
-		PiEnabled:              envBool("DSH_CLOUD_PI_ENABLED", true),
-		PiContainerImage:       envOr("DSH_CLOUD_PI_IMAGE", "localhost/dsh-cloud-pi:latest"),
-		DefaultWorkspace:       envOr("DSH_CLOUD_DEFAULT_WORKSPACE", "dsh"),
-		HostDataDir:            strings.TrimSpace(os.Getenv("DSH_CLOUD_HOST_DATA_DIR")),
-		ContainerNetwork:       strings.TrimSpace(os.Getenv("DSH_CLOUD_CONTAINER_NETWORK")),
-		CloudRoot:              os.Getenv("DSH_CLOUD_ROOT"),
-		DevRepoMount:           os.Getenv("DSH_CLOUD_DEV_REPO_MOUNT"),
-		AuthSigningSecret:      os.Getenv("DSH_CLOUD_AUTH_SECRET"),
-		AdminUsername:          envOr("DSH_CLOUD_ADMIN_USERNAME", "admin"),
-		AdminPassword:          strings.TrimSpace(os.Getenv("DSH_CLOUD_ADMIN_PASSWORD")),
-		AdminToken:             strings.TrimSpace(os.Getenv("DSH_CLOUD_ADMIN_TOKEN")),
-		OIDCIssuer:             os.Getenv("DSH_CLOUD_OIDC_ISSUER"),
-		OIDCJWKSURL:            os.Getenv("DSH_CLOUD_OIDC_JWKS_URL"),
-		AllowSelfRegistration:  envBool("DSH_CLOUD_ALLOW_SELF_REGISTRATION", true),
-		WorkspaceShellEnabled:  envBool("DSH_CLOUD_WORKSPACE_SHELL_ENABLED", true),
-		AllowUserLogs:          envBool("DSH_CLOUD_ALLOW_USER_LOGS", true),
-		SessionTTL:             envDuration("DSH_CLOUD_SESSION_TTL", 24*time.Hour),
-		RememberSessionTTL:     envDuration("DSH_CLOUD_REMEMBER_SESSION_TTL", 168*time.Hour),
-		UpstreamLLMBaseURL:     envOr("DSH_CLOUD_UPSTREAM_LLM_URL", "https://api.deepseek.com"),
+		ListenAddr:             cloudEnvOr("LISTEN", "127.0.0.1:8090"),
+		LLMProxyListenAddr:     cloudEnvOr("LLM_PROXY_LISTEN", "127.0.0.1:18091"),
+		LLMProxyContainerHost:  cloudEnvOr("LLM_PROXY_CONTAINER_HOST", DefaultLLMProxyContainerHost),
+		PublicBaseURL:          cloudEnvOr("PUBLIC_URL", "http://127.0.0.1:8090"),
+		DataDir:                cloudEnvOr("DATA_DIR", defaultDataDir),
+		NodeID:                 cloudEnvOr("NODE_ID", "node-local-1"),
+		Driver:                 cloudEnvOr("DRIVER", "podman"),
+		PodmanBinary:           cloudEnvOr("PODMAN_BIN", "podman"),
+		ContainerImage:         cloudEnvOr("IMAGE", "localhost/harness-cloud-dsh:latest"),
+		PiEnabled:              cloudEnvBool("PI_ENABLED", true),
+		PiContainerImage:       cloudEnvOr("PI_IMAGE", "localhost/harness-cloud-pi:latest"),
+		DefaultWorkspace:       cloudEnvOr("DEFAULT_WORKSPACE", "dsh"),
+		HostDataDir:            strings.TrimSpace(cloudEnv("HOST_DATA_DIR")),
+		ContainerNetwork:       strings.TrimSpace(cloudEnv("CONTAINER_NETWORK")),
+		CloudRoot:              cloudEnv("ROOT"),
+		DevRepoMount:           cloudEnv("DEV_REPO_MOUNT"),
+		AuthSigningSecret:      cloudEnv("AUTH_SECRET"),
+		AdminUsername:          cloudEnvOr("ADMIN_USERNAME", "admin"),
+		AdminPassword:          strings.TrimSpace(cloudEnv("ADMIN_PASSWORD")),
+		AdminToken:             strings.TrimSpace(cloudEnv("ADMIN_TOKEN")),
+		OIDCIssuer:             cloudEnv("OIDC_ISSUER"),
+		OIDCJWKSURL:            cloudEnv("OIDC_JWKS_URL"),
+		AllowSelfRegistration:  cloudEnvBool("ALLOW_SELF_REGISTRATION", true),
+		WorkspaceShellEnabled:  cloudEnvBool("WORKSPACE_SHELL_ENABLED", true),
+		AllowUserLogs:          cloudEnvBool("ALLOW_USER_LOGS", true),
+		SessionTTL:             cloudEnvDuration("SESSION_TTL", 24*time.Hour),
+		RememberSessionTTL:     cloudEnvDuration("REMEMBER_SESSION_TTL", 168*time.Hour),
+		UpstreamLLMBaseURL:     cloudEnvOr("UPSTREAM_LLM_URL", "https://api.deepseek.com"),
 		MasterDeepSeekAPIKey:   os.Getenv("DEEPSEEK_API_KEY"),
-		OutboundHTTPProxy:      os.Getenv("DSH_CLOUD_OUTBOUND_HTTP_PROXY"),
-		IdleTimeout:            envDuration("DSH_CLOUD_IDLE_TIMEOUT", 10*time.Minute),
-		IdleCheckInterval:      envDuration("DSH_CLOUD_IDLE_CHECK_INTERVAL", 15*time.Second),
-		ScheduleWakeLead:       envDuration("DSH_CLOUD_SCHEDULE_WAKE_LEAD", 15*time.Second),
-		ScheduleMinAwake:       envDuration("DSH_CLOUD_SCHEDULE_MIN_AWAKE", 2*time.Minute),
-		BootTimeout:            envDuration("DSH_CLOUD_BOOT_TIMEOUT", 45*time.Second),
-		WakeHoldTimeout:        envDuration("DSH_CLOUD_WAKE_HOLD_TIMEOUT", 25*time.Second),
-		StopGracePeriod:        envDuration("DSH_CLOUD_STOP_GRACE", 10*time.Second),
-		DefaultCPUMilli:        envInt("DSH_CLOUD_CPU_MILLI", 2000),
-		DefaultMemoryBytes:     envInt64("DSH_CLOUD_MEMORY_BYTES", 2*1024*1024*1024),
-		NodeMaxOldSpacePercent: envInt("DSH_CLOUD_NODE_MAX_OLD_SPACE_PERCENT", 50),
-		DefaultDiskQuotaBytes:  envInt64("DSH_CLOUD_DISK_QUOTA_BYTES", 20*1024*1024*1024),
-		DefaultLLMTokenQuota:   envInt64("DSH_CLOUD_LLM_TOKEN_QUOTA", 0), // 0 = unlimited unless configured
-		MaxRunningInstances:    envInt("DSH_CLOUD_MAX_RUNNING_INSTANCES", 0),
-		MaxImportArchiveBytes:  envInt64("DSH_CLOUD_MAX_IMPORT_BYTES", 512*1024*1024),
-		FirecrackerKernelPath:  os.Getenv("DSH_CLOUD_FC_KERNEL"),
-		FirecrackerRootfsPath:  os.Getenv("DSH_CLOUD_FC_ROOTFS"),
-		FirecrackerJailerPath:  os.Getenv("DSH_CLOUD_FC_JAILER"),
-		FirecrackerEnableSnap:  envBool("DSH_CLOUD_FC_SNAPSHOT", false),
-		CubeSandboxAPIURL:      strings.TrimSpace(os.Getenv("DSH_CLOUD_CUBE_API_URL")),
-		CubeSandboxProxyURL:    strings.TrimSpace(os.Getenv("DSH_CLOUD_CUBE_PROXY_URL")),
-		CubeSandboxAPIKey:      envOr("DSH_CLOUD_CUBE_API_KEY", "e2b_000000"),
-		CubeSandboxTemplateID:  strings.TrimSpace(os.Getenv("DSH_CLOUD_CUBE_TEMPLATE_ID")),
-		CubeSandboxDomain:      envOr("DSH_CLOUD_CUBE_DOMAIN", "cube.app"),
-		CubeSandboxCACertPath:  strings.TrimSpace(os.Getenv("DSH_CLOUD_CUBE_CA_CERT")),
-		CubeSandboxTimeout:     envDuration("DSH_CLOUD_CUBE_TIMEOUT", 30*time.Minute),
+		OutboundHTTPProxy:      cloudEnv("OUTBOUND_HTTP_PROXY"),
+		IdleTimeout:            cloudEnvDuration("IDLE_TIMEOUT", 10*time.Minute),
+		IdleCheckInterval:      cloudEnvDuration("IDLE_CHECK_INTERVAL", 15*time.Second),
+		ScheduleWakeLead:       cloudEnvDuration("SCHEDULE_WAKE_LEAD", 15*time.Second),
+		ScheduleMinAwake:       cloudEnvDuration("SCHEDULE_MIN_AWAKE", 2*time.Minute),
+		BootTimeout:            cloudEnvDuration("BOOT_TIMEOUT", 45*time.Second),
+		WakeHoldTimeout:        cloudEnvDuration("WAKE_HOLD_TIMEOUT", 25*time.Second),
+		StopGracePeriod:        cloudEnvDuration("STOP_GRACE", 10*time.Second),
+		DefaultCPUMilli:        cloudEnvInt("CPU_MILLI", 2000),
+		DefaultMemoryBytes:     cloudEnvInt64("MEMORY_BYTES", 2*1024*1024*1024),
+		NodeMaxOldSpacePercent: cloudEnvInt("NODE_MAX_OLD_SPACE_PERCENT", 50),
+		DefaultDiskQuotaBytes:  cloudEnvInt64("DISK_QUOTA_BYTES", 20*1024*1024*1024),
+		DefaultLLMTokenQuota:   cloudEnvInt64("LLM_TOKEN_QUOTA", 0), // 0 = unlimited unless configured
+		MaxRunningInstances:    cloudEnvInt("MAX_RUNNING_INSTANCES", 0),
+		MaxImportArchiveBytes:  cloudEnvInt64("MAX_IMPORT_BYTES", 512*1024*1024),
+		FirecrackerKernelPath:  cloudEnv("FC_KERNEL"),
+		FirecrackerRootfsPath:  cloudEnv("FC_ROOTFS"),
+		FirecrackerJailerPath:  cloudEnv("FC_JAILER"),
+		FirecrackerEnableSnap:  cloudEnvBool("FC_SNAPSHOT", false),
+		CubeSandboxAPIURL:      strings.TrimSpace(cloudEnv("CUBE_API_URL")),
+		CubeSandboxProxyURL:    strings.TrimSpace(cloudEnv("CUBE_PROXY_URL")),
+		CubeSandboxAPIKey:      cloudEnvOr("CUBE_API_KEY", "e2b_000000"),
+		CubeSandboxTemplateID:  strings.TrimSpace(cloudEnv("CUBE_TEMPLATE_ID")),
+		CubeSandboxDomain:      cloudEnvOr("CUBE_DOMAIN", "cube.app"),
+		CubeSandboxCACertPath:  strings.TrimSpace(cloudEnv("CUBE_CA_CERT")),
+		CubeSandboxTimeout:     cloudEnvDuration("CUBE_TIMEOUT", 30*time.Minute),
 	}
+}
+
+func resolveDefaultDataDir() string {
+	newDir := filepath.Join(os.TempDir(), "harness-cloud-data")
+	legacyDir := filepath.Join(os.TempDir(), "dsh-cloud-data")
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		newDir = filepath.Join(home, ".harness-cloud-data")
+		legacyDir = filepath.Join(home, ".dsh-cloud-data")
+	}
+	if _, err := os.Stat(newDir); os.IsNotExist(err) {
+		if _, legErr := os.Stat(legacyDir); legErr == nil {
+			return legacyDir
+		}
+	}
+	return newDir
 }
 
 // Validate checks configuration invariants and normalizes URLs and secrets.
@@ -262,15 +274,22 @@ func (c Config) IsPublicHTTPS() bool {
 	return strings.HasPrefix(c.PublicBaseURL, "https://")
 }
 
-func envOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+func cloudEnv(suffix string) string {
+	if v := os.Getenv("HARNESS_CLOUD_" + suffix); strings.TrimSpace(v) != "" {
+		return v
+	}
+	return os.Getenv("DSH_CLOUD_" + suffix)
+}
+
+func cloudEnvOr(suffix, fallback string) string {
+	if v := strings.TrimSpace(cloudEnv(suffix)); v != "" {
 		return v
 	}
 	return fallback
 }
 
-func envBool(key string, fallback bool) bool {
-	v := strings.TrimSpace(os.Getenv(key))
+func cloudEnvBool(suffix string, fallback bool) bool {
+	v := strings.TrimSpace(cloudEnv(suffix))
 	if v == "" {
 		return fallback
 	}
@@ -281,8 +300,8 @@ func envBool(key string, fallback bool) bool {
 	return parsed
 }
 
-func envInt(key string, fallback int) int {
-	v := strings.TrimSpace(os.Getenv(key))
+func cloudEnvInt(suffix string, fallback int) int {
+	v := strings.TrimSpace(cloudEnv(suffix))
 	if v == "" {
 		return fallback
 	}
@@ -293,8 +312,8 @@ func envInt(key string, fallback int) int {
 	return parsed
 }
 
-func envInt64(key string, fallback int64) int64 {
-	v := strings.TrimSpace(os.Getenv(key))
+func cloudEnvInt64(suffix string, fallback int64) int64 {
+	v := strings.TrimSpace(cloudEnv(suffix))
 	if v == "" {
 		return fallback
 	}
@@ -305,8 +324,8 @@ func envInt64(key string, fallback int64) int64 {
 	return parsed
 }
 
-func envDuration(key string, fallback time.Duration) time.Duration {
-	v := strings.TrimSpace(os.Getenv(key))
+func cloudEnvDuration(suffix string, fallback time.Duration) time.Duration {
+	v := strings.TrimSpace(cloudEnv(suffix))
 	if v == "" {
 		return fallback
 	}

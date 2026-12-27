@@ -3,7 +3,7 @@ package admin
 import (
 	"net/http"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/auth"
+	"github.com/zxrneu/harness-cloud/internal/auth"
 )
 
 // requireAdmin authenticates the request as an administrator before invoking next.

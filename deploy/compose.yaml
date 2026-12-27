@@ -1,20 +1,20 @@
-# Host-Socket (Sibling Container) deployment templates for dsh-cloud.
+# Host-Socket (Sibling Container) deployment templates for Harness Cloud (harness-cloud).
 #
 # Usage:
-#   1. Copy deploy/.env.example -> deploy/.env and adjust DSH_CLOUD_HOST_DATA_DIR & secrets.
+#   1. Copy deploy/.env.example -> deploy/.env and adjust HARNESS_CLOUD_HOST_DATA_DIR & secrets.
 #   2. Linux Rootless Podman (recommended, keeps pasta zero-shared-bridge isolation):
 #        podman compose -f deploy/compose.yaml --profile podman-socket up -d
 #   3. Linux Docker / macOS Docker Desktop (shared container network):
 #        docker compose -f deploy/compose.yaml --profile docker-socket up -d
 
 services:
-  dsh-cloud-podman:
+  harness-cloud-podman:
     profiles: ["podman-socket"]
-    image: ${DSH_CLOUD_CONTROL_IMAGE:-localhost/dsh-cloud:latest}
+    image: ${HARNESS_CLOUD_CONTROL_IMAGE:-localhost/harness-cloud:latest}
     build:
       context: ..
       dockerfile: images/Containerfile.cloud
-    container_name: dsh-cloud
+    container_name: harness-cloud
     restart: unless-stopped
     network_mode: host
     userns_mode: keep-id
@@ -22,58 +22,64 @@ services:
       - label=disable
     volumes:
       - "${HOST_PODMAN_SOCK:-/run/user/1000/podman/podman.sock}:/run/podman/podman.sock"
-      - "${DSH_CLOUD_HOST_DATA_DIR:?Set DSH_CLOUD_HOST_DATA_DIR to an absolute host path}:/data"
+      - "${HARNESS_CLOUD_HOST_DATA_DIR:?Set HARNESS_CLOUD_HOST_DATA_DIR to an absolute host path}:/data"
     environment:
-      DSH_CLOUD_LISTEN: ${DSH_CLOUD_LISTEN:-0.0.0.0:8090}
-      DSH_CLOUD_LLM_PROXY_LISTEN: 127.0.0.1:18091
-      DSH_CLOUD_PUBLIC_URL: ${DSH_CLOUD_PUBLIC_URL:-http://127.0.0.1:8090}
-      DSH_CLOUD_DATA_DIR: /data
-      DSH_CLOUD_HOST_DATA_DIR: ${DSH_CLOUD_HOST_DATA_DIR:?Set DSH_CLOUD_HOST_DATA_DIR to an absolute host path}
-      DSH_CLOUD_IMAGE: ${DSH_CLOUD_IMAGE:-localhost/dsh-cloud-guest:latest}
-      DSH_CLOUD_ALLOW_SELF_REGISTRATION: ${DSH_CLOUD_ALLOW_SELF_REGISTRATION:-true}
-      DSH_CLOUD_SESSION_TTL: ${DSH_CLOUD_SESSION_TTL:-24h}
-      DSH_CLOUD_REMEMBER_SESSION_TTL: ${DSH_CLOUD_REMEMBER_SESSION_TTL:-168h}
-      DSH_CLOUD_AUTH_SECRET: ${DSH_CLOUD_AUTH_SECRET:-}
-      DSH_CLOUD_ADMIN_USERNAME: ${DSH_CLOUD_ADMIN_USERNAME:-admin}
-      DSH_CLOUD_ADMIN_PASSWORD: ${DSH_CLOUD_ADMIN_PASSWORD:-}
-      DSH_CLOUD_ADMIN_TOKEN: ${DSH_CLOUD_ADMIN_TOKEN:-}
+      HARNESS_CLOUD_LISTEN: ${HARNESS_CLOUD_LISTEN:-0.0.0.0:8090}
+      HARNESS_CLOUD_LLM_PROXY_LISTEN: 127.0.0.1:18091
+      HARNESS_CLOUD_PUBLIC_URL: ${HARNESS_CLOUD_PUBLIC_URL:-http://127.0.0.1:8090}
+      HARNESS_CLOUD_DATA_DIR: /data
+      HARNESS_CLOUD_HOST_DATA_DIR: ${HARNESS_CLOUD_HOST_DATA_DIR:?Set HARNESS_CLOUD_HOST_DATA_DIR to an absolute host path}
+      HARNESS_CLOUD_IMAGE: ${HARNESS_CLOUD_IMAGE:-localhost/harness-cloud-dsh:latest}
+      HARNESS_CLOUD_PI_ENABLED: ${HARNESS_CLOUD_PI_ENABLED:-true}
+      HARNESS_CLOUD_PI_IMAGE: ${HARNESS_CLOUD_PI_IMAGE:-localhost/harness-cloud-pi:latest}
+      HARNESS_CLOUD_DEFAULT_WORKSPACE: ${HARNESS_CLOUD_DEFAULT_WORKSPACE:-dsh}
+      HARNESS_CLOUD_ALLOW_SELF_REGISTRATION: ${HARNESS_CLOUD_ALLOW_SELF_REGISTRATION:-true}
+      HARNESS_CLOUD_SESSION_TTL: ${HARNESS_CLOUD_SESSION_TTL:-24h}
+      HARNESS_CLOUD_REMEMBER_SESSION_TTL: ${HARNESS_CLOUD_REMEMBER_SESSION_TTL:-168h}
+      HARNESS_CLOUD_AUTH_SECRET: ${HARNESS_CLOUD_AUTH_SECRET:-}
+      HARNESS_CLOUD_ADMIN_USERNAME: ${HARNESS_CLOUD_ADMIN_USERNAME:-admin}
+      HARNESS_CLOUD_ADMIN_PASSWORD: ${HARNESS_CLOUD_ADMIN_PASSWORD:-}
+      HARNESS_CLOUD_ADMIN_TOKEN: ${HARNESS_CLOUD_ADMIN_TOKEN:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
-      DSH_CLOUD_UPSTREAM_LLM_URL: ${DSH_CLOUD_UPSTREAM_LLM_URL:-https://api.deepseek.com}
+      HARNESS_CLOUD_UPSTREAM_LLM_URL: ${HARNESS_CLOUD_UPSTREAM_LLM_URL:-https://api.deepseek.com}
 
-  dsh-cloud-docker:
+  harness-cloud-docker:
     profiles: ["docker-socket"]
-    image: ${DSH_CLOUD_CONTROL_IMAGE:-localhost/dsh-cloud:latest}
+    image: ${HARNESS_CLOUD_CONTROL_IMAGE:-localhost/harness-cloud:latest}
     build:
       context: ..
       dockerfile: images/Containerfile.cloud
-    container_name: dsh-cloud
+    container_name: harness-cloud
     restart: unless-stopped
     ports:
-      - "${DSH_CLOUD_PORT:-8090}:8090"
+      - "${HARNESS_CLOUD_PORT:-8090}:8090"
     networks:
-      - dsh-cloud-net
+      - harness-cloud-net
     volumes:
       - "${HOST_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock"
-      - "${DSH_CLOUD_HOST_DATA_DIR:?Set DSH_CLOUD_HOST_DATA_DIR to an absolute host path}:/data"
+      - "${HARNESS_CLOUD_HOST_DATA_DIR:?Set HARNESS_CLOUD_HOST_DATA_DIR to an absolute host path}:/data"
     environment:
-      DSH_CLOUD_LISTEN: 0.0.0.0:8090
-      DSH_CLOUD_LLM_PROXY_LISTEN: 0.0.0.0:18091
-      DSH_CLOUD_LLM_PROXY_CONTAINER_HOST: dsh-cloud-docker
-      DSH_CLOUD_CONTAINER_NETWORK: ${DSH_CLOUD_CONTAINER_NETWORK:-dsh-cloud-net}
-      DSH_CLOUD_PUBLIC_URL: ${DSH_CLOUD_PUBLIC_URL:-http://127.0.0.1:8090}
-      DSH_CLOUD_DATA_DIR: /data
-      DSH_CLOUD_HOST_DATA_DIR: ${DSH_CLOUD_HOST_DATA_DIR:?Set DSH_CLOUD_HOST_DATA_DIR to an absolute host path}
-      DSH_CLOUD_IMAGE: ${DSH_CLOUD_IMAGE:-localhost/dsh-cloud-guest:latest}
-      DSH_CLOUD_ALLOW_SELF_REGISTRATION: ${DSH_CLOUD_ALLOW_SELF_REGISTRATION:-true}
-      DSH_CLOUD_SESSION_TTL: ${DSH_CLOUD_SESSION_TTL:-24h}
-      DSH_CLOUD_REMEMBER_SESSION_TTL: ${DSH_CLOUD_REMEMBER_SESSION_TTL:-168h}
-      DSH_CLOUD_AUTH_SECRET: ${DSH_CLOUD_AUTH_SECRET:-}
-      DSH_CLOUD_ADMIN_USERNAME: ${DSH_CLOUD_ADMIN_USERNAME:-admin}
-      DSH_CLOUD_ADMIN_PASSWORD: ${DSH_CLOUD_ADMIN_PASSWORD:-}
-      DSH_CLOUD_ADMIN_TOKEN: ${DSH_CLOUD_ADMIN_TOKEN:-}
+      HARNESS_CLOUD_LISTEN: 0.0.0.0:8090
+      HARNESS_CLOUD_LLM_PROXY_LISTEN: 0.0.0.0:18091
+      HARNESS_CLOUD_LLM_PROXY_CONTAINER_HOST: harness-cloud-docker
+      HARNESS_CLOUD_CONTAINER_NETWORK: ${HARNESS_CLOUD_CONTAINER_NETWORK:-harness-cloud-net}
+      HARNESS_CLOUD_PUBLIC_URL: ${HARNESS_CLOUD_PUBLIC_URL:-http://127.0.0.1:8090}
+      HARNESS_CLOUD_DATA_DIR: /data
+      HARNESS_CLOUD_HOST_DATA_DIR: ${HARNESS_CLOUD_HOST_DATA_DIR:?Set HARNESS_CLOUD_HOST_DATA_DIR to an absolute host path}
+      HARNESS_CLOUD_IMAGE: ${HARNESS_CLOUD_IMAGE:-localhost/harness-cloud-dsh:latest}
+      HARNESS_CLOUD_PI_ENABLED: ${HARNESS_CLOUD_PI_ENABLED:-true}
+      HARNESS_CLOUD_PI_IMAGE: ${HARNESS_CLOUD_PI_IMAGE:-localhost/harness-cloud-pi:latest}
+      HARNESS_CLOUD_DEFAULT_WORKSPACE: ${HARNESS_CLOUD_DEFAULT_WORKSPACE:-dsh}
+      HARNESS_CLOUD_ALLOW_SELF_REGISTRATION: ${HARNESS_CLOUD_ALLOW_SELF_REGISTRATION:-true}
+      HARNESS_CLOUD_SESSION_TTL: ${HARNESS_CLOUD_SESSION_TTL:-24h}
+      HARNESS_CLOUD_REMEMBER_SESSION_TTL: ${HARNESS_CLOUD_REMEMBER_SESSION_TTL:-168h}
+      HARNESS_CLOUD_AUTH_SECRET: ${HARNESS_CLOUD_AUTH_SECRET:-}
+      HARNESS_CLOUD_ADMIN_USERNAME: ${HARNESS_CLOUD_ADMIN_USERNAME:-admin}
+      HARNESS_CLOUD_ADMIN_PASSWORD: ${HARNESS_CLOUD_ADMIN_PASSWORD:-}
+      HARNESS_CLOUD_ADMIN_TOKEN: ${HARNESS_CLOUD_ADMIN_TOKEN:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
-      DSH_CLOUD_UPSTREAM_LLM_URL: ${DSH_CLOUD_UPSTREAM_LLM_URL:-https://api.deepseek.com}
+      HARNESS_CLOUD_UPSTREAM_LLM_URL: ${HARNESS_CLOUD_UPSTREAM_LLM_URL:-https://api.deepseek.com}
 
 networks:
-  dsh-cloud-net:
-    name: ${DSH_CLOUD_CONTAINER_NETWORK:-dsh-cloud-net}
+  harness-cloud-net:
+    name: ${HARNESS_CLOUD_CONTAINER_NETWORK:-harness-cloud-net}

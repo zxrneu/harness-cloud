@@ -17,16 +17,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/admin"
-	"github.com/deepseek-ai/dsh-cloud/internal/auth"
-	"github.com/deepseek-ai/dsh-cloud/internal/config"
-	"github.com/deepseek-ai/dsh-cloud/internal/gateway"
-	"github.com/deepseek-ai/dsh-cloud/internal/llmproxy"
-	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
-	"github.com/deepseek-ai/dsh-cloud/internal/portal"
-	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
-	"github.com/deepseek-ai/dsh-cloud/internal/runtime/cubesandbox"
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/admin"
+	"github.com/zxrneu/harness-cloud/internal/auth"
+	"github.com/zxrneu/harness-cloud/internal/config"
+	"github.com/zxrneu/harness-cloud/internal/gateway"
+	"github.com/zxrneu/harness-cloud/internal/llmproxy"
+	"github.com/zxrneu/harness-cloud/internal/orchestrator"
+	"github.com/zxrneu/harness-cloud/internal/portal"
+	"github.com/zxrneu/harness-cloud/internal/runtime"
+	"github.com/zxrneu/harness-cloud/internal/runtime/cubesandbox"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 func TestResolveDefaultRepoRoot(t *testing.T) {
@@ -77,36 +77,58 @@ func TestResolveDefaultRepoRoot(t *testing.T) {
 	})
 }
 
+func TestResolveSQLitePathLegacyFallback(t *testing.T) {
+	dir := t.TempDir()
+	wantNew := filepath.Join(dir, "harness-cloud.sqlite")
+	if got := resolveSQLitePath(dir); got != wantNew {
+		t.Fatalf("fresh dir: got %q, want %q", got, wantNew)
+	}
+	legacy := filepath.Join(dir, "dsh-cloud.sqlite")
+	if err := os.WriteFile(legacy, []byte("legacy"), 0o600); err != nil {
+		t.Fatalf("seed legacy sqlite: %v", err)
+	}
+	if got := resolveSQLitePath(dir); got != legacy {
+		t.Fatalf("upgraded dir with dsh-cloud.sqlite: got %q, want %q", got, legacy)
+	}
+	if err := os.WriteFile(wantNew, []byte("new"), 0o600); err != nil {
+		t.Fatalf("seed new sqlite: %v", err)
+	}
+	if got := resolveSQLitePath(dir); got != wantNew {
+		t.Fatalf("dir with both sqlite files: got %q, want %q", got, wantNew)
+	}
+}
+
 func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 	clearFlagEnv := func(t *testing.T) {
 		t.Helper()
-		for _, k := range []string{
-			"DSH_CLOUD_LISTEN",
-			"DSH_CLOUD_LLM_PROXY_LISTEN",
-			"DSH_CLOUD_PUBLIC_URL",
-			"DSH_CLOUD_DATA_DIR",
-			"DSH_CLOUD_HOST_DATA_DIR",
-			"DSH_CLOUD_CONTAINER_NETWORK",
-			"DSH_CLOUD_DRIVER",
-			"DSH_CLOUD_IMAGE",
-			"DSH_CLOUD_PI_IMAGE",
-			"DSH_CLOUD_PI_ENABLED",
-			"DSH_CLOUD_DEFAULT_WORKSPACE",
-			"DSH_CLOUD_CUBE_API_URL",
-			"DSH_CLOUD_CUBE_PROXY_URL",
-			"DSH_CLOUD_CUBE_TEMPLATE_ID",
-			"DSH_CLOUD_MAX_RUNNING_INSTANCES",
-			"DSH_CLOUD_ROOT",
-			"DSH_CLOUD_DEV_REPO_MOUNT",
-			"DSH_CLOUD_IDLE_TIMEOUT",
-			"DSH_CLOUD_ALLOW_SELF_REGISTRATION",
-			"DSH_CLOUD_WORKSPACE_SHELL_ENABLED",
-			"DSH_CLOUD_ALLOW_USER_LOGS",
-			"DSH_CLOUD_ADMIN_USERNAME",
-			"DSH_CLOUD_ADMIN_PASSWORD",
-			"DSH_CLOUD_ADMIN_TOKEN",
+		for _, suffix := range []string{
+			"LISTEN",
+			"LLM_PROXY_LISTEN",
+			"PUBLIC_URL",
+			"DATA_DIR",
+			"HOST_DATA_DIR",
+			"CONTAINER_NETWORK",
+			"DRIVER",
+			"IMAGE",
+			"PI_IMAGE",
+			"PI_ENABLED",
+			"DEFAULT_WORKSPACE",
+			"CUBE_API_URL",
+			"CUBE_PROXY_URL",
+			"CUBE_TEMPLATE_ID",
+			"MAX_RUNNING_INSTANCES",
+			"ROOT",
+			"DEV_REPO_MOUNT",
+			"IDLE_TIMEOUT",
+			"ALLOW_SELF_REGISTRATION",
+			"WORKSPACE_SHELL_ENABLED",
+			"ALLOW_USER_LOGS",
+			"ADMIN_USERNAME",
+			"ADMIN_PASSWORD",
+			"ADMIN_TOKEN",
 		} {
-			t.Setenv(k, "")
+			t.Setenv("HARNESS_CLOUD_"+suffix, "")
+			t.Setenv("DSH_CLOUD_"+suffix, "")
 		}
 	}
 

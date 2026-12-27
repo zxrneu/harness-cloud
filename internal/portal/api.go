@@ -15,11 +15,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/auth"
-	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
-	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
-	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/auth"
+	"github.com/zxrneu/harness-cloud/internal/httputil"
+	"github.com/zxrneu/harness-cloud/internal/orchestrator"
+	"github.com/zxrneu/harness-cloud/internal/runtime"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 // Handler exposes authenticated per-tenant lifecycle controls and Desktop-compatible $DSH_HOME / Pi Home export/import.

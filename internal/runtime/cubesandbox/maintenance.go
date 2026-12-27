@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
+	"github.com/zxrneu/harness-cloud/internal/runtime"
 )
 
 // ComputeDiskUsage reports live /home/dsh disk consumption when running, or the cached pre-pause value when paused.

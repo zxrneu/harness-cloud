@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 // RenderManagedLLMPatch renders a Cordis YAML overlay injecting all enabled admin-managed LLM

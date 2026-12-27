@@ -295,7 +295,7 @@ describe('buildDiagnosticsSummary', () => {
       nowIso: '2026-06-01T12:00:00.000Z',
     });
     const lines = out.split('\n');
-    assert.equal(lines[0], '=== dsh-cloud 用户诊断摘要 ===');
+    assert.equal(lines[0], '=== Harness Cloud 用户诊断摘要 ===');
     assert.equal(lines[1], '时间: 2026-06-01T12:00:00.000Z');
     assert.equal(lines[2], '租户: alice');
     assert.equal(lines[3], '页面: https://cloud.example.com/u/alice/');

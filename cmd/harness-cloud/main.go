@@ -16,16 +16,16 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/admin"
-	"github.com/deepseek-ai/dsh-cloud/internal/auth"
-	"github.com/deepseek-ai/dsh-cloud/internal/config"
-	"github.com/deepseek-ai/dsh-cloud/internal/gateway"
-	"github.com/deepseek-ai/dsh-cloud/internal/llmproxy"
-	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
-	"github.com/deepseek-ai/dsh-cloud/internal/portal"
-	"github.com/deepseek-ai/dsh-cloud/internal/runtime"
-	"github.com/deepseek-ai/dsh-cloud/internal/runtime/cubesandbox"
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/admin"
+	"github.com/zxrneu/harness-cloud/internal/auth"
+	"github.com/zxrneu/harness-cloud/internal/config"
+	"github.com/zxrneu/harness-cloud/internal/gateway"
+	"github.com/zxrneu/harness-cloud/internal/llmproxy"
+	"github.com/zxrneu/harness-cloud/internal/orchestrator"
+	"github.com/zxrneu/harness-cloud/internal/portal"
+	"github.com/zxrneu/harness-cloud/internal/runtime"
+	"github.com/zxrneu/harness-cloud/internal/runtime/cubesandbox"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 func main() {
@@ -42,10 +42,10 @@ func main() {
 		os.Exit(1)
 	}
 	if ephemeralAuthSecret {
-		logger.Warn("DSH_CLOUD_AUTH_SECRET is not set; using an ephemeral random signing secret (admin sessions will reset on restart)")
+		logger.Warn("HARNESS_CLOUD_AUTH_SECRET is not set; using an ephemeral random signing secret (admin sessions will reset on restart)")
 	}
 	if cfg.AdminPassword == "" && cfg.AdminToken == "" {
-		logger.Warn("neither DSH_CLOUD_ADMIN_PASSWORD (--admin-password) nor DSH_CLOUD_ADMIN_TOKEN is configured; /admin login is disabled until set")
+		logger.Warn("neither HARNESS_CLOUD_ADMIN_PASSWORD (--admin-password) nor HARNESS_CLOUD_ADMIN_TOKEN is configured; /admin login is disabled until set")
 	}
 
 	runtimeCfg, err := config.NewRuntimeStore(cfg)
@@ -55,7 +55,7 @@ func main() {
 	}
 	effective := runtimeCfg.Current()
 
-	st, err := store.Open(filepath.Join(effective.DataDir, "dsh-cloud.sqlite"))
+	st, err := store.Open(resolveSQLitePath(effective.DataDir))
 	if err != nil {
 		logger.Error("failed to open sqlite store", "error", err)
 		os.Exit(1)
@@ -357,7 +357,7 @@ func serveAndShutdown(
 	}()
 
 	<-rootCtx.Done()
-	logger.Info("shutting down dsh-cloud...")
+	logger.Info("shutting down harness-cloud...")
 
 	// Stop accepting new public gateway requests first, then gracefully stop tenant instances
 	// with a dedicated budget, and finally shut down the internal LLM egress proxy.
@@ -372,7 +372,7 @@ func serveAndShutdown(
 	llmCtx, llmCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = llmSrv.Shutdown(llmCtx)
 	llmCancel()
-	logger.Info("dsh-cloud shutdown complete")
+	logger.Info("harness-cloud shutdown complete")
 
 	select {
 	case err := <-errCh:
@@ -380,6 +380,20 @@ func serveAndShutdown(
 	default:
 		return nil
 	}
+}
+
+// resolveSQLitePath returns <dataDir>/harness-cloud.sqlite for new installations while
+// seamlessly reusing an existing <dataDir>/dsh-cloud.sqlite database on upgraded hosts.
+func resolveSQLitePath(dataDir string) string {
+	newPath := filepath.Join(dataDir, "harness-cloud.sqlite")
+	if _, err := os.Stat(newPath); err == nil {
+		return newPath
+	}
+	legacyPath := filepath.Join(dataDir, "dsh-cloud.sqlite")
+	if _, err := os.Stat(legacyPath); err == nil {
+		return legacyPath
+	}
+	return newPath
 }
 
 // resolveDefaultRepoRoot locates the unmodified deepseek-harness checkout for local driver mode.

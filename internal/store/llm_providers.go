@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
+	"github.com/zxrneu/harness-cloud/internal/httputil"
 )
 
 // LLMModelSpec describes one model entry exposed under an admin-managed LLM provider.

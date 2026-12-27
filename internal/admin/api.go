@@ -5,12 +5,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/auth"
-	"github.com/deepseek-ai/dsh-cloud/internal/config"
-	"github.com/deepseek-ai/dsh-cloud/internal/httputil"
-	"github.com/deepseek-ai/dsh-cloud/internal/llmproxy"
-	"github.com/deepseek-ai/dsh-cloud/internal/orchestrator"
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/auth"
+	"github.com/zxrneu/harness-cloud/internal/config"
+	"github.com/zxrneu/harness-cloud/internal/httputil"
+	"github.com/zxrneu/harness-cloud/internal/llmproxy"
+	"github.com/zxrneu/harness-cloud/internal/orchestrator"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 // Handler serves /admin UI, /cloud-api/v1/admin/config*, and /cloud-api/v1/admin/llm/* REST endpoints.

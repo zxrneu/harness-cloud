@@ -1,4 +1,4 @@
-module github.com/deepseek-ai/dsh-cloud
+module github.com/zxrneu/harness-cloud
 
 go 1.23.4
 

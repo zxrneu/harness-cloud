@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 func openTestAuthStore(t *testing.T) *store.Store {

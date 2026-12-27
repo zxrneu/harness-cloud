@@ -22,7 +22,7 @@ COPY internal ./internal
 
 RUN if [ -n "${GOPROXY}" ]; then export GOPROXY="${GOPROXY}"; fi \
     && CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
-      go build -trimpath -ldflags="-s -w" -o /out/dsh-cloud ./cmd/dsh-cloud
+      go build -trimpath -ldflags="-s -w" -o /out/harness-cloud ./cmd/harness-cloud
 
 FROM ${ALPINE_IMAGE} AS runtime
 
@@ -39,16 +39,18 @@ RUN if [ -n "${ALPINE_MIRROR}" ] && [ -f /etc/apk/repositories ]; then \
     && mkdir -p /data \
     && chmod 0755 /data
 
-COPY --from=builder /out/dsh-cloud /usr/local/bin/dsh-cloud
-COPY images/cloud-entrypoint.sh /usr/local/bin/dsh-cloud-entrypoint
+COPY --from=builder /out/harness-cloud /usr/local/bin/harness-cloud
+COPY images/cloud-entrypoint.sh /usr/local/bin/harness-cloud-entrypoint
 
-RUN chmod 0755 /usr/local/bin/dsh-cloud /usr/local/bin/dsh-cloud-entrypoint
+RUN chmod 0755 /usr/local/bin/harness-cloud /usr/local/bin/harness-cloud-entrypoint \
+    && ln -sf /usr/local/bin/harness-cloud /usr/local/bin/dsh-cloud \
+    && ln -sf /usr/local/bin/harness-cloud-entrypoint /usr/local/bin/dsh-cloud-entrypoint
 
-ENV DSH_CLOUD_LISTEN=0.0.0.0:8090 \
-    DSH_CLOUD_LLM_PROXY_LISTEN=127.0.0.1:18091 \
-    DSH_CLOUD_DATA_DIR=/data
+ENV HARNESS_CLOUD_LISTEN=0.0.0.0:8090 \
+    HARNESS_CLOUD_LLM_PROXY_LISTEN=127.0.0.1:18091 \
+    HARNESS_CLOUD_DATA_DIR=/data
 
 EXPOSE 8090
 VOLUME ["/data"]
 
-ENTRYPOINT ["/usr/local/bin/dsh-cloud-entrypoint"]
+ENTRYPOINT ["/usr/local/bin/harness-cloud-entrypoint"]

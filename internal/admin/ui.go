@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/webassets"
+	"github.com/zxrneu/harness-cloud/internal/webassets"
 )
 
 //go:generate npm --prefix frontend run build

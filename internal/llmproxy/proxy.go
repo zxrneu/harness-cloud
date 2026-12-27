@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	cloudhttputil "github.com/deepseek-ai/dsh-cloud/internal/httputil"
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	cloudhttputil "github.com/zxrneu/harness-cloud/internal/httputil"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 // TokenRecord binds a per-instance virtual token to one tenant, agent engine, and instance generation.

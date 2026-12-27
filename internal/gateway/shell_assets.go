@@ -18,8 +18,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
-	"github.com/deepseek-ai/dsh-cloud/internal/webassets"
+	"github.com/zxrneu/harness-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/webassets"
 )
 
 //go:embed assets/workspace-shell.css

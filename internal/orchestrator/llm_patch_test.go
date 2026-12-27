@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/store"
+	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 func TestRenderPiModelsJSONAndDefaultModel(t *testing.T) {

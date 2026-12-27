@@ -1,12 +1,12 @@
-# Shared OCI image for dsh-cloud Pi Agent guest instances (Podman / Docker).
+# Shared OCI image for Harness Cloud (harness-cloud) Pi Agent guest instances (Podman / Docker).
 # Preinstalls:
 #   - @earendil-works/pi-coding-agent (`pi` CLI)
 #   - @agegr/pi-web (`pi-web` browser UI on loopback :30141)
 #   - Official Pi Roam (`pi-roam` server + bundled Node 26 / esbuild / pi-env on loopback :8799)
-#   - dsh-cloud pi-guest-shim (:3080 gateway auth, /_dsh_cloud/status probe, lazy UI launcher, Roam SSO)
+#   - harness-cloud pi-guest-shim (:3080 gateway auth, /_dsh_cloud/status probe, lazy UI launcher, Roam SSO)
 #
 # Example build:
-#   podman build -f images/Containerfile.pi -t localhost/dsh-cloud-pi:latest .
+#   podman build -f images/Containerfile.pi -t localhost/harness-cloud-pi:latest .
 
 FROM node:24-bookworm-slim AS base
 

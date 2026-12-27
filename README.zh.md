@@ -1,44 +1,49 @@
-# dsh-cloud — 轻量多用户编排器
+# Harness Cloud (`harness-cloud`) — 轻量多 Agent 云端编排器
 
 [English](README.md) | 中文
 
 ## 概述
 
-`dsh-cloud` 是单二进制 Go 控制面、反向代理网关与宿主侧 LLM 出口代理，用于在每租户隔离的运行时内按需运行未分叉的标准 `dsh --profile web`：
+`harness-cloud`（原名 `dsh-cloud`）是单二进制 Go 控制面、反向代理网关与宿主侧 LLM 出口代理，用于在每租户隔离的运行时内按需编排多款 Coding Agent Harness：
 
-- **Phase 1 — Podman（`--driver podman`）**：非特权每租户容器，具备 cgroup 资源配额与容器内 `dsh-sandbox-local`（`Landlock`）二次沙箱。
+- **DeepSeek Harness (`dsh`)**：运行未分叉的标准 `dsh --profile web`（挂在 `/u/<tenant>/`），每租户独占持久化 `/home/dsh` 卷（含 `.dsh` 与 `workspaces/`）。
+- **Pi Agent (`pi`)**：内置 `@earendil-works/pi-coding-agent`（`pi` CLI）、`@agegr/pi-web`（`/w/pi-web`）与官方 **Pi Roam**（`/w/pi-roam`，含自动 Owner SSO 登录），每租户独占独立持久化 `pi-home` 卷（挂在 `/home/dsh`，含 `.pi/agent` 与 `.config/pi`），与 DSH 共享租户配额和宿主侧 LLM 代理，可同租户并发运行与一键切换。
+
+支持四种隔离运行后端：
+- **Phase 1 — Podman / Docker（`--driver podman`）**：非特权每租户容器，支持 DSH 与 Pi Agent 双引擎，具备 cgroup 资源配额、pasta 隔离网络与容器内二次沙箱。
 - **Phase 2 — Firecracker MicroVM（`--driver firecracker`）**：面向 Linux KVM 宿主机的轻量虚拟机，使用只读 `ext4` rootfs、每租户稀疏 `ext4` `/home/dsh`、`virtio-vsock` 入口通道与 `nftables` TAP 出口隔离（`bwrap` + `Landlock`）。
 - **CubeSandbox MicroVM（`--driver cubesandbox`）**：通过纯 Go 直连 E2B 兼容 CubeAPI 与 CubeProxy/`envd` 托管远程 KVM MicroVM，支持同机与跨机部署、`cubecow` 停 `dsh` + `Pause/Resume` 持久化、TTL 自动续期、远程 `$DSH_HOME` 导出/导入与在线日志/磁盘用量统计（详见 [`docs/cubesandbox-driver.zh.md`](docs/cubesandbox-driver.zh.md)）。
 - **本地开发模式（`--driver local`）**：以每租户独立宿主机 Node.js 子进程运行标准 `dsh --profile web`，方便在 macOS 或 Linux 上免构建镜像快速迭代。
 
-每个租户独占一份持久化 `/home/dsh` 卷，统一存放 `/home/dsh/.dsh`（即 `$DSH_HOME`）、已安装插件与 `/home/dsh/workspaces/*`，与标准 DeepSeek Harness 桌面端保持数据格式与体验的 100% 兼容。
+> **向后兼容**：所有 `HARNESS_CLOUD_*` 环境变量均自动回退兼容旧版 `DSH_CLOUD_*`；升级已有节点时自动复用 `~/.dsh-cloud-data` 与 `dsh-cloud.sqlite` 及现有会话 Cookie，零中断平滑升级。
 
 ## 架构要点
 
-- **每用户单实例隔离**：1 个租户对应 1 份持久化 `/home/dsh` 卷与 1 个按需启停实例；实例内标准 `dsh-sandbox-local` 持续将 Agent 命令限制在工作区边界内，防止篡改 `/home/dsh/.dsh`。
-- **单域名路径前缀网关**：所有租户统一挂载在 `/u/<tenant>/` 下，由网关完成裸路径 `/u/<tenant>` 到 `/u/<tenant>/` 的 `302` 重定向、前缀剥离、`Host` 透传、`Set-Cookie` 的 `Path=/u/<tenant>/` 改写、双向 WebSocket 隧道、单飞（singleflight）冷启动合并以及冷启动唤醒等待页。
-- **统一鉴权与上游私有凭证直通**：网关校验 HS256 网关会话 Cookie 或 RS256 OIDC JWT（经 JWKS 验签），跨租户访问直接返回 `403`，清洗外部伪造的 `x-dsh-cloud-*` 头后注入每次启动随机生成的 256-bit 私有密钥，由实例内 [`@deepseek-ai/dsh-cloud-guest`](guest-plugin/README.zh.md) 做常量时间校验并放行 `owner` Peer。
-- **宿主侧 LLM 出口代理与统一模型管理**：向每个实例注入每启动周期的 `dsh_vt_*` 虚拟 Token。同时支持传统单上游回退（`DEEPSEEK_API_KEY` + `DSH_CLOUD_UPSTREAM_LLM_URL`）以及通过 `/admin` 统一配置的多厂商模型目录（`openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai`）。真实上游 API Key 仅保存在宿主机 SQLite 中，宿主机侧执行租户 Token 配额统计，同时保留标准 `Settings -> Models` 的个人 BYOK 配置能力。
-- **空闲 Scale-to-Zero 与定时唤醒**：仅在网关无流量且 `/_dsh_cloud/status` 确认 `activeTasks: false`（无运行/排队 Agent、活跃 Job 或运行中终端）时优雅停机，将 `nextScheduledAt` 持久化至 SQLite，并在 `dsh-schedule` 任务到期前自动拉起休眠实例。
-- **桌面端 `$DSH_HOME` 双向迁移**：`/cloud-api/v1/me/dsh-home/export` 与 `/cloud-api/v1/me/dsh-home/import` 通过租户排他静默锁先优雅停机，再流式导出或安全校验并原子替换与桌面端 `~/.dsh` 兼容的 `.tar.gz` 归档（自动排除可重建的 `cache/` 与 `node_modules/`）。
+- **每租户每引擎独立隔离**：1 个租户可独立拥有 DSH（`home/`）与 Pi Agent（`pi-home/`）持久化卷与容器实例；实例间共享租户磁盘/Token 配额但互不干扰。
+- **单域名多工作区网关**：DSH 挂载在 `/u/<tenant>/`；Pi Web 与 Pi Roam 通过 `/w/pi-web`、`/w/pi-roam` 切换并复用根路径 `/`（含确定性子路径路由、Pi Roam 自动 Owner SSO、PWA Service Worker 隔离、双向 WebSocket 隧道、单飞冷启动合并与唤醒等待页）。
+- **统一鉴权与上游私有凭证直通**：网关校验 HS256 网关会话 Cookie 或 RS256 OIDC JWT（经 JWKS 验签），跨租户访问直接返回 `403`，清洗外部伪造的 `x-dsh-cloud-*` 头后注入每次启动随机生成的 256-bit 私有密钥，分别由 DSH [`@deepseek-ai/dsh-cloud-guest`](guest-plugin/README.zh.md) 与 Pi [`pi-guest-shim`](pi-guest-shim/server.mjs) 做常量时间校验。
+- **宿主侧 LLM 出口代理与统一模型管理**：按 `(tenant, agentType)` 签发每启动周期的 `dsh_vt_*` 虚拟 Token。支持单上游回退（`DEEPSEEK_API_KEY` + `HARNESS_CLOUD_UPSTREAM_LLM_URL`）及 `/admin` 统一配置的多厂商模型目录（自动分别渲染 DSH `cloud-llm.patch.yml` 与 Pi `models.json`，使用 `$DEEPSEEK_API_KEY` 环境变量插值且保留用户 BYOK 配置）。
+- **空闲 Scale-to-Zero 与定时唤醒**：仅在网关无流量且 `/_dsh_cloud/status` 确认 `activeTasks: false` 时优雅停机，持久化 `nextScheduledAt` 至 SQLite，并在任务到期前自动拉起休眠实例。
+- **数据备份与迁移**：支持 `$DSH_HOME`（`/cloud-api/v1/me/dsh-home/export|import`）与 Pi `.pi` 目录（`/cloud-api/v1/me/pi-home/export|import`）静默导出/安全导入。
 
 ## 仓库目录结构
 
 ```text
 .
-├── cmd/dsh-cloud/          # CLI 入口与 HTTP 服务装配
+├── cmd/harness-cloud/      # CLI 入口与 HTTP 服务装配
 ├── internal/
 │   ├── admin/              # /admin 管理控制台（TypeScript 源码 frontend/src/ -> go:embed assets/）与 instances*/config*/llm/* 接口
-│   ├── auth/               # HS256 会话 Cookie、RS256 OIDC JWKS 与独立管理员鉴权
-│   ├── config/             # CLI 参数、DSH_CLOUD_* 环境变量与 runtime-config.json 动态覆盖存储
-│   ├── gateway/            # /u/<tenant>/ 反向代理、WebSocket 隧道与唤醒等待页
-│   ├── llmproxy/           # 宿主侧虚拟 Token LLM 出口代理与 Token 计量
-│   ├── orchestrator/       # 实例生命周期、单飞冷启动、空闲回收、定时唤醒、LLM 补丁渲染
-│   ├── portal/             # /cloud-api/v1/me/* 租户自助控制与 $DSH_HOME 导出/导入
-│   ├── runtime/            # RuntimeDriver 抽象：podman、firecracker、local
-│   └── store/              # SQLite WAL 持久化（tenants、instances、llm_providers）
+│   ├── auth/               # HS256 会话 Cookie、RS256 OIDC JWKS、默认工作区偏好与独立管理员鉴权
+│   ├── config/             # CLI 参数、HARNESS_CLOUD_*（兼容 DSH_CLOUD_*）环境变量与 runtime-config.json 动态覆盖
+│   ├── gateway/            # /u/<tenant>/、/w/{workspace}、根路径 Pi 路由、WebSocket 隧道、悬浮壳层与唤醒页
+│   ├── llmproxy/           # 宿主侧多引擎虚拟 Token LLM 出口代理与租户共享 Token 计量
+│   ├── orchestrator/       # 多引擎实例生命周期、单飞冷启动、空闲回收、定时唤醒、DSH/Pi LLM 配置渲染
+│   ├── portal/             # /account 个人工作台、/cloud-api/v1/me/* 生命周期与 .dsh / .pi 备份恢复
+│   ├── runtime/            # RuntimeDriver / MultiAgentDriver 抽象：podman、firecracker、cubesandbox、local
+│   └── store/              # SQLite WAL 持久化（tenants、复合主键 instances、users、llm_providers）
 ├── guest-plugin/           # @deepseek-ai/dsh-cloud-guest Cordis 插件（鉴权 + /_dsh_cloud/status）
-├── images/                 # Guest Containerfile、控制面 Containerfile.cloud、entrypoint 与 Firecracker 导出脚本
+├── pi-guest-shim/          # Pi Agent 容器内轻量网关层（:3080 鉴权、懒启动 pi-web/pi-roam、Roam SSO、models.json 合并）
+├── images/                 # DSH Containerfile、Pi Containerfile.pi、控制面 Containerfile.cloud 与入口脚本
 ├── deploy/                 # Compose 部署模板（podman-socket / docker-socket）与环境变量样例
 ├── third_party/
 │   └── deepseek-harness/   # Git Submodule：未分叉的标准 deepseek-harness 运行时
@@ -57,64 +62,71 @@ cd third_party/deepseek-harness && pnpm install && pnpm run build
 cd ../..
 ```
 
-### 方式 A：本地进程模式（开发调试最快）
+### 方式 A：本地进程模式（DSH 开发调试最快）
 
-直接基于子模块 `third_party/deepseek-harness` 启动 `dsh-cloud`，无需构建容器镜像（`local` 驱动会自动探测 `third_party/deepseek-harness`，也支持通过 `--dev-repo-mount` 覆盖）：
+直接基于子模块 `third_party/deepseek-harness` 启动 `harness-cloud`，无需构建容器镜像（`local` 驱动会自动探测 `third_party/deepseek-harness`，也支持通过 `--dev-repo-mount` 覆盖）：
 
 ```sh
-go run ./cmd/dsh-cloud \
+go run ./cmd/harness-cloud \
   --driver local \
   --listen 127.0.0.1:8090 \
-  --data-dir /tmp/dsh-cloud-data
+  --data-dir /tmp/harness-cloud-data
 ```
 
-### 方式 B：Podman 模式（Phase 1 — 容器隔离）
-
-以 `third_party/deepseek-harness` 作为主构建上下文、本仓库作为 `dsh_cloud` 构建上下文制作共享 OCI 镜像后启动 `dsh-cloud`：
+### 方式 B：Podman / Docker 模式（推荐：完整支持 DSH + Pi Agent）
 
 ```sh
-# 1. 构建共享 guest OCI 镜像（请确保已先在 third_party/deepseek-harness 执行 pnpm run build）
+# 1. 构建 DSH Guest OCI 镜像（请确保已先在 third_party/deepseek-harness 执行 pnpm run build）
 podman build \
   -f images/Containerfile \
   --build-context dsh_cloud=. \
-  -t localhost/dsh-cloud-guest:latest \
+  -t localhost/harness-cloud-dsh:latest \
   third_party/deepseek-harness
 
-# 2. 启动 dsh-cloud
-go run ./cmd/dsh-cloud \
+# 2. 构建 Pi Agent Guest OCI 镜像（预装 pi CLI、@agegr/pi-web 与官方 Pi Roam）
+podman build \
+  -f images/Containerfile.pi \
+  -t localhost/harness-cloud-pi:latest \
+  .
+
+# 3. 启动 harness-cloud（同时启用 DSH 与 Pi Agent）
+go run ./cmd/harness-cloud \
   --driver podman \
   --listen 127.0.0.1:8090 \
-  --data-dir ~/.dsh-cloud-data \
-  --image localhost/dsh-cloud-guest:latest
+  --data-dir ~/.harness-cloud-data \
+  --image localhost/harness-cloud-dsh:latest \
+  --pi-image localhost/harness-cloud-pi:latest \
+  --enable-pi
 ```
 
-> **macOS 提示**：`podman machine` 默认仅共享 `/Users` 下的宿主机路径（不挂载 `/tmp`），因此请将 `--data-dir` 设在 `$HOME` 下（如默认的 `~/.dsh-cloud-data`）。
+> **macOS 提示**：`podman machine` 默认仅共享 `/Users` 下的宿主机路径（不挂载 `/tmp`），因此请将 `--data-dir` 设在 `$HOME` 下（如默认的 `~/.harness-cloud-data`）。
 
 ### 方式 C：容器化运行控制面（宿主机 Socket 兄弟容器，免特权）
 
-`dsh-cloud` 控制面本身也可打包为极简镜像（~50MB，内置 `podman-remote` 与 `docker-cli`），挂载宿主机 `podman.sock` 或 `docker.sock` 编排租户容器，无需 `--privileged` 也无需嵌套存储：
+`harness-cloud` 控制面本身也可打包为极简镜像（~50MB，内置 `podman-remote` 与 `docker-cli`），挂载宿主机 `podman.sock` 或 `docker.sock` 编排租户容器，无需 `--privileged` 也无需嵌套存储：
 
 ```sh
 # 1. 构建控制面镜像
-podman build -f images/Containerfile.cloud -t localhost/dsh-cloud:latest .
+podman build -f images/Containerfile.cloud -t localhost/harness-cloud:latest .
 
 # 2. Linux Rootless Podman（推荐：保留 pasta 零共享网桥隔离）
 systemctl --user enable --now podman.socket
-mkdir -p "$HOME/.dsh-cloud-data"
-podman run -d --name dsh-cloud --network=host --userns=keep-id --security-opt label=disable \
+mkdir -p "$HOME/.harness-cloud-data"
+podman run -d --name harness-cloud --network=host --userns=keep-id --security-opt label=disable \
   -v "/run/user/$(id -u)/podman/podman.sock:/run/podman/podman.sock" \
-  -v "$HOME/.dsh-cloud-data:/data" \
-  -e DSH_CLOUD_HOST_DATA_DIR="$HOME/.dsh-cloud-data" \
-  -e DSH_CLOUD_IMAGE=localhost/dsh-cloud-guest:latest \
-  localhost/dsh-cloud:latest
+  -v "$HOME/.harness-cloud-data:/data" \
+  -e HARNESS_CLOUD_HOST_DATA_DIR="$HOME/.harness-cloud-data" \
+  -e HARNESS_CLOUD_IMAGE=localhost/harness-cloud-dsh:latest \
+  -e HARNESS_CLOUD_PI_IMAGE=localhost/harness-cloud-pi:latest \
+  localhost/harness-cloud:latest
 ```
 
 Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请参见 [`docs/container-deployment.zh.md`](docs/container-deployment.zh.md) 与 [`deploy/compose.yaml`](deploy/compose.yaml)。
 
 ### 首次登录与管理控制台
 
-- **租户工作区**：在浏览器打开 `http://127.0.0.1:8090/auth/register` 注册账号（或访问 `http://127.0.0.1:8090/auth/login` 使用管理员创建的账号密码登录），即可按需拉起隔离 DSH 工作区（`/u/<username>/`），并可在 `/account` 修改密码与管理活跃设备会话。
-- **管理员控制台**：打开 `http://127.0.0.1:8090/admin` 并使用配置的 `--admin-username` / `--admin-password` 登录，访问「实例管理」「用户管理」「动态配置」「统一 LLM」「节点概览」五大模块，支持深色 / 浅色 / 跟随系统主题切换。
+- **租户工作区**：在浏览器打开 `http://127.0.0.1:8090/auth/register` 注册账号并选择默认工作区（DeepSeek Harness / Pi Web / Pi Roam），登录后可随时通过 `/w/dsh`、`/w/pi-web`、`/w/pi-roam` 或工作区右上角悬浮胶囊一键切换，并可在 `/account` 管理实例启停、`.dsh` / `.pi` 备份恢复与账户安全。
+- **管理员控制台**：打开 `http://127.0.0.1:8090/admin` 并使用配置的 `--admin-username` / `--admin-password`（或 `HARNESS_CLOUD_ADMIN_TOKEN`）登录，访问「实例管理」「用户管理」「动态配置」「统一 LLM」「节点概览」五大模块，支持深色 / 浅色 / 跟随系统主题切换。
 
 ## 管理控制台：实例管理、动态配置与统一 LLM
 

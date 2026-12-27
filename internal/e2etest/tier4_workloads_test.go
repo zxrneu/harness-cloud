@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/auth"
-	"github.com/deepseek-ai/dsh-cloud/internal/config"
+	"github.com/zxrneu/harness-cloud/internal/auth"
+	"github.com/zxrneu/harness-cloud/internal/config"
 )
 
 func TestTier4_FullSaaSUserOnboardingLifecycle(t *testing.T) {

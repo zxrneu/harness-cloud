@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/deepseek-ai/dsh-cloud/internal/webassets"
+	"github.com/zxrneu/harness-cloud/internal/webassets"
 )
 
 //go:embed assets/account.html assets/account.css assets/account.js assets/account-backup.js
