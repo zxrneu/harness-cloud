@@ -3,8 +3,10 @@ package gateway
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -140,18 +142,42 @@ func shouldAttemptShellInjection(r *http.Request, strippedPath string) bool {
 	if r.Method != http.MethodGet || !wantsHTML(r) {
 		return false
 	}
+	cleanPath := path.Clean("/" + strippedPath)
 	// Skip JSON/RPC API routes, internal probes, and obvious static asset paths.
-	if strings.HasPrefix(strippedPath, "/api/") ||
-		strings.HasPrefix(strippedPath, "/_dsh_cloud/") ||
-		strings.HasPrefix(strippedPath, "/assets/") ||
-		strings.HasPrefix(strippedPath, "/static/") {
+	if strings.HasPrefix(cleanPath, "/api/") ||
+		cleanPath == "/_dsh_cloud" ||
+		strings.HasPrefix(cleanPath, "/_dsh_cloud/") ||
+		strings.HasPrefix(cleanPath, "/assets/") ||
+		strings.HasPrefix(cleanPath, "/static/") {
 		return false
 	}
-	ext := strings.ToLower(path.Ext(strippedPath))
+	ext := strings.ToLower(path.Ext(cleanPath))
 	if ext != "" && ext != ".html" && ext != ".htm" {
 		return false
 	}
 	return true
+}
+
+// rewindReader records bytes read from r only while recording is true so malformed gzip
+// streams can be replayed untouched without retaining the full response body in RAM once
+// gzip header parsing succeeds.
+type rewindReader struct {
+	r         io.Reader
+	recording bool
+	buf       bytes.Buffer
+}
+
+func (rr *rewindReader) Read(p []byte) (int, error) {
+	n, err := rr.r.Read(p)
+	if rr.recording && n > 0 {
+		rr.buf.Write(p[:n])
+	}
+	return n, err
+}
+
+func (rr *rewindReader) stopRecording() {
+	rr.recording = false
+	rr.buf = bytes.Buffer{}
 }
 
 // maybeInjectWorkspaceShell appends the deferred Shadow DOM workspace shell script to 200 OK HTML
@@ -180,20 +206,21 @@ func maybeInjectWorkspaceShell(resp *http.Response, tenantID string) error {
 	switch enc {
 	case "", "identity":
 	case "gzip":
-		var headerPeek bytes.Buffer
 		origBody := resp.Body
-		gzReader, err = gzip.NewReader(io.TeeReader(origBody, &headerPeek))
+		rr := &rewindReader{r: origBody, recording: true}
+		gzReader, err = gzip.NewReader(rr)
 		if err != nil {
 			// Restore consumed bytes so malformed gzip passes through untouched without truncation.
 			resp.Body = struct {
 				io.Reader
 				io.Closer
 			}{
-				Reader: io.MultiReader(bytes.NewReader(headerPeek.Bytes()), origBody),
+				Reader: io.MultiReader(bytes.NewReader(rr.buf.Bytes()), origBody),
 				Closer: origBody,
 			}
 			return nil
 		}
+		rr.stopRecording()
 		reader = gzReader
 		decompressed = true
 	default:
@@ -243,15 +270,20 @@ func maybeInjectWorkspaceShell(resp *http.Response, tenantID string) error {
 	if bytes.Contains(buf, []byte(workspaceShellScriptID)) {
 		out = buf
 	} else {
+		scriptNonce := relaxCSPForSameOriginScript(resp.Header)
+		nonceAttr := ""
+		if scriptNonce != "" {
+			nonceAttr = fmt.Sprintf(` nonce="%s"`, html.EscapeString(scriptNonce))
+		}
 		tag := []byte(fmt.Sprintf(
-			`<script id="%s" src="%s?v=%s" data-tenant="%s" defer></script>`,
+			`<script id="%s"%s src="%s?v=%s" data-tenant="%s" defer></script>`,
 			workspaceShellScriptID,
+			nonceAttr,
 			workspaceShellAssetPath,
 			workspaceShellVersion,
 			html.EscapeString(tenantID),
 		))
 		out = injectBeforeClosingTag(buf, tag)
-		relaxCSPForSameOriginScript(resp.Header)
 	}
 
 	resp.Body = io.NopCloser(bytes.NewReader(out))
@@ -279,11 +311,37 @@ func (mc multiCloser) Close() error {
 	return first
 }
 
+// lastIndexFoldASCII searches backwards for an all-lowercase ASCII target inside b using
+// ASCII-only case folding so byte offsets remain exact even when b contains Unicode runes
+// whose lowercase forms change UTF-8 byte length (e.g. 'Ⱥ', 'K', 'İ').
+func lastIndexFoldASCII(b []byte, lowerASCII string) int {
+	n := len(lowerASCII)
+	if n == 0 || len(b) < n {
+		return -1
+	}
+	for i := len(b) - n; i >= 0; i-- {
+		match := true
+		for j := 0; j < n; j++ {
+			c := b[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerASCII[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
 func injectBeforeClosingTag(doc, snippet []byte) []byte {
-	lower := bytes.ToLower(doc)
-	idx := bytes.LastIndex(lower, []byte("</body>"))
+	idx := lastIndexFoldASCII(doc, "</body>")
 	if idx < 0 {
-		idx = bytes.LastIndex(lower, []byte("</html>"))
+		idx = lastIndexFoldASCII(doc, "</html>")
 	}
 	if idx < 0 {
 		out := make([]byte, 0, len(doc)+len(snippet)+1)
@@ -300,55 +358,54 @@ func injectBeforeClosingTag(doc, snippet []byte) []byte {
 	return out
 }
 
-// relaxCSPForSameOriginScript ensures an upstream CSP with a restrictive script-src or default-src
-// still allows loading the same-origin /cloud-assets/workspace-shell.js script.
-func relaxCSPForSameOriginScript(h http.Header) {
+// relaxCSPForSameOriginScript ensures upstream CSP header(s) — including comma-separated multi-policy
+// headers, restrictive default-src/connect-src policies, and CSP3 'strict-dynamic' policies — allow
+// loading the same-origin /cloud-assets/workspace-shell.js script and fetching /cloud-api/v1/me/*.
+// When any policy's script directive uses 'strict-dynamic', it returns the nonce value that must be
+// attached to the injected <script nonce="..."> tag.
+func relaxCSPForSameOriginScript(h http.Header) string {
 	vals := h.Values("Content-Security-Policy")
 	if len(vals) == 0 {
-		return
+		return ""
 	}
+
+	// First pass: check whether any policy uses 'strict-dynamic' on its effective script directive,
+	// and reuse an existing valid nonce if present (otherwise generate one fresh per-response nonce).
+	scriptNonce := ""
+	needsNonce := false
+	for _, headerVal := range vals {
+		for _, rawPolicy := range strings.Split(headerVal, ",") {
+			hasSD, existingNonce := inspectCSPPolicyStrictDynamic(rawPolicy)
+			if hasSD {
+				needsNonce = true
+				if scriptNonce == "" && existingNonce != "" {
+					scriptNonce = existingNonce
+				}
+			}
+		}
+	}
+	if needsNonce && scriptNonce == "" {
+		scriptNonce = generateCSPNonce()
+	}
+
 	updated := make([]string, 0, len(vals))
 	changed := false
-	for _, policy := range vals {
-		parts := strings.Split(policy, ";")
-		policyChanged := false
-		hasScriptDir := false
-		defaultBlocksSelf := false
-		for i, rawDir := range parts {
-			dir := strings.TrimSpace(rawDir)
-			if dir == "" {
-				continue
+	for _, headerVal := range vals {
+		rawPolicies := strings.Split(headerVal, ",")
+		relaxedPolicies := make([]string, 0, len(rawPolicies))
+		headerChanged := false
+		for _, rawPolicy := range rawPolicies {
+			relaxed, didChange := relaxSingleCSPPolicy(rawPolicy, scriptNonce)
+			if didChange {
+				headerChanged = true
 			}
-			tokens := strings.Fields(dir)
-			name := strings.ToLower(tokens[0])
-			switch name {
-			case "script-src", "script-src-elem":
-				hasScriptDir = true
-				if relaxed, didChange := addSelfToCSPDirective(tokens); didChange {
-					parts[i] = strings.Join(relaxed, " ")
-					policyChanged = true
-				}
-			case "default-src":
-				if !cspTokensAllowSelf(tokens[1:]) {
-					defaultBlocksSelf = true
-				}
-			}
+			relaxedPolicies = append(relaxedPolicies, relaxed)
 		}
-		if !hasScriptDir && defaultBlocksSelf {
-			parts = append(parts, "script-src 'self'")
-			policyChanged = true
-		}
-		if policyChanged {
+		if headerChanged {
 			changed = true
-			cleanParts := make([]string, 0, len(parts))
-			for _, p := range parts {
-				if t := strings.TrimSpace(p); t != "" {
-					cleanParts = append(cleanParts, t)
-				}
-			}
-			updated = append(updated, strings.Join(cleanParts, "; "))
+			updated = append(updated, strings.Join(relaxedPolicies, ", "))
 		} else {
-			updated = append(updated, policy)
+			updated = append(updated, headerVal)
 		}
 	}
 	if changed {
@@ -357,6 +414,159 @@ func relaxCSPForSameOriginScript(h http.Header) {
 			h.Add("Content-Security-Policy", v)
 		}
 	}
+	return scriptNonce
+}
+
+func inspectCSPPolicyStrictDynamic(policy string) (hasStrictDynamic bool, existingNonce string) {
+	var scriptElemTokens, scriptSrcTokens, defaultSrcTokens []string
+	var hasScriptElem, hasScriptSrc bool
+	for _, rawDir := range strings.Split(policy, ";") {
+		tokens := strings.Fields(strings.TrimSpace(rawDir))
+		if len(tokens) == 0 {
+			continue
+		}
+		switch strings.ToLower(tokens[0]) {
+		case "script-src-elem":
+			if !hasScriptElem {
+				hasScriptElem = true
+				scriptElemTokens = tokens[1:]
+			}
+		case "script-src":
+			if !hasScriptSrc {
+				hasScriptSrc = true
+				scriptSrcTokens = tokens[1:]
+			}
+		case "default-src":
+			if defaultSrcTokens == nil {
+				defaultSrcTokens = tokens[1:]
+			}
+		}
+	}
+	check := func(toks []string) {
+		if cspTokensHaveStrictDynamic(toks) {
+			hasStrictDynamic = true
+			if existingNonce == "" {
+				existingNonce = extractCSPNonce(toks)
+			}
+		}
+	}
+	if hasScriptElem {
+		check(scriptElemTokens)
+	}
+	if hasScriptSrc {
+		check(scriptSrcTokens)
+	}
+	if !hasScriptElem && !hasScriptSrc && defaultSrcTokens != nil {
+		check(defaultSrcTokens)
+	}
+	return hasStrictDynamic, existingNonce
+}
+
+func relaxSingleCSPPolicy(policy string, scriptNonce string) (string, bool) {
+	trimmedPolicy := strings.TrimSpace(policy)
+	if trimmedPolicy == "" {
+		return trimmedPolicy, false
+	}
+	parts := strings.Split(trimmedPolicy, ";")
+	policyChanged := false
+	hasScriptDir := false
+	hasConnectDir := false
+	defaultBlocksSelf := false
+	var defaultTokens []string
+
+	for i, rawDir := range parts {
+		dir := strings.TrimSpace(rawDir)
+		if dir == "" {
+			continue
+		}
+		tokens := strings.Fields(dir)
+		name := strings.ToLower(tokens[0])
+		switch name {
+		case "script-src", "script-src-elem":
+			hasScriptDir = true
+			if cspTokensHaveStrictDynamic(tokens[1:]) && scriptNonce != "" {
+				if relaxed, didChange := addNonceToCSPDirective(tokens, scriptNonce); didChange {
+					parts[i] = strings.Join(relaxed, " ")
+					policyChanged = true
+				}
+			} else if relaxed, didChange := addSelfToCSPDirective(tokens); didChange {
+				parts[i] = strings.Join(relaxed, " ")
+				policyChanged = true
+			}
+		case "connect-src":
+			hasConnectDir = true
+			if relaxed, didChange := addSelfToCSPDirective(tokens); didChange {
+				parts[i] = strings.Join(relaxed, " ")
+				policyChanged = true
+			}
+		case "default-src":
+			defaultTokens = tokens[1:]
+			if !cspTokensAllowSelf(defaultTokens) {
+				defaultBlocksSelf = true
+			}
+		}
+	}
+
+	if !hasScriptDir {
+		if cspTokensHaveStrictDynamic(defaultTokens) && scriptNonce != "" {
+			synth := buildInheritedDirective("script-src", defaultTokens, "'nonce-"+scriptNonce+"'", false)
+			parts = append(parts, strings.Join(synth, " "))
+			policyChanged = true
+		} else if defaultBlocksSelf {
+			synth := buildInheritedDirective("script-src", defaultTokens, "'self'", false)
+			parts = append(parts, strings.Join(synth, " "))
+			policyChanged = true
+		}
+	}
+	if !hasConnectDir && defaultBlocksSelf {
+		synth := buildInheritedDirective("connect-src", defaultTokens, "'self'", true)
+		parts = append(parts, strings.Join(synth, " "))
+		policyChanged = true
+	}
+
+	if !policyChanged {
+		return trimmedPolicy, false
+	}
+	cleanParts := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			cleanParts = append(cleanParts, t)
+		}
+	}
+	return strings.Join(cleanParts, "; "), true
+}
+
+func buildInheritedDirective(name string, defaultTokens []string, extraToken string, stripScriptKeywords bool) []string {
+	out := make([]string, 0, len(defaultTokens)+2)
+	out = append(out, name)
+	hasExtra := false
+	for _, tok := range defaultTokens {
+		lower := strings.ToLower(tok)
+		if lower == "'none'" {
+			continue
+		}
+		if stripScriptKeywords && isScriptOnlyCSPToken(lower) {
+			continue
+		}
+		if strings.EqualFold(tok, extraToken) {
+			hasExtra = true
+		}
+		out = append(out, tok)
+	}
+	if !hasExtra && extraToken != "" {
+		out = append(out, extraToken)
+	}
+	return out
+}
+
+func isScriptOnlyCSPToken(lower string) bool {
+	if lower == "'strict-dynamic'" || lower == "'unsafe-inline'" || lower == "'unsafe-eval'" || lower == "'wasm-unsafe-eval'" {
+		return true
+	}
+	return strings.HasPrefix(lower, "'nonce-") ||
+		strings.HasPrefix(lower, "'sha256-") ||
+		strings.HasPrefix(lower, "'sha384-") ||
+		strings.HasPrefix(lower, "'sha512-")
 }
 
 func cspTokensAllowSelf(sources []string) bool {
@@ -367,6 +577,49 @@ func cspTokensAllowSelf(sources []string) bool {
 		}
 	}
 	return false
+}
+
+func cspTokensHaveStrictDynamic(sources []string) bool {
+	for _, tok := range sources {
+		if strings.EqualFold(tok, "'strict-dynamic'") {
+			return true
+		}
+	}
+	return false
+}
+
+func extractCSPNonce(sources []string) string {
+	for _, tok := range sources {
+		if len(tok) > len("'nonce-'") && strings.HasPrefix(strings.ToLower(tok), "'nonce-") && strings.HasSuffix(tok, "'") {
+			val := tok[len("'nonce-") : len(tok)-1]
+			if isValidCSPNonceValue(val) {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func isValidCSPNonceValue(val string) bool {
+	if val == "" || len(val) > 128 {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '+' && c != '/' && c != '=' && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func generateCSPNonce() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return workspaceShellVersion
+	}
+	return base64.RawStdEncoding.EncodeToString(raw[:])
 }
 
 func addSelfToCSPDirective(tokens []string) ([]string, bool) {
@@ -383,5 +636,34 @@ func addSelfToCSPDirective(tokens []string) ([]string, bool) {
 		out = append(out, tok)
 	}
 	out = append(out, "'self'")
+	return out, true
+}
+
+func addNonceToCSPDirective(tokens []string, nonce string) ([]string, bool) {
+	wantTok := "'nonce-" + nonce + "'"
+	hasNonce := false
+	hasNone := false
+	for _, tok := range tokens[1:] {
+		if tok == wantTok {
+			hasNonce = true
+		}
+		if strings.EqualFold(tok, "'none'") {
+			hasNone = true
+		}
+	}
+	if hasNonce && !hasNone {
+		return tokens, false
+	}
+	out := make([]string, 0, len(tokens)+1)
+	out = append(out, tokens[0])
+	for _, tok := range tokens[1:] {
+		if strings.EqualFold(tok, "'none'") {
+			continue
+		}
+		out = append(out, tok)
+	}
+	if !hasNonce {
+		out = append(out, wantTok)
+	}
 	return out, true
 }

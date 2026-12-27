@@ -24,12 +24,17 @@ type LocalConfig struct {
 	NodeBin   string
 }
 
+type localProc struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
 // LocalProcessDriver runs standard `dsh --profile web` as a per-tenant isolated host child process
 // sharing the exact same RuntimeDriver contract as PodmanDriver and FirecrackerDriver.
 type LocalProcessDriver struct {
 	cfg   LocalConfig
 	mu    sync.Mutex
-	procs map[string]*exec.Cmd
+	procs map[string]*localProc
 	logs  map[string]*logRingBuffer
 }
 
@@ -40,7 +45,7 @@ func NewLocalProcessDriver(cfg LocalConfig) *LocalProcessDriver {
 	}
 	return &LocalProcessDriver{
 		cfg:   cfg,
-		procs: make(map[string]*exec.Cmd),
+		procs: make(map[string]*localProc),
 		logs:  make(map[string]*logRingBuffer),
 	}
 }
@@ -86,7 +91,7 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	cloudGuestLink := filepath.Join(profileScope, "dsh-cloud-guest")
 	cloudGuestSrc := filepath.Join(cloudRoot, "guest-plugin")
 	if target, err := os.Readlink(cloudGuestLink); err != nil || target != cloudGuestSrc {
-		_ = os.Remove(cloudGuestLink)
+		_ = os.RemoveAll(cloudGuestLink)
 		if err := os.Symlink(cloudGuestSrc, cloudGuestLink); err != nil {
 			_ = os.RemoveAll(secretDir)
 			return nil, fmt.Errorf("local: symlink cloud-guest: %w", err)
@@ -95,6 +100,7 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 
 	port, err := pickFreeLoopbackPort()
 	if err != nil {
+		_ = os.RemoveAll(secretDir)
 		return nil, fmt.Errorf("local: allocate loopback port: %w", err)
 	}
 
@@ -146,8 +152,9 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	}
 
 	runtimeID := fmt.Sprintf("local-%s-%d", spec.TenantID, cmd.Process.Pid)
+	lp := &localProc{cmd: cmd, done: make(chan struct{})}
 	d.mu.Lock()
-	d.procs[runtimeID] = cmd
+	d.procs[runtimeID] = lp
 	d.mu.Unlock()
 
 	go func() {
@@ -155,34 +162,47 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 		d.mu.Lock()
 		delete(d.procs, runtimeID)
 		d.mu.Unlock()
+		close(lp.done)
 	}()
 
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	return newTCPHandle(runtimeID, addr), nil
 }
 
-// Stop sends SIGTERM to the local tenant child process and escalates to SIGKILL after grace.
+// Stop sends SIGTERM to the local tenant child process and escalates to SIGKILL after grace,
+// awaiting process exit briefly after SIGKILL so quiesced operations do not race with teardown.
 func (d *LocalProcessDriver) Stop(_ context.Context, tenantID string, runtimeID string, grace time.Duration) error {
 	_ = os.RemoveAll(filepath.Join(d.cfg.DataDir, "runtime-secrets", tenantID, "secret"))
 	d.mu.Lock()
-	cmd, ok := d.procs[runtimeID]
+	lp, ok := d.procs[runtimeID]
 	d.mu.Unlock()
-	if !ok || cmd.Process == nil {
+	if !ok || lp.cmd.Process == nil {
 		return nil
 	}
-	pid := cmd.Process.Pid
+	pid := lp.cmd.Process.Pid
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
-	deadline := time.Now().Add(grace)
-	for time.Now().Before(deadline) {
-		d.mu.Lock()
-		_, stillRunning := d.procs[runtimeID]
-		d.mu.Unlock()
-		if !stillRunning {
+	if grace > 0 {
+		timer := time.NewTimer(grace)
+		select {
+		case <-lp.done:
+			timer.Stop()
 			return nil
+		case <-timer.C:
 		}
-		time.Sleep(50 * time.Millisecond)
+	} else {
+		select {
+		case <-lp.done:
+			return nil
+		default:
+		}
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	killTimer := time.NewTimer(2 * time.Second)
+	defer killTimer.Stop()
+	select {
+	case <-lp.done:
+	case <-killTimer.C:
+	}
 	return nil
 }
 

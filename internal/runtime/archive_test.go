@@ -958,3 +958,56 @@ func TestBuildNoProxyValue(t *testing.T) {
 		})
 	}
 }
+
+func TestArchiveRejectsFileDirPathCollisions(t *testing.T) {
+	cases := []struct {
+		name    string
+		entries []tarEntrySpec
+	}{
+		{
+			name: "file_then_nested_file",
+			entries: []tarEntrySpec{
+				{hdr: tar.Header{Name: "foo", Typeflag: tar.TypeReg}, body: []byte("file")},
+				{hdr: tar.Header{Name: "foo/bar", Typeflag: tar.TypeReg}, body: []byte("child")},
+			},
+		},
+		{
+			name: "dir_then_same_name_file",
+			entries: []tarEntrySpec{
+				{hdr: tar.Header{Name: "bar/", Typeflag: tar.TypeDir}},
+				{hdr: tar.Header{Name: "bar", Typeflag: tar.TypeReg}, body: []byte("file")},
+			},
+		},
+		{
+			name: "file_then_same_name_dir",
+			entries: []tarEntrySpec{
+				{hdr: tar.Header{Name: "a/b", Typeflag: tar.TypeReg}, body: []byte("file")},
+				{hdr: tar.Header{Name: "a/b/", Typeflag: tar.TypeDir}},
+			},
+		},
+		{
+			name: "implicit_parent_dir_then_file",
+			entries: []tarEntrySpec{
+				{hdr: tar.Header{Name: "a/b/c", Typeflag: tar.TypeReg}, body: []byte("leaf")},
+				{hdr: tar.Header{Name: "a/b", Typeflag: tar.TypeReg}, body: []byte("collision")},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := buildTarGz(t, tc.entries)
+			dst := t.TempDir()
+			err := ExtractTarGz(dst, bytes.NewReader(data), 1<<20)
+			if !errors.Is(err, ErrInvalidArchive) {
+				t.Fatalf("ExtractTarGz(%s) err = %v, want ErrInvalidArchive", tc.name, err)
+			}
+			if strings.Contains(err.Error(), dst) {
+				t.Fatalf("ExtractTarGz(%s) leaked host path %q in error %q", tc.name, dst, err.Error())
+			}
+			if _, err := ValidateAndBufferTarGz(bytes.NewReader(data), 1<<20); !errors.Is(err, ErrInvalidArchive) {
+				t.Fatalf("ValidateAndBufferTarGz(%s) err = %v, want ErrInvalidArchive", tc.name, err)
+			}
+		})
+	}
+}

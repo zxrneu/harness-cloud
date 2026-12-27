@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -97,12 +98,20 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Canonicalize strippedPath (resolving percent-decoded "." and ".." segments) before matching
+	// internal routes, passive background polls, shell injection eligibility, or forwarding upstream.
+	cleanPath := path.Clean("/" + strippedPath)
+	forwardPath := cleanPath
+	if forwardPath != "/" && strings.HasSuffix(strippedPath, "/") {
+		forwardPath += "/"
+	}
+
 	// WebSocket upgrades hijack the raw TCP connection and discard w.Header(), so never slide
 	// session expiry on WS handshakes (otherwise SQLite expires_at advances while the browser cookie does not).
 	// Passive background polls (e.g. experimental-inspector bootstrap retries from an idle tab)
 	// also skip session sliding so idle background tabs do not churn session state.
 	wsUpgrade := isWebSocketUpgrade(r)
-	passivePoll := !wsUpgrade && isPassiveBackgroundPoll(r, strippedPath)
+	passivePoll := !wsUpgrade && slash >= 0 && isPassiveBackgroundPoll(r, cleanPath)
 	var (
 		principal auth.Principal
 		err       error
@@ -147,8 +156,8 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Block external browser access to the internal orchestrator status probe route.
-	if strippedPath == orchestrator.GuestStatusPath {
+	// Block external browser access to internal orchestrator routes (including dot-segment traversal).
+	if cleanPath == orchestrator.GuestStatusPath || cleanPath == "/_dsh_cloud" || strings.HasPrefix(cleanPath, "/_dsh_cloud/") {
 		http.NotFound(w, r)
 		return
 	}
@@ -169,17 +178,20 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 		// Background browser tabs run automatic WebSocket reconnect loops and passive polling
 		// endpoints (such as experimental-inspector bootstrap retries) even after an instance is
 		// idle-reaped; never wake a stopped instance on those so scale-to-zero stays effective.
+		// HEAD probes on stopped instances also return 503 without triggering a cold start or body.
 		// Any HTML page navigation or interactive HTTP API call will wake the instance.
-		if wsUpgrade || passivePoll {
+		if wsUpgrade || passivePoll || r.Method == http.MethodHead {
 			w.Header().Set("Retry-After", "5")
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			http.Error(w, "instance stopped; reload or send an HTTP request to wake", http.StatusServiceUnavailable)
 			return
 		}
-		// Top-level HTML navigation gets an instant waking screen while boot starts asynchronously.
-		if (strippedPath == "/" || strippedPath == "/index.html") && wantsHTML(r) {
-			go func() {
-				_, _ = p.manager.EnsureRunning(context.Background(), tenantID)
-			}()
+		// Top-level HTML GET navigation gets an instant waking screen while boot starts asynchronously.
+		if r.Method == http.MethodGet && (cleanPath == "/" || cleanPath == "/index.html") && wantsHTML(r) {
+			p.manager.StartWakeAsync(tenantID)
 			serveWakingPage(w, tenantID)
 			return
 		}
@@ -195,10 +207,10 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if wsUpgrade {
-		p.proxyWebSocket(w, r, tenantID, strippedPath, inst)
+		p.proxyWebSocket(w, r, tenantID, forwardPath, inst)
 		return
 	}
-	p.proxyHTTP(w, r, tenantID, strippedPath, inst, !passivePoll)
+	p.proxyHTTP(w, r, tenantID, forwardPath, inst, !passivePoll)
 }
 
 func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, tenantID, strippedPath string, inst *orchestrator.ActiveInstance, touchTraffic bool) {

@@ -89,8 +89,10 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 
 	if maxRunning > 0 && len(m.active)+len(m.booting) >= maxRunning {
 		current := len(m.active) + len(m.booting)
+		capErr := fmt.Errorf("%w (%d/%d)", ErrMaxRunningInstancesReached, current, maxRunning)
+		m.lastError[tenantID] = capErr.Error()
 		m.mu.Unlock()
-		return nil, fmt.Errorf("%w (%d/%d)", ErrMaxRunningInstancesReached, current, maxRunning)
+		return nil, capErr
 	}
 
 	delete(m.lastError, tenantID)
@@ -122,20 +124,65 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 	return inst, nil
 }
 
+// StartWakeAsync synchronously prepares an asynchronous cold start for tenantID before the gateway
+// serves the waking page. Under m.mu it clears any stale lastError from a prior boot or immediately
+// records ErrMaxRunningInstancesReached if the node is already at capacity, then spawns EnsureRunning
+// in the background only when a wake is still needed.
+func (m *Manager) StartWakeAsync(tenantID string) {
+	if err := auth.ValidateTenantID(tenantID); err != nil {
+		return
+	}
+	maxRunning := m.config().MaxRunningInstances
+
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
+	if _, active := m.active[tenantID]; active {
+		m.mu.Unlock()
+		return
+	}
+	if _, booting := m.booting[tenantID]; booting {
+		m.mu.Unlock()
+		return
+	}
+	_, isQuiesced := m.quiesced[tenantID]
+	_, isStopping := m.stopping[tenantID]
+	if !isQuiesced && !isStopping && maxRunning > 0 && len(m.active)+len(m.booting) >= maxRunning {
+		current := len(m.active) + len(m.booting)
+		capErr := fmt.Errorf("%w (%d/%d)", ErrMaxRunningInstancesReached, current, maxRunning)
+		m.lastError[tenantID] = capErr.Error()
+		m.mu.Unlock()
+		return
+	}
+	delete(m.lastError, tenantID)
+	m.mu.Unlock()
+
+	go func() {
+		_, _ = m.EnsureRunning(context.Background(), tenantID)
+	}()
+}
+
 func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake time.Duration) (*ActiveInstance, error) {
 	cfg := m.config()
-	volumePath, err := m.driver.EnsureVolume(ctx, tenantID, cfg.DefaultDiskQuotaBytes)
+	diskQuota := cfg.DefaultDiskQuotaBytes
+	if existing, err := m.store.GetTenant(ctx, tenantID); err == nil {
+		diskQuota = existing.DiskQuotaBytes
+	}
+	volumePath, err := m.driver.EnsureVolume(ctx, tenantID, diskQuota)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := m.store.EnsureTenant(ctx, store.TenantRecord{
+	tenantRec, err := m.store.EnsureTenant(ctx, store.TenantRecord{
 		TenantID:       tenantID,
 		NodeID:         cfg.NodeID,
 		Driver:         m.driver.Name(),
 		VolumePath:     volumePath,
 		DiskQuotaBytes: cfg.DefaultDiskQuotaBytes,
 		LLMTokenQuota:  cfg.DefaultLLMTokenQuota,
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -191,7 +238,7 @@ func (m *Manager) bootInstance(ctx context.Context, tenantID string, minAwake ti
 		CPUMilli:          cfg.DefaultCPUMilli,
 		MemoryBytes:       cfg.DefaultMemoryBytes,
 		NodeMaxOldSpaceMB: runtime.ComputeNodeMaxOldSpaceMB(cfg.DefaultMemoryBytes, cfg.NodeMaxOldSpacePercent),
-		DiskQuotaBytes:    cfg.DefaultDiskQuotaBytes,
+		DiskQuotaBytes:    tenantRec.DiskQuotaBytes,
 	})
 	if err != nil {
 		return nil, err
@@ -301,6 +348,15 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, force bool,
 
 	m.mu.Lock()
 	if cur, still := m.active[tenantID]; !still || cur != inst {
+		if stopCh, isStopping := m.stopping[tenantID]; isStopping {
+			m.mu.Unlock()
+			select {
+			case <-stopCh:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		m.mu.Unlock()
 		return nil
 	}

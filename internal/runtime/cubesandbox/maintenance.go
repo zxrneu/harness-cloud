@@ -171,7 +171,7 @@ func (d *Driver) withMaintenanceSandbox(ctx context.Context, tenantID string, cr
 		if tplID == "" {
 			return TenantState{}, noop, errors.New("cubesandbox: template ID is required to initialize tenant volume")
 		}
-		st, err = d.ensureSandboxRunning(ctx, tenantID, tplID, nil)
+		st, err = d.ensureSandboxRunning(ctx, tenantID, tplID, d.defaultNetworkConfig())
 		if err != nil {
 			return TenantState{}, noop, err
 		}
@@ -181,19 +181,33 @@ func (d *Driver) withMaintenanceSandbox(ctx context.Context, tenantID string, cr
 			if !createIfMissing {
 				return TenantState{}, noop, nil
 			}
-			st, err = d.ensureSandboxRunning(ctx, tenantID, d.fallbackTemplateID(), nil)
+			tplID := d.fallbackTemplateID()
+			if tplID == "" {
+				tplID = strings.TrimSpace(st.TemplateID)
+			}
+			if tplID == "" {
+				return TenantState{}, noop, errors.New("cubesandbox: template ID is required to initialize tenant volume")
+			}
+			st, err = d.ensureSandboxRunning(ctx, tenantID, tplID, d.defaultNetworkConfig())
 			if err != nil {
 				return TenantState{}, noop, err
 			}
 		} else if getErr != nil {
 			return TenantState{}, noop, getErr
-		} else if strings.EqualFold(info.State, "paused") {
-			resumed, rErr := d.api.ResumeSandbox(ctx, st.SandboxID, d.timeoutSeconds())
-			if rErr != nil {
-				return TenantState{}, noop, fmt.Errorf("cubesandbox: resume for maintenance: %w", rErr)
+		} else {
+			prevDomain, prevToken := st.Domain, st.EnvdAccessToken
+			syncStateFromInfo(&st, info)
+			synced := st.Domain != prevDomain || st.EnvdAccessToken != prevToken
+			if strings.EqualFold(info.State, "paused") {
+				resumed, rErr := d.api.ResumeSandbox(ctx, st.SandboxID, d.timeoutSeconds())
+				if rErr != nil {
+					return TenantState{}, noop, fmt.Errorf("cubesandbox: resume for maintenance: %w", rErr)
+				}
+				syncStateFromInfo(&st, resumed)
+				_ = d.state.Save(st)
+			} else if synced {
+				_ = d.state.Save(st)
 			}
-			syncStateFromInfo(&st, resumed)
-			_ = d.state.Save(st)
 		}
 	}
 

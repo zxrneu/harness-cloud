@@ -191,6 +191,10 @@ func (d *PodmanDriver) prepareStartMounts(spec StartSpec) (podmanStartMounts, er
 		}
 	}
 
+	if d.uid() == 0 && strings.TrimSpace(spec.VolumePath) != "" {
+		d.chownTreeNoFollow(filepath.Join(spec.VolumePath, ".dsh"), guestContainerUID, guestContainerGID)
+	}
+
 	return podmanStartMounts{
 		secretDir:             secretDir,
 		volumeMountSrc:        volumeMountSrc,
@@ -586,6 +590,37 @@ func (d *PodmanDriver) chownPath(path string, uid, gid int) error {
 		return d.chown(path, uid, gid)
 	}
 	return os.Chown(path, uid, gid)
+}
+
+func (d *PodmanDriver) lchownPath(path string, uid, gid int) error {
+	if d.chown != nil {
+		return d.chown(path, uid, gid)
+	}
+	return os.Lchown(path, uid, gid)
+}
+
+// chownTreeNoFollow recursively adjusts ownership of root and every non-symlink file or directory
+// beneath it so unprivileged 1000:1000 containers can read imported $DSH_HOME files when dsh-cloud
+// itself runs as UID 0. Symlinks are never followed or chowned.
+func (d *PodmanDriver) chownTreeNoFollow(root string, uid, gid int) {
+	fi, err := os.Lstat(root)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	_ = d.lchownPath(root, uid, gid)
+	if !fi.IsDir() {
+		return
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		d.chownTreeNoFollow(filepath.Join(root, entry.Name()), uid, gid)
+	}
 }
 
 func containerNameForTenant(tenantID string) string {

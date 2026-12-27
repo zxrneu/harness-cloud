@@ -97,7 +97,7 @@ func (d *proxyTestDriver) Start(_ context.Context, spec runtime.StartSpec) (*run
 		RuntimeID:    "rt-" + spec.TenantID,
 		Endpoint:     srv.URL,
 		UpstreamHost: d.upstreamHost,
-		Transport: srv.Client().Transport,
+		Transport:    srv.Client().Transport,
 		DialRaw: func(ctx context.Context) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 		},
@@ -719,5 +719,122 @@ func TestPassiveBackgroundPollsDoNotWakeOrTouchTraffic(t *testing.T) {
 	mgr.ReapIdleOnce(context.Background())
 	if _, stillRunning := mgr.GetRunning("alice"); stillRunning {
 		t.Fatal("expected idle instance to be reaped despite passive background polls")
+	}
+}
+
+func TestGatewayBlocksEncodedDotSegmentInternalRoutes(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	cfg.BootTimeout = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	drv := &proxyTestDriver{dataDir: dir}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	defer mgr.Shutdown(context.Background())
+
+	if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
+	aliceTok, _, _ := authenticator.IssueSessionToken("alice", "alice")
+	proxy := NewProxy(authenticator, mgr, true, 5*time.Second)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/u/", proxy.ServeTenant)
+
+	blocked := []string{
+		"/u/alice/_dsh_cloud/status",
+		"/u/alice/%2e/_dsh_cloud/status",
+		"/u/alice/foo/%2e%2e/_dsh_cloud/status",
+		"/u/alice/%2e/_dsh_cloud/internal",
+		"/u/alice/_dsh_cloud/status/",
+	}
+	for _, rawPath := range blocked {
+		req := httptest.NewRequest(http.MethodGet, rawPath, nil)
+		req.Host = "cloud.example.com"
+		req.Header.Set("Authorization", "Bearer "+aliceTok)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: expected 404, got %d body=%q", rawPath, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestGatewayHeadDoesNotWakeAndCapacityCapRecordsLastError(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	cfg.BootTimeout = 5 * time.Second
+	cfg.MaxRunningInstances = 1
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	drv := &proxyTestDriver{dataDir: dir}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	defer mgr.Shutdown(context.Background())
+
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
+	aliceTok, _, _ := authenticator.IssueSessionToken("alice", "alice")
+	bobTok, _, _ := authenticator.IssueSessionToken("bob", "bob")
+	proxy := NewProxy(authenticator, mgr, true, 5*time.Second)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/u/", proxy.ServeTenant)
+
+	// 1. HEAD /u/alice/ while stopped must NOT wake alice and must write empty body.
+	reqHead := httptest.NewRequest(http.MethodHead, "/u/alice/", nil)
+	reqHead.Host = "cloud.example.com"
+	reqHead.Header.Set("Accept", "text/html")
+	reqHead.Header.Set("Authorization", "Bearer "+aliceTok)
+	recHead := httptest.NewRecorder()
+	mux.ServeHTTP(recHead, reqHead)
+	if recHead.Code != http.StatusServiceUnavailable {
+		t.Fatalf("HEAD /u/alice/ stopped: got %d, want 503", recHead.Code)
+	}
+	if recHead.Body.Len() != 0 {
+		t.Fatalf("HEAD /u/alice/ must not write response body, got %d bytes", recHead.Body.Len())
+	}
+	if _, running := mgr.GetRunning("alice"); running {
+		t.Fatal("HEAD /u/alice/ must not wake stopped instance")
+	}
+
+	// 2. Fill MaxRunningInstances=1 with alice, then GET /u/bob/ (HTML waking page).
+	if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+		t.Fatalf("EnsureRunning alice: %v", err)
+	}
+	reqBob := httptest.NewRequest(http.MethodGet, "/u/bob/", nil)
+	reqBob.Host = "cloud.example.com"
+	reqBob.Header.Set("Accept", "text/html")
+	reqBob.Header.Set("Authorization", "Bearer "+bobTok)
+	recBob := httptest.NewRecorder()
+	mux.ServeHTTP(recBob, reqBob)
+	if recBob.Code != http.StatusOK {
+		t.Fatalf("GET /u/bob/ waking page: got %d, want 200", recBob.Code)
+	}
+	// Status must synchronously expose the capacity error on the very first poll (no infinite spinner).
+	status, err := mgr.Status(context.Background(), "bob")
+	if err != nil {
+		t.Fatalf("mgr.Status(bob): %v", err)
+	}
+	if !strings.Contains(status.LastError, "maximum running instances") {
+		t.Fatalf("expected bob LastError to mention capacity limit, got %q", status.LastError)
 	}
 }

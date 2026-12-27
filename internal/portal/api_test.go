@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
@@ -927,16 +928,24 @@ type fakeHomeArchiverDriver struct {
 	noopDriver
 	exportCalls int
 	exportData  []byte
+	exportErr   error
+	importErr   error
 	lastImport  []byte
 }
 
 func (d *fakeHomeArchiverDriver) ExportDshHome(_ context.Context, _ string, dst io.Writer) error {
 	d.exportCalls++
+	if d.exportErr != nil {
+		return d.exportErr
+	}
 	_, err := dst.Write(d.exportData)
 	return err
 }
 
 func (d *fakeHomeArchiverDriver) ImportDshHome(_ context.Context, _ string, src io.Reader, maxUncompressedBytes int64) error {
+	if d.importErr != nil {
+		return d.importErr
+	}
 	buf, err := runtime.ValidateAndBufferTarGz(src, maxUncompressedBytes)
 	if err != nil {
 		return err
@@ -1038,5 +1047,96 @@ func TestPortalHomeArchiverExportImportDispatch(t *testing.T) {
 	oversizedTarGz := makeTestTarGz(t, "blob.bin", incompressible)
 	if rec := do(http.MethodPost, "/cloud-api/v1/me/dsh-home/import", bytes.NewReader(oversizedTarGz)); rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized import: got %d body=%s, want 413", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPortalImportCollisionsDanglingSymlinkAndSanitized500(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "", st)
+	drv := &noopDriver{dataDir: dir}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
+	tok, _, err := authenticator.IssueSessionToken("alice", "alice")
+	if err != nil {
+		t.Fatalf("IssueSessionToken: %v", err)
+	}
+	mux := http.NewServeMux()
+	NewHandler(authenticator, mgr, 1<<20).Register(mux)
+
+	doImport := func(body []byte) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/me/dsh-home/import", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Archive with file/dir path collision returns 400 Bad Request without leaking host dir.
+	var collBuf bytes.Buffer
+	gzw := gzip.NewWriter(&collBuf)
+	tw := tar.NewWriter(gzw)
+	_ = tw.WriteHeader(&tar.Header{Name: "foo", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte("x"))
+	_ = tw.WriteHeader(&tar.Header{Name: "foo/bar", Mode: 0o600, Size: 1, Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte("y"))
+	_ = tw.Close()
+	_ = gzw.Close()
+
+	recColl := doImport(collBuf.Bytes())
+	if recColl.Code != http.StatusBadRequest {
+		t.Fatalf("collision import: got %d body=%q, want 400", recColl.Code, recColl.Body.String())
+	}
+	if strings.Contains(recColl.Body.String(), dir) {
+		t.Fatalf("collision import leaked host path %q in %q", dir, recColl.Body.String())
+	}
+
+	// 2. Dangling .dsh symlink in tenant volume must be backed up via os.Lstat and replaced cleanly.
+	volPath, err := drv.EnsureVolume(context.Background(), "alice", 0)
+	if err != nil {
+		t.Fatalf("EnsureVolume: %v", err)
+	}
+	liveDsh := filepath.Join(volPath, ".dsh")
+	_ = os.RemoveAll(liveDsh)
+	if err := os.Symlink("/nonexistent/dangling/target", liveDsh); err != nil {
+		t.Fatalf("create dangling symlink: %v", err)
+	}
+	validTarGz := makeTestTarGz(t, "settings.yml", []byte("ok: true\n"))
+	recDangling := doImport(validTarGz)
+	if recDangling.Code != http.StatusOK {
+		t.Fatalf("import over dangling .dsh symlink: got %d body=%q, want 200", recDangling.Code, recDangling.Body.String())
+	}
+	fi, err := os.Lstat(liveDsh)
+	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected real .dsh directory after import, got fi=%v err=%v", fi, err)
+	}
+
+	// 3. Unexpected 500 error during import must NOT echo host filesystem paths to the client.
+	badVolDriver := &fakeHomeArchiverDriver{
+		noopDriver: noopDriver{dataDir: dir},
+		importErr:  errors.New("open " + dir + "/secret/host/path: permission denied"),
+	}
+	mgr2 := orchestrator.NewManager(cfg, st, badVolDriver, llm, nil)
+	mux2 := http.NewServeMux()
+	NewHandler(authenticator, mgr2, 1<<20).Register(mux2)
+	rec500 := httptest.NewRecorder()
+	req500 := httptest.NewRequest(http.MethodPost, "/cloud-api/v1/me/dsh-home/import", bytes.NewReader(validTarGz))
+	req500.Header.Set("Authorization", "Bearer "+tok)
+	mux2.ServeHTTP(rec500, req500)
+	if rec500.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on unexpected import error, got %d", rec500.Code)
+	}
+	if strings.Contains(rec500.Body.String(), dir) {
+		t.Fatalf("500 import response leaked host path %q in %q", dir, rec500.Body.String())
 	}
 }

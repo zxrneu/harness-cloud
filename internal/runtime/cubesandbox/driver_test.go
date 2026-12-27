@@ -680,3 +680,166 @@ func TestCubeSandboxDriverHelpers(t *testing.T) {
 		}
 	})
 }
+
+func TestMaintenanceSandboxEnforcesNetworkPolicyTemplateFallbackAndStateSync(t *testing.T) {
+	cluster := newFakeCubeCluster()
+	apiSrv := httptest.NewServer(cluster.apiHandler())
+	defer apiSrv.Close()
+	proxySrv := httptest.NewServer(cluster.proxyHandler())
+	defer proxySrv.Close()
+
+	drv, err := NewDriver(Config{
+		APIURL:            apiSrv.URL,
+		ProxyURL:          proxySrv.URL,
+		TemplateID:        "dsh-tpl-v1",
+		Domain:            "cube.app",
+		Timeout:           10 * time.Minute,
+		DataDir:           t.TempDir(),
+		NodeID:            "node-net-1",
+		LLMProxyBaseURL:   "http://10.20.30.40:18091/internal/llm",
+		OutboundHTTPProxy: "http://10.20.30.50:3128",
+	})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+
+	// Build a minimal valid tar.gz archive for ImportDshHome.
+	var tarBuf bytes.Buffer
+	gzw := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gzw)
+	body := []byte("hello: world\n")
+	_ = tw.WriteHeader(&tar.Header{Name: "config.yml", Mode: 0o600, Size: int64(len(body))})
+	_, _ = tw.Write(body)
+	_ = tw.Close()
+	_ = gzw.Close()
+
+	// 1. Fresh tenant ImportDshHome MUST pass full RFC1918/IMDS DenyOut + AllowOut to CreateSandbox.
+	if err := drv.ImportDshHome(context.Background(), "alice", bytes.NewReader(tarBuf.Bytes()), 1<<20); err != nil {
+		t.Fatalf("ImportDshHome fresh tenant: %v", err)
+	}
+	cluster.mu.Lock()
+	createNet := cluster.lastCreate.Network
+	cluster.mu.Unlock()
+	if createNet == nil {
+		t.Fatal("expected non-nil Network on maintenance-created sandbox")
+	}
+	for _, wantDeny := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"} {
+		if !containsString(createNet.DenyOut, wantDeny) {
+			t.Fatalf("missing DenyOut %q in %+v", wantDeny, createNet.DenyOut)
+		}
+	}
+	for _, wantAllow := range []string{"10.20.30.40/32", "10.20.30.50/32"} {
+		if !containsString(createNet.AllowOut, wantAllow) {
+			t.Fatalf("missing AllowOut %q in %+v", wantAllow, createNet.AllowOut)
+		}
+	}
+
+	// 2. Hot-update network policy + clear default template ID + externally delete sandbox:
+	//    404 recreation must fall back to st.TemplateID and apply the updated network policy.
+	drv.SetDefaultTemplateID("")
+	drv.SetNetworkPolicy("http://10.99.0.1:18091/internal/llm", "")
+	cluster.mu.Lock()
+	for id := range cluster.sandboxes {
+		delete(cluster.sandboxes, id)
+	}
+	cluster.mu.Unlock()
+
+	if err := drv.ImportDshHome(context.Background(), "alice", bytes.NewReader(tarBuf.Bytes()), 1<<20); err != nil {
+		t.Fatalf("ImportDshHome after 404 with st.TemplateID fallback: %v", err)
+	}
+	cluster.mu.Lock()
+	recreateReq := cluster.lastCreate
+	cluster.mu.Unlock()
+	if recreateReq.TemplateID != "dsh-tpl-v1" {
+		t.Fatalf("expected 404 recreation to fall back to st.TemplateID=dsh-tpl-v1, got %q", recreateReq.TemplateID)
+	}
+	if recreateReq.Network == nil || !containsString(recreateReq.Network.AllowOut, "10.99.0.1/32") || !containsString(recreateReq.Network.DenyOut, "169.254.0.0/16") {
+		t.Fatalf("unexpected recreated network config: %+v", recreateReq.Network)
+	}
+
+	// 3. When both fallbackTemplateID and st.TemplateID are empty on 404, return clear validation error.
+	if err := drv.state.Save(TenantState{TenantID: "empty-tpl", SandboxID: "sb-gone"}); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	if err := drv.ImportDshHome(context.Background(), "empty-tpl", bytes.NewReader(tarBuf.Bytes()), 1<<20); err == nil || !strings.Contains(err.Error(), "template ID is required") {
+		t.Fatalf("expected template ID required error, got %v", err)
+	}
+
+	// 4. When sandbox is already "running" with empty local EnvdAccessToken, withMaintenanceSandbox
+	//    must sync EnvdAccessToken/Domain from GetSandbox and persist it.
+	cluster.mu.Lock()
+	var aliceSB *fakeSandbox
+	for _, sb := range cluster.sandboxes {
+		aliceSB = sb
+	}
+	aliceSB.info.State = "running"
+	aliceSB.info.Domain = "synced.cube.app"
+	aliceSB.info.EnvdAccessToken = "tok-synced-running"
+	sbID := aliceSB.info.SandboxID
+	cluster.mu.Unlock()
+
+	if err := drv.state.Save(TenantState{TenantID: "alice", SandboxID: sbID, TemplateID: "dsh-tpl-v1"}); err != nil {
+		t.Fatalf("state.Save partial: %v", err)
+	}
+	st, cleanup, err := drv.withMaintenanceSandbox(context.Background(), "alice", false)
+	if err != nil {
+		t.Fatalf("withMaintenanceSandbox running sync: %v", err)
+	}
+	cleanup()
+	if st.Domain != "synced.cube.app" || st.EnvdAccessToken != "tok-synced-running" {
+		t.Fatalf("expected synced state from running sandbox, got %+v", st)
+	}
+	persisted, ok, err := drv.state.Get("alice")
+	if err != nil || !ok || persisted.EnvdAccessToken != "tok-synced-running" || persisted.Domain != "synced.cube.app" {
+		t.Fatalf("expected persisted synced state, got ok=%v st=%+v err=%v", ok, persisted, err)
+	}
+}
+
+func TestEnvdWaitReadyReusesKeepAliveAcrossPolls(t *testing.T) {
+	var attempts int
+	remoteAddrs := make(map[string]int)
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		cur := attempts
+		remoteAddrs[r.RemoteAddr]++
+		mu.Unlock()
+		if cur == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("booting"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	envd, err := NewEnvdClient(srv.URL, "cube.app", nil)
+	if err != nil {
+		t.Fatalf("NewEnvdClient: %v", err)
+	}
+	if err := envd.WaitReady(context.Background(), "sb-ka", "cube.app", "tok"); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+	mu.Lock()
+	gotAttempts := attempts
+	uniqueConns := len(remoteAddrs)
+	mu.Unlock()
+	if gotAttempts != 2 {
+		t.Fatalf("expected 2 poll attempts, got %d", gotAttempts)
+	}
+	if uniqueConns != 1 {
+		t.Fatalf("expected HTTP keep-alive connection reuse across WaitReady polls, saw %d distinct client sockets", uniqueConns)
+	}
+}
+
+func containsString(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}

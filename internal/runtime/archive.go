@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -83,6 +84,8 @@ func WalkTarGz(src io.Reader, maxUncompressedBytes int64, onEntry func(cleanRel 
 	tr := tar.NewReader(gz)
 	var totalBytes int64
 	entryCount := 0
+	seenFiles := make(map[string]struct{})
+	seenDirs := make(map[string]struct{})
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -112,7 +115,21 @@ func WalkTarGz(src io.Reader, maxUncompressedBytes int64, onEntry func(cleanRel 
 		if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("%w: illegal path %q", ErrInvalidArchive, hdr.Name)
 		}
+
+		// Reject conflicting file/directory entry paths (e.g. file "foo" followed by "foo/bar",
+		// or dir "bar" followed by regular file "bar") cleanly as ErrInvalidArchive.
+		slashClean := filepath.ToSlash(clean)
+		for parent := path.Dir(slashClean); parent != "." && parent != "/" && parent != ""; parent = path.Dir(parent) {
+			if _, isFile := seenFiles[parent]; isFile {
+				return fmt.Errorf("%w: conflicting entry path %q", ErrInvalidArchive, slashClean)
+			}
+			seenDirs[parent] = struct{}{}
+		}
 		if hdr.Typeflag == tar.TypeDir {
+			if _, isFile := seenFiles[slashClean]; isFile {
+				return fmt.Errorf("%w: conflicting entry path %q", ErrInvalidArchive, slashClean)
+			}
+			seenDirs[slashClean] = struct{}{}
 			if onEntry != nil {
 				if err := onEntry(clean, hdr, bytes.NewReader(nil)); err != nil {
 					return err
@@ -120,6 +137,10 @@ func WalkTarGz(src io.Reader, maxUncompressedBytes int64, onEntry func(cleanRel 
 			}
 			continue
 		}
+		if _, isDir := seenDirs[slashClean]; isDir {
+			return fmt.Errorf("%w: conflicting entry path %q", ErrInvalidArchive, slashClean)
+		}
+		seenFiles[slashClean] = struct{}{}
 		remaining := maxUncompressedBytes - totalBytes
 		if hdr.Size < 0 || hdr.Size > remaining {
 			return fmt.Errorf("%w: uncompressed size exceeds limit", ErrInvalidArchive)

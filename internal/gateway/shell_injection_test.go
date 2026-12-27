@@ -427,4 +427,199 @@ func TestServeWakingPageEmbeddedHTML(t *testing.T) {
 	}
 }
 
+func TestInjectBeforeClosingTagUnicodeCaseFoldSafety(t *testing.T) {
+	snippet := []byte(`<script id="dsh-cloud-shell-script" src="/cloud-assets/workspace-shell.js" defer></script>`)
+	cases := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{
+			name: "expanding_latin_capital_A_stroke_no_panic",
+			doc:  "<html><body>" + strings.Repeat("Ⱥ", 15) + "</body></html>",
+			want: "<html><body>" + strings.Repeat("Ⱥ", 15) + string(snippet) + "\n</body></html>",
+		},
+		{
+			name: "expanding_turkish_dotted_I_no_panic",
+			doc:  "<html><body>" + strings.Repeat("İ", 15) + "</body></html>",
+			want: "<html><body>" + strings.Repeat("İ", 15) + string(snippet) + "\n</body></html>",
+		},
+		{
+			name: "shrinking_kelvin_sign_no_corruption",
+			doc:  "<html><body>KKhello</body></html>",
+			want: "<html><body>KKhello" + string(snippet) + "\n</body></html>",
+		},
+		{
+			name: "uppercase_closing_body_with_unicode",
+			doc:  "<HTML><BODY>İstanbul 300K</BODY></HTML>",
+			want: "<HTML><BODY>İstanbul 300K" + string(snippet) + "\n</BODY></HTML>",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := string(injectBeforeClosingTag([]byte(tc.doc), snippet))
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
 
+func TestRewindReaderAndOversizedGzipHTML(t *testing.T) {
+	// 1. rewindReader stops recording and releases its buffer once stopRecording is called.
+	src := bytes.NewReader([]byte("header-payload-body-data"))
+	rr := &rewindReader{r: src, recording: true}
+	head := make([]byte, 6)
+	if _, err := io.ReadFull(rr, head); err != nil {
+		t.Fatalf("ReadFull head: %v", err)
+	}
+	if rr.buf.String() != "header" {
+		t.Fatalf("expected recorded header, got %q", rr.buf.String())
+	}
+	rr.stopRecording()
+	if rr.buf.Len() != 0 {
+		t.Fatalf("expected buffer cleared after stopRecording, got %d bytes", rr.buf.Len())
+	}
+	rest, err := io.ReadAll(rr)
+	if err != nil {
+		t.Fatalf("ReadAll rest: %v", err)
+	}
+	if string(rest) != "-payload-body-data" || rr.buf.Len() != 0 {
+		t.Fatalf("unexpected rest=%q bufLen=%d", string(rest), rr.buf.Len())
+	}
+
+	// 2. Oversized gzipped HTML passes through intact without shell injection.
+	largeHTML := "<html><body>" + strings.Repeat("A", maxHTMLInjectBytes+1024) + "</body></html>"
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	_, _ = gzw.Write([]byte(largeHTML))
+	_ = gzw.Close()
+
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":     []string{"text/html; charset=utf-8"},
+			"Content-Encoding": []string{"gzip"},
+		},
+		Body: io.NopCloser(bytes.NewReader(gzBuf.Bytes())),
+	}
+	if err := maybeInjectWorkspaceShell(resp, "alice"); err != nil {
+		t.Fatalf("maybeInjectWorkspaceShell oversized gzip: %v", err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("ReadAll oversized gzip: %v", err)
+	}
+	_ = resp.Body.Close()
+	if string(got) != largeHTML {
+		t.Fatalf("oversized gzipped HTML mismatch: got len=%d want len=%d", len(got), len(largeHTML))
+	}
+	if strings.Contains(string(got), workspaceShellScriptID) {
+		t.Fatal("oversized gzipped HTML must not be injected")
+	}
+}
+
+func TestRelaxCSPMultiPolicyInheritanceConnectSrcAndStrictDynamic(t *testing.T) {
+	t.Run("comma_separated_multi_policy", func(t *testing.T) {
+		h := http.Header{
+			"Content-Security-Policy": []string{"default-src 'none', script-src 'none'"},
+		}
+		nonce := relaxCSPForSameOriginScript(h)
+		if nonce != "" {
+			t.Fatalf("expected empty nonce without strict-dynamic, got %q", nonce)
+		}
+		got := h.Get("Content-Security-Policy")
+		policies := strings.Split(got, ",")
+		if len(policies) != 2 {
+			t.Fatalf("expected 2 comma-separated policies, got %q", got)
+		}
+		if !strings.Contains(policies[0], "script-src 'self'") || !strings.Contains(policies[0], "connect-src 'self'") {
+			t.Fatalf("first policy not properly relaxed: %q", policies[0])
+		}
+		if strings.Contains(policies[1], "'none'") || !strings.Contains(policies[1], "script-src 'self'") {
+			t.Fatalf("second policy not properly relaxed: %q", policies[1])
+		}
+	})
+
+	t.Run("default_src_preserves_origins_for_script_and_connect", func(t *testing.T) {
+		h := http.Header{
+			"Content-Security-Policy": []string{"default-src https://cdn.example.com"},
+		}
+		relaxCSPForSameOriginScript(h)
+		got := h.Get("Content-Security-Policy")
+		if !strings.Contains(got, "script-src https://cdn.example.com 'self'") {
+			t.Fatalf("expected script-src to inherit https://cdn.example.com, got %q", got)
+		}
+		if !strings.Contains(got, "connect-src https://cdn.example.com 'self'") {
+			t.Fatalf("expected connect-src to inherit https://cdn.example.com, got %q", got)
+		}
+	})
+
+	t.Run("default_src_none_relaxes_connect_src", func(t *testing.T) {
+		h := http.Header{
+			"Content-Security-Policy": []string{"default-src 'none'; script-src 'none'; style-src 'none'"},
+		}
+		relaxCSPForSameOriginScript(h)
+		got := h.Get("Content-Security-Policy")
+		if !strings.Contains(got, "script-src 'self'") || !strings.Contains(got, "connect-src 'self'") {
+			t.Fatalf("expected script-src 'self' and connect-src 'self', got %q", got)
+		}
+	})
+
+	t.Run("strict_dynamic_reuses_existing_nonce_on_script_tag", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Content-Type":            []string{"text/html; charset=utf-8"},
+				"Content-Security-Policy": []string{"default-src 'self'; script-src 'nonce-testnonce123' 'strict-dynamic'"},
+			},
+			Body: io.NopCloser(strings.NewReader("<html><body><p>App</p></body></html>")),
+		}
+		if err := maybeInjectWorkspaceShell(resp, "alice"); err != nil {
+			t.Fatalf("maybeInjectWorkspaceShell: %v", err)
+		}
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		body := string(bodyBytes)
+		if !strings.Contains(body, `nonce="testnonce123"`) {
+			t.Fatalf("expected injected script tag to carry nonce=\"testnonce123\", got: %s", body)
+		}
+		csp := resp.Header.Get("Content-Security-Policy")
+		if strings.Contains(csp, "script-src 'nonce-testnonce123' 'strict-dynamic' 'self'") {
+			t.Fatalf("strict-dynamic directive should not append futile 'self': %q", csp)
+		}
+	})
+
+	t.Run("strict_dynamic_without_nonce_generates_and_injects_nonce", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Content-Type":            []string{"text/html; charset=utf-8"},
+				"Content-Security-Policy": []string{"default-src 'none'; script-src 'strict-dynamic'"},
+			},
+			Body: io.NopCloser(strings.NewReader("<html><body><p>App</p></body></html>")),
+		}
+		if err := maybeInjectWorkspaceShell(resp, "alice"); err != nil {
+			t.Fatalf("maybeInjectWorkspaceShell: %v", err)
+		}
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		body := string(bodyBytes)
+		csp := resp.Header.Get("Content-Security-Policy")
+		if !strings.Contains(csp, "connect-src 'self'") {
+			t.Fatalf("expected connect-src 'self' under default-src 'none', got %q", csp)
+		}
+		marker := `'nonce-`
+		idx := strings.Index(csp, marker)
+		if idx < 0 {
+			t.Fatalf("expected generated nonce in CSP, got %q", csp)
+		}
+		rest := csp[idx+len(marker):]
+		end := strings.IndexByte(rest, '\'')
+		if end <= 0 {
+			t.Fatalf("malformed nonce token in CSP %q", csp)
+		}
+		genNonce := rest[:end]
+		if !strings.Contains(body, `nonce="`+genNonce+`"`) {
+			t.Fatalf("expected injected script tag to carry generated nonce %q, got: %s", genNonce, body)
+		}
+	})
+}

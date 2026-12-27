@@ -23,22 +23,27 @@ import (
 )
 
 type fakeDriver struct {
-	dataDir     string
-	mu          sync.Mutex
-	startCount  atomic.Int32
-	stopCount   atomic.Int32
-	activeTasks atomic.Bool
-	nextSched   atomic.Value // string
-	failStart   atomic.Bool
-	onStart     func()
-	onProbe     func()
-	onStop      func()
-	servers     map[string]*httptest.Server
+	dataDir         string
+	mu              sync.Mutex
+	startCount      atomic.Int32
+	stopCount       atomic.Int32
+	activeTasks     atomic.Bool
+	nextSched       atomic.Value // string
+	failStart       atomic.Bool
+	onStart         func()
+	onProbe         func()
+	onStop          func()
+	servers         map[string]*httptest.Server
+	lastVolumeQuota int64
+	lastStartSpec   runtime.StartSpec
 }
 
 func (d *fakeDriver) Name() string { return "fake" }
 
-func (d *fakeDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
+func (d *fakeDriver) EnsureVolume(_ context.Context, tenantID string, quotaBytes int64) (string, error) {
+	d.mu.Lock()
+	d.lastVolumeQuota = quotaBytes
+	d.mu.Unlock()
 	dir := filepath.Join(d.dataDir, "tenants", tenantID, "home")
 	if err := os.MkdirAll(filepath.Join(dir, ".dsh"), 0o700); err != nil {
 		return "", err
@@ -48,6 +53,9 @@ func (d *fakeDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (
 
 func (d *fakeDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.InstanceHandle, error) {
 	d.startCount.Add(1)
+	d.mu.Lock()
+	d.lastStartSpec = spec
+	d.mu.Unlock()
 	if d.onStart != nil {
 		d.onStart()
 	}
@@ -978,5 +986,184 @@ func TestEvictIfUnhealthy(t *testing.T) {
 	}
 	if got := drv.stopCount.Load(); got != 1 {
 		t.Fatalf("expected stopCount to stay 1, got %d", got)
+	}
+}
+
+func TestStopInstanceWaitsForConcurrentInFlightStopAfterProbe(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.BootTimeout = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "dsh-cloud.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	proxy, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+
+	// Synchronize two StopInstance calls so BOTH pass probeGuest before either enters driver.Stop.
+	probeBarrier := make(chan struct{})
+	var probeHits atomic.Int32
+	stopEntered := make(chan struct{})
+	stopRelease := make(chan struct{})
+	var stopFinished atomic.Bool
+
+	drv := &fakeDriver{
+		dataDir: dir,
+		onProbe: func() {
+			// Skip the initial boot readiness probe (hit #1); synchronize hits #2 and #3.
+			hit := probeHits.Add(1)
+			if hit == 2 {
+				<-probeBarrier
+			} else if hit == 3 {
+				close(probeBarrier)
+			}
+		},
+		onStop: func() {
+			close(stopEntered)
+			<-stopRelease
+			stopFinished.Store(true)
+		},
+	}
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	defer mgr.Shutdown(context.Background())
+
+	if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+
+	errCh := make(chan error, 2)
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
+	go func() {
+		errCh <- mgr.StopInstance(context.Background(), "alice", true)
+		close(done1)
+	}()
+	go func() {
+		errCh <- mgr.StopInstance(context.Background(), "alice", true)
+		close(done2)
+	}()
+
+	// Wait until the winner enters driver.Stop.
+	select {
+	case <-stopEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for driver.Stop to begin")
+	}
+
+	// Neither StopInstance caller may return while driver.Stop is still running!
+	select {
+	case <-done1:
+		t.Fatal("first StopInstance returned before driver.Stop completed")
+	case <-done2:
+		t.Fatal("second StopInstance returned before driver.Stop completed")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(stopRelease)
+	<-done1
+	<-done2
+	if !stopFinished.Load() {
+		t.Fatal("expected driver.Stop to finish before callers returned")
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("StopInstance err: %v", err)
+		}
+	}
+}
+
+func TestMaxRunningInstancesRecordsLastErrorAndStartWakeAsyncClearsStale(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.BootTimeout = 5 * time.Second
+	cfg.MaxRunningInstances = 1
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "dsh-cloud.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	proxy, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	drv := &fakeDriver{dataDir: dir}
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	defer mgr.Shutdown(context.Background())
+
+	if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+		t.Fatalf("EnsureRunning alice: %v", err)
+	}
+	if _, err := mgr.EnsureRunning(context.Background(), "bob"); !errors.Is(err, ErrMaxRunningInstancesReached) {
+		t.Fatalf("expected ErrMaxRunningInstancesReached for bob, got %v", err)
+	}
+	stBob, err := mgr.Status(context.Background(), "bob")
+	if err != nil {
+		t.Fatalf("Status bob: %v", err)
+	}
+	if !strings.Contains(stBob.LastError, "maximum running instances") {
+		t.Fatalf("expected bob LastError to record capacity limit, got %q", stBob.LastError)
+	}
+
+	// Free slot by raising cap and verify StartWakeAsync clears stale LastError synchronously.
+	cfg.MaxRunningInstances = 2
+	mgr.UpdateConfig(cfg)
+	startGate := make(chan struct{})
+	drv.onStart = func() { <-startGate }
+
+	mgr.StartWakeAsync("bob")
+	stAfterWake, err := mgr.Status(context.Background(), "bob")
+	if err != nil {
+		t.Fatalf("Status bob after StartWakeAsync: %v", err)
+	}
+	if stAfterWake.LastError != "" {
+		t.Fatalf("expected StartWakeAsync to clear stale LastError synchronously, got %q", stAfterWake.LastError)
+	}
+	close(startGate)
+	if _, err := mgr.EnsureRunning(context.Background(), "bob"); err != nil {
+		t.Fatalf("EnsureRunning bob after slot opened: %v", err)
+	}
+}
+
+func TestBootInstanceHonorsPersistedPerTenantDiskQuota(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.BootTimeout = 5 * time.Second
+	cfg.DefaultDiskQuotaBytes = 20 << 30
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "dsh-cloud.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	proxy, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	drv := &fakeDriver{dataDir: dir}
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	defer mgr.Shutdown(context.Background())
+
+	const customQuota = int64(5 << 30)
+	quotaVal := customQuota
+	if _, err := mgr.ProvisionTenant(context.Background(), "custom-disk", nil, &quotaVal, false); err != nil {
+		t.Fatalf("ProvisionTenant: %v", err)
+	}
+	if _, err := mgr.EnsureRunning(context.Background(), "custom-disk"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	drv.mu.Lock()
+	volQuota := drv.lastVolumeQuota
+	startQuota := drv.lastStartSpec.DiskQuotaBytes
+	drv.mu.Unlock()
+	if volQuota != customQuota {
+		t.Fatalf("EnsureVolume received diskQuota=%d, want %d", volQuota, customQuota)
+	}
+	if startQuota != customQuota {
+		t.Fatalf("Start received DiskQuotaBytes=%d, want %d", startQuota, customQuota)
 	}
 }

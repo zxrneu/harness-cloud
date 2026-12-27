@@ -130,15 +130,16 @@ func (e *EnvdClient) WaitReady(ctx context.Context, sandboxID, domain, token str
 			req.Header.Set("X-Access-Token", token)
 		}
 		resp, err := client.Do(req)
-		cancel()
 		if err == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
+			cancel()
 			if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
 				return nil
 			}
 			lastErr = fmt.Errorf("envd /health returned HTTP %d", resp.StatusCode)
 		} else {
+			cancel()
 			lastErr = err
 		}
 

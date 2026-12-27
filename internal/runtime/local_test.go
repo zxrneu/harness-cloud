@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFilteredHostEnvStripsControlPlaneSecrets(t *testing.T) {
@@ -141,5 +142,74 @@ func TestComputeNodeMaxOldSpaceMB(t *testing.T) {
 		if got := ComputeNodeMaxOldSpaceMB(tc.memBytes, tc.percent); got != tc.want {
 			t.Fatalf("ComputeNodeMaxOldSpaceMB(%d, %d) = %d, want %d", tc.memBytes, tc.percent, got, tc.want)
 		}
+	}
+}
+
+func TestLocalProcessDriverReplacesDirAndWaitsAfterSIGKILL(t *testing.T) {
+	dataDir := t.TempDir()
+	cloudRoot := t.TempDir()
+	repoRoot := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(cloudRoot, "guest-plugin"), 0o700); err != nil {
+		t.Fatalf("mkdir guest-plugin: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(cloudRoot, "images"), 0o700); err != nil {
+		t.Fatalf("mkdir images: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cloudRoot, "images", "cloud-guest.patch.yml"), []byte(""), 0o600); err != nil {
+		t.Fatalf("write patch: %v", err)
+	}
+
+	// Fake "node" script that ignores SIGTERM so Stop must escalate to SIGKILL and wait for exit.
+	fakeNode := filepath.Join(t.TempDir(), "fake-node.sh")
+	script := "#!/bin/sh\ntrap '' TERM\nwhile true; do sleep 1; done\n"
+	if err := os.WriteFile(fakeNode, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake-node: %v", err)
+	}
+
+	drv := NewLocalProcessDriver(LocalConfig{
+		DataDir:   dataDir,
+		RepoRoot:  repoRoot,
+		CloudRoot: cloudRoot,
+		NodeBin:   fakeNode,
+	})
+	vol, err := drv.EnsureVolume(context.Background(), "sigkill-user", 0)
+	if err != nil {
+		t.Fatalf("EnsureVolume: %v", err)
+	}
+
+	// Pre-create a NON-EMPTY directory where the dsh-cloud-guest symlink must go.
+	nonEmptyDir := filepath.Join(vol, ".dsh", "profiles", "web", "node_modules", "@deepseek-ai", "dsh-cloud-guest")
+	if err := os.MkdirAll(nonEmptyDir, 0o700); err != nil {
+		t.Fatalf("mkdir nonEmptyDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nonEmptyDir, "stale.txt"), []byte("old"), 0o600); err != nil {
+		t.Fatalf("write stale.txt: %v", err)
+	}
+
+	handle, err := drv.Start(context.Background(), StartSpec{
+		TenantID:      "sigkill-user",
+		VolumePath:    vol,
+		GatewaySecret: "sec-1",
+	})
+	if err != nil {
+		t.Fatalf("Start failed when dsh-cloud-guest was a non-empty dir: %v", err)
+	}
+
+	// Verify the non-empty directory was replaced with a symlink to guest-plugin.
+	target, err := os.Readlink(nonEmptyDir)
+	if err != nil || target != filepath.Join(cloudRoot, "guest-plugin") {
+		t.Fatalf("expected symlink to guest-plugin, got target=%q err=%v", target, err)
+	}
+
+	// Stop with short grace forces SIGKILL and must wait until the process is reaped from d.procs.
+	if err := drv.Stop(context.Background(), "sigkill-user", handle.RuntimeID, 50*time.Millisecond); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	drv.mu.Lock()
+	_, stillTracked := drv.procs[handle.RuntimeID]
+	drv.mu.Unlock()
+	if stillTracked {
+		t.Fatal("expected process to be reaped and removed from d.procs before Stop returned after SIGKILL")
 	}
 }

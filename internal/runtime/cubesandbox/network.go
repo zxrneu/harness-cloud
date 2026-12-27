@@ -115,3 +115,14 @@ func buildSandboxNetworkConfig(spec runtime.StartSpec) *SandboxNetworkConfig {
 		DenyOut:  deny,
 	}
 }
+
+func (d *Driver) defaultNetworkConfig() *SandboxNetworkConfig {
+	d.mu.Lock()
+	llmURL := d.defaultLLMProxyBaseURL
+	outboundProxy := d.defaultOutboundHTTPProxy
+	d.mu.Unlock()
+	return buildSandboxNetworkConfig(runtime.StartSpec{
+		LLMProxyBaseURL: llmURL,
+		Network:         runtime.DefaultNetworkPolicy(0, outboundProxy),
+	})
+}

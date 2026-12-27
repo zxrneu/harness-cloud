@@ -6,10 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -162,15 +165,17 @@ func initDriver(cfg config.Config) (runtime.RuntimeDriver, *cubesandbox.Driver, 
 		}), nil, nil
 	case "cubesandbox":
 		cubeDriver, err := cubesandbox.NewDriver(cubesandbox.Config{
-			APIURL:     cfg.CubeSandboxAPIURL,
-			ProxyURL:   cfg.CubeSandboxProxyURL,
-			APIKey:     cfg.CubeSandboxAPIKey,
-			TemplateID: cfg.CubeSandboxTemplateID,
-			Domain:     cfg.CubeSandboxDomain,
-			CACertPath: cfg.CubeSandboxCACertPath,
-			Timeout:    cfg.CubeSandboxTimeout,
-			DataDir:    cfg.DataDir,
-			NodeID:     cfg.NodeID,
+			APIURL:            cfg.CubeSandboxAPIURL,
+			ProxyURL:          cfg.CubeSandboxProxyURL,
+			APIKey:            cfg.CubeSandboxAPIKey,
+			TemplateID:        cfg.CubeSandboxTemplateID,
+			Domain:            cfg.CubeSandboxDomain,
+			CACertPath:        cfg.CubeSandboxCACertPath,
+			Timeout:           cfg.CubeSandboxTimeout,
+			DataDir:           cfg.DataDir,
+			NodeID:            cfg.NodeID,
+			LLMProxyBaseURL:   resolveCubeLLMProxyURL(cfg),
+			OutboundHTTPProxy: cfg.OutboundHTTPProxy,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to initialize cubesandbox driver: %w", err)
@@ -197,6 +202,27 @@ func initDriver(cfg config.Config) (runtime.RuntimeDriver, *cubesandbox.Driver, 
 	}
 }
 
+func resolveCubeLLMProxyURL(cfg config.Config) string {
+	llmPort := 18091
+	listenHost := ""
+	if h, portStr, err := net.SplitHostPort(cfg.LLMProxyListenAddr); err == nil {
+		listenHost = h
+		if p, pErr := strconv.Atoi(portStr); pErr == nil && p > 0 {
+			llmPort = p
+		}
+	}
+	host := strings.TrimSpace(cfg.LLMProxyContainerHost)
+	if host == "" || host == config.DefaultLLMProxyContainerHost {
+		if listenHost != "" && listenHost != "0.0.0.0" && listenHost != "::" && listenHost != "127.0.0.1" && listenHost != "localhost" {
+			host = listenHost
+		}
+	}
+	if host == "" {
+		host = config.DefaultLLMProxyContainerHost
+	}
+	return fmt.Sprintf("http://%s:%d/internal/llm", host, llmPort)
+}
+
 func subscribeRuntimeConfig(
 	runtimeCfg *config.RuntimeStore,
 	manager *orchestrator.Manager,
@@ -209,8 +235,15 @@ func subscribeRuntimeConfig(
 ) {
 	runtimeCfg.Subscribe(func(oldCfg, newCfg config.Config) {
 		manager.UpdateConfig(newCfg)
-		if cubeDriver != nil && oldCfg.CubeSandboxTemplateID != newCfg.CubeSandboxTemplateID {
-			cubeDriver.SetDefaultTemplateID(newCfg.CubeSandboxTemplateID)
+		if cubeDriver != nil {
+			if oldCfg.CubeSandboxTemplateID != newCfg.CubeSandboxTemplateID {
+				cubeDriver.SetDefaultTemplateID(newCfg.CubeSandboxTemplateID)
+			}
+			if oldCfg.OutboundHTTPProxy != newCfg.OutboundHTTPProxy ||
+				oldCfg.LLMProxyContainerHost != newCfg.LLMProxyContainerHost ||
+				oldCfg.LLMProxyListenAddr != newCfg.LLMProxyListenAddr {
+				cubeDriver.SetNetworkPolicy(resolveCubeLLMProxyURL(newCfg), newCfg.OutboundHTTPProxy)
+			}
 		}
 		proxy.SetWakeHoldTimeout(newCfg.WakeHoldTimeout)
 		proxy.SetWorkspaceShellEnabled(newCfg.WorkspaceShellEnabled)

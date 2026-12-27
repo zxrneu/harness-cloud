@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/deepseek-ai/dsh-cloud/internal/auth"
@@ -342,7 +344,8 @@ func (h *Handler) handleImportHome(w http.ResponseWriter, r *http.Request, princ
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		slog.Default().Error("portal: import $DSH_HOME archive failed", "tenant", principal.TenantID, "error", err)
+		http.Error(w, "failed to import $DSH_HOME archive", http.StatusInternalServerError)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"imported": true, "tenantId": principal.TenantID})
@@ -371,11 +374,14 @@ func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBy
 	if err := runtime.ExtractTarGz(stageDir, src, maxUncompressedBytes); err != nil {
 		return err
 	}
+	if os.Getuid() == 0 {
+		matchVolumeOwnershipNoFollow(volumePath, stageDir)
+	}
 
 	liveDir := filepath.Join(volumePath, ".dsh")
 	backupDir := filepath.Join(volumePath, fmt.Sprintf(".dsh.bak.%d", time.Now().UTC().UnixNano()))
 	hadBackup := false
-	if _, err := os.Stat(liveDir); err == nil {
+	if _, err := os.Lstat(liveDir); err == nil {
 		if err := os.Rename(liveDir, backupDir); err != nil {
 			return fmt.Errorf("backup existing .dsh: %w", err)
 		}
@@ -393,4 +399,40 @@ func replaceDshHomeFromTarGz(volumePath string, src io.Reader, maxUncompressedBy
 		_ = os.RemoveAll(backupDir)
 	}
 	return nil
+}
+
+// matchVolumeOwnershipNoFollow recursively Lchowns extracted .dsh files/dirs to match
+// volumePath's owner when the control plane runs as UID 0 (e.g. rootful Podman/Docker containers
+// running guests as 1000:1000). Symlinks are skipped and never followed.
+func matchVolumeOwnershipNoFollow(volumePath, targetDir string) {
+	fi, err := os.Lstat(volumePath)
+	if err != nil {
+		return
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || (st.Uid == 0 && st.Gid == 0) {
+		return
+	}
+	lchownTreeNoFollow(targetDir, int(st.Uid), int(st.Gid))
+}
+
+func lchownTreeNoFollow(root string, uid, gid int) {
+	fi, err := os.Lstat(root)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	_ = os.Lchown(root, uid, gid)
+	if !fi.IsDir() {
+		return
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		lchownTreeNoFollow(filepath.Join(root, entry.Name()), uid, gid)
+	}
 }

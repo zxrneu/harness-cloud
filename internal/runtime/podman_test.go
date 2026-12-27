@@ -273,3 +273,62 @@ func TestPodmanDriverDockerSharedNetworkAndRootDowngrade(t *testing.T) {
 		t.Fatalf("unexpected legacy port managed entry: %+v", managed[1])
 	}
 }
+
+func TestPodmanDriverRootModeRecursivelyChownsDshSkippingSymlinks(t *testing.T) {
+	dataDir := t.TempDir()
+	d := NewPodmanDriver(PodmanConfig{
+		Binary:  "docker",
+		Image:   "localhost/dsh-cloud-guest:latest",
+		DataDir: dataDir,
+	})
+	d.goos = "linux"
+	d.getuid = func() int { return 0 }
+	d.getgid = func() int { return 0 }
+	d.pickPort = func() (int, error) { return 44555, nil }
+	d.execCmd = func(_ context.Context, _ bool, _ string, args ...string) (string, error) {
+		if len(args) > 0 && args[0] == "run" {
+			return "cid-chown-1\n", nil
+		}
+		return "", nil
+	}
+
+	spec := makeTestStartSpec(t, dataDir, "eve", false)
+	dshDir := filepath.Join(spec.VolumePath, ".dsh")
+	nestedDir := filepath.Join(dshDir, "profiles", "web")
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+	nestedFile := filepath.Join(nestedDir, "settings.yml")
+	if err := os.WriteFile(nestedFile, []byte("theme: dark\n"), 0o600); err != nil {
+		t.Fatalf("write nestedFile: %v", err)
+	}
+	outsideFile := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write outsideFile: %v", err)
+	}
+	symPath := filepath.Join(dshDir, "escape-link")
+	if err := os.Symlink(outsideFile, symPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	chowned := make(map[string]bool)
+	d.chown = func(p string, uid, gid int) error {
+		if uid != guestContainerUID || gid != guestContainerGID {
+			t.Fatalf("unexpected chown %d:%d on %s", uid, gid, p)
+		}
+		chowned[p] = true
+		return nil
+	}
+
+	if _, err := d.Start(context.Background(), spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	for _, want := range []string{dshDir, nestedDir, nestedFile} {
+		if !chowned[want] {
+			t.Errorf("expected %s to be chowned to 1000:1000", want)
+		}
+	}
+	if chowned[symPath] || chowned[outsideFile] {
+		t.Fatalf("symlinks and their targets must never be chowned: %v", chowned)
+	}
+}

@@ -32,15 +32,17 @@ const (
 
 // Config configures the CubeSandbox RuntimeDriver.
 type Config struct {
-	APIURL     string        // e.g. http://192.168.110.20:13000
-	ProxyURL   string        // e.g. http://192.168.110.20:18080 or https://192.168.110.20:443
-	APIKey     string        // optional; defaults to e2b_000000 when CubeAPI auth is disabled
-	TemplateID string        // CubeSandbox template ID containing dsh + entrypoint
-	Domain     string        // CubeProxy domain suffix (default: cube.app)
-	CACertPath string        // optional PEM CA bundle for HTTPS CubeProxy/CubeAPI (e.g. mkcert rootCA.pem)
-	Timeout    time.Duration // sandbox TTL per start/keepalive renewal (default: 30m)
-	DataDir    string        // dsh-cloud data directory for local tenant->sandbox state mapping
-	NodeID     string        // control plane node ID written into CubeSandbox metadata
+	APIURL            string        // e.g. http://192.168.110.20:13000
+	ProxyURL          string        // e.g. http://192.168.110.20:18080 or https://192.168.110.20:443
+	APIKey            string        // optional; defaults to e2b_000000 when CubeAPI auth is disabled
+	TemplateID        string        // CubeSandbox template ID containing dsh + entrypoint
+	Domain            string        // CubeProxy domain suffix (default: cube.app)
+	CACertPath        string        // optional PEM CA bundle for HTTPS CubeProxy/CubeAPI (e.g. mkcert rootCA.pem)
+	Timeout           time.Duration // sandbox TTL per start/keepalive renewal (default: 30m)
+	DataDir           string        // dsh-cloud data directory for local tenant->sandbox state mapping
+	NodeID            string        // control plane node ID written into CubeSandbox metadata
+	LLMProxyBaseURL   string        // optional node-level LLM proxy URL allowed in maintenance-created MicroVMs
+	OutboundHTTPProxy string        // optional node-level outbound HTTP proxy allowed in maintenance-created MicroVMs
 }
 
 // Driver implements runtime.RuntimeDriver (plus LogReader, VolumeDeleter, DiskUsageReader, HomeArchiver)
@@ -54,9 +56,11 @@ type Driver struct {
 	proxyHost  string
 	proxyIsTLS bool
 
-	mu                sync.Mutex
-	defaultTemplateID string
-	keepalives        map[string]context.CancelFunc
+	mu                       sync.Mutex
+	defaultTemplateID        string
+	defaultLLMProxyBaseURL   string
+	defaultOutboundHTTPProxy string
+	keepalives               map[string]context.CancelFunc
 }
 
 // NewDriver constructs a validated CubeSandbox RuntimeDriver.
@@ -99,15 +103,17 @@ func NewDriver(cfg Config) (*Driver, error) {
 	}
 
 	return &Driver{
-		cfg:               cfg,
-		api:               apiClient,
-		envd:              envdClient,
-		state:             newStateStore(cfg.DataDir),
-		rootCAs:           rootCAs,
-		proxyHost:         proxyHost,
-		proxyIsTLS:        proxyParsed.Scheme == "https",
-		defaultTemplateID: strings.TrimSpace(cfg.TemplateID),
-		keepalives:        make(map[string]context.CancelFunc),
+		cfg:                      cfg,
+		api:                      apiClient,
+		envd:                     envdClient,
+		state:                    newStateStore(cfg.DataDir),
+		rootCAs:                  rootCAs,
+		proxyHost:                proxyHost,
+		proxyIsTLS:               proxyParsed.Scheme == "https",
+		defaultTemplateID:        strings.TrimSpace(cfg.TemplateID),
+		defaultLLMProxyBaseURL:   strings.TrimSpace(cfg.LLMProxyBaseURL),
+		defaultOutboundHTTPProxy: strings.TrimSpace(cfg.OutboundHTTPProxy),
+		keepalives:               make(map[string]context.CancelFunc),
 	}, nil
 }
 
@@ -115,6 +121,15 @@ func NewDriver(cfg Config) (*Driver, error) {
 func (d *Driver) SetDefaultTemplateID(id string) {
 	d.mu.Lock()
 	d.defaultTemplateID = strings.TrimSpace(id)
+	d.mu.Unlock()
+}
+
+// SetNetworkPolicy hot-updates the baseline egress policy inputs used when creating MicroVMs
+// during maintenance operations (such as ImportDshHome before a tenant's first boot).
+func (d *Driver) SetNetworkPolicy(llmProxyBaseURL, outboundHTTPProxy string) {
+	d.mu.Lock()
+	d.defaultLLMProxyBaseURL = strings.TrimSpace(llmProxyBaseURL)
+	d.defaultOutboundHTTPProxy = strings.TrimSpace(outboundHTTPProxy)
 	d.mu.Unlock()
 }
 
