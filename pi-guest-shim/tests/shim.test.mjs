@@ -12,7 +12,9 @@ import {
   extractHostname,
   isLoopbackHost,
   loadGatewaySecret,
+  normalizePublicAuthority,
   resolveRoamPublicHost,
+  rewriteLoopbackRoamResponseHeaders,
 } from '../server.mjs';
 
 function listen(server) {
@@ -200,11 +202,15 @@ test('createShimServer enforces secret auth, routes pi-web/pi-roam, neutralizes 
   }
 });
 
-test('host normalization strips ports for Pi Roam --public-host, includes bare hostnames for Pi Web, and recognizes IPv6 loopback', () => {
+test('host normalization preserves non-443 ports for HTTPS Pi Roam, uses loopback for HTTP, and recognizes IPv6 loopback', () => {
   assert.equal(extractHostname('cloud.example.com:8443'), 'cloud.example.com');
   assert.equal(extractHostname('10.0.0.5:8090'), '10.0.0.5');
   assert.equal(extractHostname('[::1]:8090'), '::1');
   assert.equal(extractHostname('[2001:db8::1]:8443'), '2001:db8::1');
+
+  assert.equal(normalizePublicAuthority('Cloud.Example.com:443'), 'cloud.example.com');
+  assert.equal(normalizePublicAuthority('Cloud.Example.com:8443'), 'cloud.example.com:8443');
+  assert.equal(normalizePublicAuthority('[2001:db8::1]:8443'), '[2001:db8::1]:8443');
 
   assert.equal(isLoopbackHost('127.0.0.1:8090'), true);
   assert.equal(isLoopbackHost('localhost:8090'), true);
@@ -220,7 +226,120 @@ test('host normalization strips ports for Pi Roam --public-host, includes bare h
   assert.ok(allowed.includes('localhost'));
 
   assert.equal(resolveRoamPublicHost(['127.0.0.1:8090', 'localhost:8090', '[::1]:8090']), '');
-  assert.equal(resolveRoamPublicHost(['127.0.0.1:8090', 'cloud.example.com:8443']), 'cloud.example.com');
-  assert.equal(resolveRoamPublicHost(['10.0.0.5:8090']), '10.0.0.5');
+  assert.equal(resolveRoamPublicHost(['127.0.0.1:8090', 'cloud.example.com:8443'], 'https://cloud.example.com:8443'), 'cloud.example.com:8443');
+  assert.equal(resolveRoamPublicHost(['cloud.example.com:443'], 'https://cloud.example.com'), 'cloud.example.com');
+  assert.equal(resolveRoamPublicHost(['192.168.110.40:8090'], 'http://192.168.110.40:8090'), '');
+  assert.equal(resolveRoamPublicHost(['10.0.0.5:8443']), '10.0.0.5:8443');
+
+  const rewritten = rewriteLoopbackRoamResponseHeaders(
+    {
+      'content-security-policy': "default-src 'none'; script-src http://127.0.0.1:8799/_chord/web/ 'nonce-abc'; connect-src 'self' ws://127.0.0.1:8799",
+      location: 'http://127.0.0.1:8799/_pi-roam/done',
+    },
+    8799,
+    '192.168.110.40:8090',
+    'http',
+  );
+  assert.equal(
+    rewritten['content-security-policy'],
+    "default-src 'none'; script-src http://192.168.110.40:8090/_chord/web/ 'nonce-abc'; connect-src 'self' ws://192.168.110.40:8090",
+  );
+  assert.equal(rewritten.location, 'http://192.168.110.40:8090/_pi-roam/done');
+});
+
+test('loopback HTTP Pi Roam mode strips forwarded headers, rewrites same-origin Origin and CSP, and routes /_chord/', async () => {
+  const secret = 'r'.repeat(44);
+  const mockPiWeb = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ backend: 'pi-web' }));
+  });
+  let roamPort = 0;
+  const mockPiRoam = http.createServer((req, res) => {
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'content-security-policy': `default-src 'none'; script-src http://127.0.0.1:${roamPort}/_chord/web/ 'nonce-xyz'; connect-src 'self' ws://127.0.0.1:${roamPort}`,
+    });
+    res.end(JSON.stringify({
+      backend: 'pi-roam',
+      path: req.url,
+      host: req.headers.host || '',
+      origin: req.headers.origin || '',
+      xfp: req.headers['x-forwarded-proto'] || '',
+      xff: req.headers['x-forwarded-for'] || '',
+      fwd: req.headers.forwarded || '',
+    }));
+  });
+
+  const webPort = await listen(mockPiWeb);
+  roamPort = await listen(mockPiRoam);
+  const { server } = createShimServer({
+    expectedSecret: Buffer.from(secret, 'ascii'),
+    trustedHosts: '192.168.110.40:8090',
+    publicBaseURL: 'http://192.168.110.40:8090',
+    piWebPort: webPort,
+    piRoamPort: roamPort,
+    piWebBackend: { port: webPort, isRunning: () => true, ensureStarted: async () => {}, stop: () => {} },
+    piRoamBackend: { port: roamPort, isRunning: () => true, ensureStarted: async () => {}, stop: () => {} },
+  });
+  const shimPort = await listen(server);
+
+  const sendRaw = (path, extraHeaders = {}) => new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: shimPort,
+        method: 'POST',
+        path,
+        headers: {
+          'x-dsh-cloud-gateway-secret': secret,
+          host: '192.168.110.40:8090',
+          'x-forwarded-proto': 'http',
+          'x-forwarded-for': '192.168.110.1',
+          forwarded: 'for=192.168.110.1;proto=http',
+          ...extraHeaders,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          json: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+        }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+
+  try {
+    // Same-origin POST to /_chord/web/app.js routes to pi-roam without explicit UI header,
+    // strips forwarded headers, maps Host & Origin to loopback, and rewrites CSP back to browser origin.
+    const sameOrigin = await sendRaw('/_chord/web/app.js', { origin: 'http://192.168.110.40:8090' });
+    assert.equal(sameOrigin.status, 200);
+    assert.equal(sameOrigin.json.backend, 'pi-roam');
+    assert.equal(sameOrigin.json.host, `127.0.0.1:${roamPort}`);
+    assert.equal(sameOrigin.json.origin, `http://127.0.0.1:${roamPort}`);
+    assert.equal(sameOrigin.json.xfp, '');
+    assert.equal(sameOrigin.json.xff, '');
+    assert.equal(sameOrigin.json.fwd, '');
+    assert.equal(
+      sameOrigin.headers['content-security-policy'],
+      "default-src 'none'; script-src http://192.168.110.40:8090/_chord/web/ 'nonce-xyz'; connect-src 'self' ws://192.168.110.40:8090",
+    );
+
+    // Foreign Origin must NOT be rewritten to loopback so Pi Roam keeps defense-in-depth rejection.
+    const foreignOrigin = await sendRaw('/_pi-roam/sign-in/owner/', {
+      'x-dsh-cloud-pi-ui': 'pi-roam',
+      origin: 'http://evil.example',
+    });
+    assert.equal(foreignOrigin.status, 200);
+    assert.equal(foreignOrigin.json.origin, 'http://evil.example');
+  } finally {
+    await close(server);
+    await close(mockPiWeb);
+    await close(mockPiRoam);
+  }
 });
 

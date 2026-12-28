@@ -75,6 +75,9 @@ export function resolveBackendUI(req) {
   const rawPath = (req.url || '/').split('?')[0];
   if (
     rawPath === '/chord' ||
+    rawPath.startsWith('/chord/') ||
+    rawPath === '/_chord' ||
+    rawPath.startsWith('/_chord/') ||
     rawPath === '/_pi-roam' ||
     rawPath.startsWith('/_pi-roam/') ||
     rawPath === '/_p4' ||
@@ -276,14 +279,83 @@ export function buildPiWebAllowedHosts(trustedHosts) {
   return [...out].join(',');
 }
 
-export function resolveRoamPublicHost(trustedHosts) {
+export function normalizePublicAuthority(authority) {
+  const raw = String(authority || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(`https://${raw}`);
+    const host = parsed.hostname.toLowerCase();
+    const port = parsed.port;
+    if (!host) return '';
+    // URL.hostname already preserves brackets for IPv6 literals (e.g. "[2001:db8::1]").
+    return port && port !== '443' ? `${host}:${port}` : host;
+  } catch {
+    return raw.toLowerCase();
+  }
+}
+
+export function resolveRoamPublicHost(trustedHosts, publicBaseURL = '') {
+  // Pi Roam's --public-host mode always treats admitted remote hosts as HTTPS (emitting https://
+  // script-src / wss:// connect-src CSP and requiring Origin: https://<host>). For plain http://
+  // deployments, return empty so the shim bridges through loopback admission and rewrites CSP/Origin.
+  const pub = String(publicBaseURL || '').trim().toLowerCase();
+  if (pub.startsWith('http://')) {
+    return '';
+  }
   for (const raw of trustedHosts) {
-    const bare = extractHostname(raw);
-    if (bare && !isLoopbackHost(bare)) {
-      return bare;
+    const authority = normalizePublicAuthority(raw);
+    if (authority && !isLoopbackHost(authority)) {
+      return authority;
     }
   }
   return '';
+}
+
+function sameHostOrigin(originHeader, browserHost) {
+  const rawOrigin = String(originHeader || '').trim();
+  const rawHost = String(browserHost || '').trim();
+  if (!rawOrigin || !rawHost) return false;
+  try {
+    const parsedOrigin = new URL(rawOrigin);
+    if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+      return false;
+    }
+    const parsedHost = new URL(`${parsedOrigin.protocol}//${rawHost}`);
+    return parsedOrigin.host.toLowerCase() === parsedHost.host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+export function rewriteLoopbackRoamResponseHeaders(rawHeaders, targetPort, browserHost, forwardedProto = 'http') {
+  const host = String(browserHost || '').trim();
+  if (!host) return rawHeaders;
+  const scheme = String(forwardedProto || '').toLowerCase() === 'https' ? 'https' : 'http';
+  const wsScheme = scheme === 'https' ? 'wss' : 'ws';
+  const localHttpOrigin = `http://127.0.0.1:${targetPort}`;
+  const localWsOrigin = `ws://127.0.0.1:${targetPort}`;
+  const publicHttpOrigin = `${scheme}://${host}`;
+  const publicWsOrigin = `${wsScheme}://${host}`;
+
+  const rewriteValue = (val) => {
+    if (typeof val !== 'string') return val;
+    return val.replaceAll(localHttpOrigin, publicHttpOrigin).replaceAll(localWsOrigin, publicWsOrigin);
+  };
+
+  const out = {};
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const lower = k.toLowerCase();
+    if (
+      lower === 'content-security-policy' ||
+      lower === 'content-security-policy-report-only' ||
+      lower === 'location'
+    ) {
+      out[k] = Array.isArray(v) ? v.map(rewriteValue) : rewriteValue(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 /**
@@ -303,7 +375,8 @@ export function createShimServer(options = {}) {
     .split(',')
     .map((h) => h.trim())
     .filter(Boolean);
-  const publicHostForRoam = resolveRoamPublicHost(trustedHosts);
+  const publicBaseURL = String(options.publicBaseURL ?? process.env.DSH_CLOUD_PUBLIC_URL ?? '').trim();
+  const publicHostForRoam = resolveRoamPublicHost(trustedHosts, publicBaseURL);
   const workspaceDir = options.workspaceDir || process.env.PI_CLOUD_WORKSPACE_DIR || '/home/dsh/workspaces/default';
   const piWebBin = options.piWebBin || process.env.PI_WEB_BIN || 'pi-web';
   const piRoamBin = options.piRoamBin || process.env.PI_ROAM_BIN || 'pi-roam';
@@ -427,24 +500,38 @@ export function createShimServer(options = {}) {
   }
 
   function sanitizeProxyHeaders(rawHeaders, targetPort, backendUI) {
+    const origHost = readSingleHeader(rawHeaders, 'host') || '';
+    const forwardedProto = (readSingleHeader(rawHeaders, 'x-forwarded-proto') || '').toLowerCase();
+    const loopbackRoam = backendUI === 'pi-roam' && !publicHostForRoam;
     const out = {};
     for (const [k, v] of Object.entries(rawHeaders)) {
       if (v === undefined) continue;
       const lower = k.toLowerCase();
       if (lower.startsWith('x-dsh-cloud-')) continue;
+      if (loopbackRoam && (lower === 'forwarded' || lower.startsWith('x-forwarded-'))) {
+        // Pi Roam's loopback admission refuses any request carrying Forwarded / X-Forwarded-* headers.
+        continue;
+      }
       out[k] = v;
     }
-    // Preserve browser Host for pi-web (matches PI_WEB_ALLOWED_HOSTS) and pi-roam (--public-host),
+    // Preserve browser Host for pi-web (matches PI_WEB_ALLOWED_HOSTS) and HTTPS pi-roam (--public-host),
     // falling back to loopback when Host is missing.
     if (!out.host && !out.Host) {
       out.host = `127.0.0.1:${targetPort}`;
     }
-    if (backendUI === 'pi-roam' && !publicHostForRoam) {
-      // Loopback dev access (including 127.0.0.1, localhost, [::1]): present 127.0.0.1:<port> so Pi Roam accepts local requests seamlessly.
+    if (loopbackRoam) {
+      // Loopback admission (plain http:// deployments and local dev): present 127.0.0.1:<port> so
+      // Pi Roam admits the request cleanly as http://127.0.0.1:<port>, and rewrite same-origin
+      // Origin headers while leaving foreign origins untouched so Pi Roam still rejects them.
       out.host = `127.0.0.1:${targetPort}`;
       delete out.Host;
+      const incomingOrigin = out.origin ?? out.Origin;
+      if (typeof incomingOrigin === 'string' && sameHostOrigin(incomingOrigin, origHost)) {
+        out.origin = `http://127.0.0.1:${targetPort}`;
+        delete out.Origin;
+      }
     }
-    return out;
+    return { headers: out, origHost, forwardedProto, loopbackRoam };
   }
 
   const server = http.createServer(async (req, res) => {
@@ -540,7 +627,11 @@ export function createShimServer(options = {}) {
       return;
     }
 
-    const proxyHeaders = sanitizeProxyHeaders(req.headers, backend.port, backendUI);
+    const { headers: proxyHeaders, origHost, forwardedProto, loopbackRoam } = sanitizeProxyHeaders(
+      req.headers,
+      backend.port,
+      backendUI,
+    );
     const upstreamReq = http.request(
       {
         hostname: '127.0.0.1',
@@ -550,7 +641,10 @@ export function createShimServer(options = {}) {
         headers: proxyHeaders,
       },
       (upstreamRes) => {
-        res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
+        const resHeaders = loopbackRoam
+          ? rewriteLoopbackRoamResponseHeaders(upstreamRes.headers, backend.port, origHost, forwardedProto)
+          : upstreamRes.headers;
+        res.writeHead(upstreamRes.statusCode || 502, resHeaders);
         upstreamRes.pipe(res);
       },
     );
@@ -608,7 +702,7 @@ export function createShimServer(options = {}) {
         return;
       }
       connected = true;
-      const headers = sanitizeProxyHeaders(req.headers, backend.port, backendUI);
+      const { headers } = sanitizeProxyHeaders(req.headers, backend.port, backendUI);
       const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
       for (const [k, v] of Object.entries(headers)) {
         if (Array.isArray(v)) {

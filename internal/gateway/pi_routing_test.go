@@ -264,6 +264,21 @@ func TestGatewayPiWorkspaceSwitchSSORootRoutingAndAuthHeaderIsolation(t *testing
 		t.Fatalf("platform cookies must be stripped from upstream Cookie header, got %q", echo["cookie"])
 	}
 
+	// /_chord/web/ static scripts deterministically route to pi-roam even when workspace cookie is pi-web.
+	echo = nil
+	recChord := httptest.NewRecorder()
+	reqChord := httptest.NewRequest(http.MethodGet, "/_chord/web/app.js", nil)
+	reqChord.AddCookie(sessCookie)
+	reqChord.AddCookie(&http.Cookie{Name: WorkspaceCookieName, Value: "pi-web"})
+	mux.ServeHTTP(recChord, reqChord)
+	if recChord.Code != http.StatusOK {
+		t.Fatalf("GET /_chord/web/app.js: got %d body=%s", recChord.Code, recChord.Body.String())
+	}
+	_ = json.Unmarshal(recChord.Body.Bytes(), &echo)
+	if echo["ui"] != "pi-roam" {
+		t.Fatalf("/_chord/web/app.js must route to pi-roam, got %+v", echo)
+	}
+
 	echo = nil
 	recWebAsset := httptest.NewRecorder()
 	reqWebAsset := httptest.NewRequest(http.MethodGet, "/_next/static/app.js", nil)

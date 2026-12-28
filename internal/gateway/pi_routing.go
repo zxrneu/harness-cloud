@@ -356,6 +356,7 @@ func resolvePiUIForSubpath(cleanPath string, cookieWS store.WorkspaceKind) (stor
 		return store.WorkspacePiWeb, true
 	case cleanPath == "/_pi-roam" || strings.HasPrefix(cleanPath, "/_pi-roam/"),
 		cleanPath == "/_p4" || strings.HasPrefix(cleanPath, "/_p4/"),
+		cleanPath == "/_chord" || strings.HasPrefix(cleanPath, "/_chord/"),
 		cleanPath == "/chord" || strings.HasPrefix(cleanPath, "/chord/"),
 		cleanPath == "/x" || strings.HasPrefix(cleanPath, "/x/"),
 		cleanPath == "/v1" || strings.HasPrefix(cleanPath, "/v1/"):

@@ -149,6 +149,7 @@ func shouldAttemptShellInjection(r *http.Request, strippedPath string) bool {
 		cleanPath == "/_dsh_cloud" ||
 		strings.HasPrefix(cleanPath, "/_dsh_cloud/") ||
 		strings.HasPrefix(cleanPath, "/_next/") ||
+		strings.HasPrefix(cleanPath, "/_chord/") ||
 		strings.HasPrefix(cleanPath, "/_p4/") ||
 		strings.HasPrefix(cleanPath, "/_pi-roam/sign-in/") ||
 		strings.HasPrefix(cleanPath, "/assets/") ||
