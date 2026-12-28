@@ -191,6 +191,38 @@ function buildBackendEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
+function buildRoamEnv(extra = {}) {
+  const home = process.env.HOME || '/home/harness';
+  return buildBackendEnv({
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME || `${home}/.config`,
+    XDG_DATA_HOME: process.env.XDG_DATA_HOME || `${home}/.local/share`,
+    XDG_STATE_HOME: process.env.XDG_STATE_HOME || `${home}/.local/state`,
+    XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || `${home}/.cache`,
+    ...extra,
+  });
+}
+
+export function parsePiRoamStatusWorkers(output) {
+  const text = String(output || '').trim();
+  if (!text) return 0;
+  // Forward-compatible with any future Pi Roam version that emits JSON status output.
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed?.workers)) {
+        return parsed.workers.length;
+      }
+    } catch {
+      // fall through to plain-text parsing
+    }
+  }
+  const match = text.match(/^\s*workers\s+(.+?)\s*$/im);
+  if (!match) return 0;
+  const val = match[1].trim();
+  if (!val || val.toLowerCase() === 'none') return 0;
+  return val.split(/\s+/).filter(Boolean).length;
+}
+
 function createManagedBackend(name, opts) {
   let child = null;
   let readyPromise = null;
@@ -408,12 +440,7 @@ export function createShimServer(options = {}) {
     port: piRoamPort,
     bootTimeoutMs: 45000,
     spawnFn: () => {
-      const env = buildBackendEnv({
-        XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME || `${process.env.HOME || '/home/harness'}/.config`,
-        XDG_DATA_HOME: process.env.XDG_DATA_HOME || `${process.env.HOME || '/home/harness'}/.local/share`,
-        XDG_STATE_HOME: process.env.XDG_STATE_HOME || `${process.env.HOME || '/home/harness'}/.local/state`,
-        XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || `${process.env.HOME || '/home/harness'}/.cache`,
-      });
+      const env = buildRoamEnv();
       const args = ['server', '--host', '127.0.0.1', '--port', String(piRoamPort)];
       if (publicHostForRoam) {
         args.push('--public-host', publicHostForRoam);
@@ -462,10 +489,8 @@ export function createShimServer(options = {}) {
       return { runningAgents: 0 };
     }
     try {
-      const out = await execFileText(piRoamBin, ['status', '--json'], buildBackendEnv(), 2500);
-      const parsed = JSON.parse(out);
-      const workers = Array.isArray(parsed?.workers) ? parsed.workers.length : 0;
-      return { runningAgents: workers };
+      const out = await execFileText(piRoamBin, ['status'], buildRoamEnv(), 2500);
+      return { runningAgents: parsePiRoamStatusWorkers(out) };
     } catch {
       return { runningAgents: 0 };
     }
@@ -473,7 +498,7 @@ export function createShimServer(options = {}) {
 
   const fetchRoamOwnerLinkPath = options.fetchRoamOwnerLinkPath || (async () => {
     await piRoamBackend.ensureStarted();
-    const out = await execFileText(piRoamBin, ['login', '--link'], buildBackendEnv(), 5000);
+    const out = await execFileText(piRoamBin, ['login', '--link'], buildRoamEnv(), 5000);
     const linkPath = parseRoamOwnerLinkPath(out);
     if (!linkPath) {
       throw new Error(`unable to parse Pi Roam owner link from output: ${out.trim()}`);

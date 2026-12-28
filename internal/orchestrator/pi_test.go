@@ -247,3 +247,50 @@ func TestMultiAgentPiLifecycleProvisionQuotasAndDelete(t *testing.T) {
 		t.Fatalf("expected alice tenant dir removed, stat err=%v", err)
 	}
 }
+
+func TestComputeDiskUsageTranslatesHostDataDir(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.HostDataDir = "/host/data/dsh-cloud"
+	cfg.MasterDeepSeekAPIKey = "sk-master"
+	_ = cfg.Validate()
+
+	st, err := store.Open(filepath.Join(dir, "host-map.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Seed a tenant whose persisted VolumePath reflects the host-side mount path rather than container DataDir.
+	hostVolPath := filepath.Join(cfg.HostDataDir, "tenants", "zxr", "home")
+	if _, err := st.CreateTenant(ctx, store.TenantRecord{
+		TenantID:       "zxr",
+		NodeID:         cfg.NodeID,
+		Driver:         "podman",
+		VolumePath:     hostVolPath,
+		DiskQuotaBytes: 1024 * 1024,
+	}); err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	localHome := filepath.Join(dir, "tenants", "zxr", "home")
+	if err := os.MkdirAll(localHome, 0o700); err != nil {
+		t.Fatalf("mkdir localHome: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localHome, "session.json"), []byte("1234567890"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	mgr := NewManager(cfg, st, &piFakeDriver{dataDir: dir}, nil, nil)
+	usage, err := mgr.ComputeDiskUsageForAgent(ctx, "zxr", "dsh")
+	if err != nil {
+		t.Fatalf("ComputeDiskUsageForAgent: %v", err)
+	}
+	if !usage.Exists || usage.UsedBytes != 10 || usage.FileCount != 1 {
+		t.Fatalf("expected translated container disk usage (10 bytes, 1 file), got %+v", usage)
+	}
+	if usage.VolumePath != localHome {
+		t.Fatalf("expected translated VolumePath %q, got %q", localHome, usage.VolumePath)
+	}
+}

@@ -13,19 +13,22 @@ function buildActivityChip(inst) {
         : '实例存在活跃任务';
     return `<span class="chip chip-nextboot" title="${esc(title)}">活跃${total > 0 ? ` ${total}` : ''}</span>`;
 }
-function renderTokenQuotaCell(inst) {
+function renderTokenQuotaCell(inst, sharedAcrossAgents) {
     const used = inst.llmTokensUsed || 0;
     const quota = inst.llmTokenQuota || 0;
     const usedText = formatTokensCompact(used);
     const limitText = quota > 0 ? `/ ${formatTokensCompact(quota)}` : '/ 不限';
-    const title = `已用 ${used.toLocaleString('en-US')} / 配额 ${quota > 0 ? quota.toLocaleString('en-US') : '不限制'}`;
+    const title = `已用 ${used.toLocaleString('en-US')} / 配额 ${quota > 0 ? quota.toLocaleString('en-US') : '不限制'}` +
+        (sharedAcrossAgents ? '（同租户多实例共享配额与用量）' : '');
     const bar = computeQuotaBar(used, quota, 80);
     const barHTML = bar
         ? `<div class="quota-bar"><div class="${bar.fillClass}" style="width:${bar.pct}%"></div></div>`
         : '';
+    const sharedHTML = sharedAcrossAgents ? '<span class="time-secondary">租户共享</span>' : '';
     return (`<div class="quota-cell" title="${esc(title)}">` +
         `<div class="quota-numbers"><span class="quota-used">${esc(usedText)}</span><span class="quota-limit">${esc(limitText)}</span></div>` +
         barHTML +
+        sharedHTML +
         `</div>`);
 }
 export function initInstancesModule(deps) {
@@ -139,6 +142,10 @@ export function initInstancesModule(deps) {
             return;
         }
         emptyEl.hidden = true;
+        const tenantInstanceCounts = new Map();
+        for (const item of data.instances) {
+            tenantInstanceCounts.set(item.tenantId, (tenantInstanceCounts.get(item.tenantId) ?? 0) + 1);
+        }
         tbodyEl.innerHTML = filtered
             .map((inst) => {
             const agent = normalizeAgentType(inst.agentType);
@@ -164,7 +171,8 @@ export function initInstancesModule(deps) {
                     `<span class="time-secondary">${esc(formatAbsoluteTime(inst.nextScheduledAt))}</span>` +
                     `</div>`
                 : '<span class="muted-text">—</span>';
-            const quotaHTML = renderTokenQuotaCell(inst);
+            const sharedTenantQuota = (tenantInstanceCounts.get(inst.tenantId) ?? 0) > 1;
+            const quotaHTML = renderTokenQuotaCell(inst, sharedTenantQuota);
             const actions = [];
             if (inst.state === 'stopped') {
                 actions.push(`<button type="button" class="btn btn-primary btn-xs" data-inst-action="start" data-tenant="${esc(inst.tenantId)}" data-agent="${esc(agent)}"${busy ? ' disabled' : ''}>启动</button>`);

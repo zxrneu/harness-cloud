@@ -13,6 +13,7 @@ import {
   isLoopbackHost,
   loadGatewaySecret,
   normalizePublicAuthority,
+  parsePiRoamStatusWorkers,
   resolveRoamPublicHost,
   rewriteLoopbackRoamResponseHeaders,
 } from '../server.mjs';
@@ -341,5 +342,38 @@ test('loopback HTTP Pi Roam mode strips forwarded headers, rewrites same-origin 
     await close(mockPiWeb);
     await close(mockPiRoam);
   }
+});
+
+test('parsePiRoamStatusWorkers parses plain-text pi-roam status output and JSON fallback', () => {
+  assert.equal(parsePiRoamStatusWorkers(''), 0);
+  assert.equal(
+    parsePiRoamStatusWorkers([
+      'running',
+      '  data directory  /home/harness/.local/share/pi/pis/default',
+      '  port            8799',
+      '  pid             45',
+      '  workers         none',
+    ].join('\n')),
+    0,
+  );
+  assert.equal(
+    parsePiRoamStatusWorkers([
+      'running',
+      '  port            8799',
+      '  pid             45',
+      '  workers         525',
+    ].join('\n')),
+    1,
+  );
+  assert.equal(
+    parsePiRoamStatusWorkers([
+      'running',
+      '  port            8799',
+      '  workers         525 612 733',
+    ].join('\n')),
+    3,
+  );
+  assert.equal(parsePiRoamStatusWorkers(JSON.stringify({ workers: [525, 612] })), 2);
+  assert.equal(parsePiRoamStatusWorkers('stopped\n'), 0);
 });
 

@@ -492,6 +492,7 @@ func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string,
 	}
 
 	cfg := m.config()
+	dshHomePath := resolveLocalTenantHomePath(cfg, tenantID, rec.VolumePath)
 	piPath := filepath.Join(cfg.DataDir, "tenants", tenantID, "pi-home")
 	wsPath := filepath.Join(cfg.DataDir, "tenants", tenantID, "workspaces")
 	var roots []string
@@ -513,10 +514,12 @@ func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string,
 		appendUnique(piPath)
 		appendUnique(wsPath)
 	case "dsh":
-		appendUnique(rec.VolumePath)
+		out.VolumePath = dshHomePath
+		appendUnique(dshHomePath)
 		appendUnique(wsPath)
 	default:
-		appendUnique(rec.VolumePath)
+		out.VolumePath = dshHomePath
+		appendUnique(dshHomePath)
 		appendUnique(piPath)
 		appendUnique(wsPath)
 	}
@@ -665,9 +668,10 @@ func (m *Manager) buildAdminViewLocked(rec store.TenantInstanceRecord) (AdminIns
 	tenantID := rec.Tenant.TenantID
 	agent := store.NormalizeAgentTypeOrDefault(string(rec.Instance.AgentType))
 	key := instanceKey(tenantID, agent)
-	volumePath := rec.Tenant.VolumePath
+	cfg := m.config()
+	volumePath := resolveLocalTenantHomePath(cfg, tenantID, rec.Tenant.VolumePath)
 	if agent == store.AgentPi {
-		volumePath = filepath.Join(m.config().DataDir, "tenants", tenantID, "pi-home")
+		volumePath = filepath.Join(cfg.DataDir, "tenants", tenantID, "pi-home")
 	}
 
 	view := AdminInstanceView{
@@ -732,6 +736,34 @@ func applyProbeToView(view *AdminInstanceView, gs GuestStatus, pErr error) {
 	if parsed := parseGuestScheduledAt(gs.NextScheduledAt); parsed != nil {
 		view.NextScheduledAt = parsed
 	}
+}
+
+func resolveLocalTenantHomePath(cfg config.Config, tenantID, storedVolumePath string) string {
+	stored := strings.TrimSpace(storedVolumePath)
+	hostRoot := strings.TrimSpace(cfg.HostDataDir)
+	dataRoot := strings.TrimSpace(cfg.DataDir)
+	if stored != "" && hostRoot != "" && dataRoot != "" {
+		cleanStored := filepath.Clean(stored)
+		cleanHost := filepath.Clean(hostRoot)
+		if rel, err := filepath.Rel(cleanHost, cleanStored); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return filepath.Join(dataRoot, rel)
+		}
+	}
+	if stored != "" {
+		if _, err := os.Lstat(stored); err == nil {
+			return stored
+		}
+	}
+	if dataRoot != "" && strings.TrimSpace(tenantID) != "" {
+		candidate := filepath.Join(dataRoot, "tenants", tenantID, "home")
+		if _, err := os.Lstat(candidate); err == nil {
+			return candidate
+		}
+		if stored == "" {
+			return candidate
+		}
+	}
+	return stored
 }
 
 func removeContainedSubdir(parentDir, childName string) error {

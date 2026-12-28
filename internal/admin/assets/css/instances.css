@@ -294,15 +294,17 @@
   flex-direction: column;
   gap: 0.25rem;
   min-width: 130px;
+  max-width: 180px;
   font-variant-numeric: tabular-nums;
 }
 
 .quota-numbers {
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 0.4rem;
+  justify-content: flex-start;
+  gap: 0.3rem;
   font-size: 0.76rem;
+  white-space: nowrap;
 }
 
 .quota-used {
