@@ -23,8 +23,8 @@ USER root
 RUN if ! command -v ip >/dev/null 2>&1; then \
       apt-get update && apt-get install -y --no-install-recommends iproute2 && rm -rf /var/lib/apt/lists/*; \
     fi \
-    && mkdir -p /run/dsh-cloud /run/dsh-cloud-llm /home/dsh/.dsh /home/dsh/workspaces/default \
-    && chown -R 1000:1000 /home/dsh /run/dsh-cloud /run/dsh-cloud-llm
+    && mkdir -p /run/dsh-cloud /run/dsh-cloud-llm /home/harness/.dsh /workspace/default \
+    && chown -R 1000:1000 /home/harness /workspace /run/dsh-cloud /run/dsh-cloud-llm
 
 EXPOSE 3080 49983
 ENTRYPOINT []

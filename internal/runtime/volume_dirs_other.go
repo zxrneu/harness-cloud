@@ -14,10 +14,11 @@ func fchownDirFD(_, _, _ int) error {
 	return syscall.ENOSYS
 }
 
-// ensureTenantVolumeTree creates and optionally chowns tenantDir/{home,.dsh,workspaces,workspaces/default}
-// using path-based Lstat/Mkdir checks on non-Linux platforms where Go's stdlib syscall package does
-// not expose Openat/Mkdirat. Symlinks or non-directories at tenantDir or home fail closed; symlinks
-// or non-directories at .dsh, workspaces, or workspaces/default are left untouched.
+// ensureTenantVolumeTree creates and optionally chowns tenantDir/{home,.dsh} and the shared
+// tenantDir/workspaces/default hierarchy using path-based Lstat/Mkdir checks on non-Linux
+// platforms where Go's stdlib syscall package does not expose Openat/Mkdirat. Symlinks or
+// non-directories at tenantDir, home, or workspaces fail closed; symlinks or non-directories
+// at .dsh or workspaces/default are left untouched.
 func ensureTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirChownFunc) (string, error) {
 	if err := os.MkdirAll(tenantDir, 0o700); err != nil {
 		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
@@ -42,20 +43,14 @@ func ensureTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirCho
 	if _, err := ensureVolumeSubdirNoFollow(homeDir, ".dsh", chownDir); err != nil {
 		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, filepath.Join(homeDir, ".dsh"), err)
 	}
-	wsReal, err := ensureVolumeSubdirNoFollow(homeDir, "workspaces", chownDir)
-	if err != nil {
-		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, filepath.Join(homeDir, "workspaces"), err)
-	}
-	if wsReal {
-		wsDir := filepath.Join(homeDir, "workspaces")
-		if _, err := ensureVolumeSubdirNoFollow(wsDir, "default", chownDir); err != nil {
-			return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, filepath.Join(wsDir, "default"), err)
-		}
+	if _, err := ensureSharedWorkspaceUnderDir(driverLabel, tenantDir, chownDir); err != nil {
+		return "", err
 	}
 	return homeDir, nil
 }
 
-// ensurePiTenantVolumeTree creates and optionally chowns tenantDir/pi-home/{.pi/agent,.config/pi/server/default,workspaces/default}.
+// ensurePiTenantVolumeTree creates and optionally chowns tenantDir/pi-home/{.pi/agent,.config/pi/server/default}
+// and the shared tenantDir/workspaces/default hierarchy.
 func ensurePiTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirChownFunc) (string, error) {
 	if err := os.MkdirAll(tenantDir, 0o700); err != nil {
 		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
@@ -98,10 +93,40 @@ func ensurePiTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirC
 	if err := ensureNested(".config", "pi", "server", "default"); err != nil {
 		return "", err
 	}
-	if err := ensureNested("workspaces", "default"); err != nil {
+	if _, err := ensureSharedWorkspaceUnderDir(driverLabel, tenantDir, chownDir); err != nil {
 		return "", err
 	}
 	return homeDir, nil
+}
+
+// ensureSharedWorkspaceTree creates and optionally chowns tenantDir/workspaces/default shared by DSH and Pi.
+func ensureSharedWorkspaceTree(driverLabel, tenantDir string, chownDir volumeDirChownFunc) (string, error) {
+	if err := os.MkdirAll(tenantDir, 0o700); err != nil {
+		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
+	}
+	fi, err := os.Lstat(tenantDir)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", fmt.Errorf("%s: tenant dir %s is not a real directory", driverLabel, tenantDir)
+	}
+	return ensureSharedWorkspaceUnderDir(driverLabel, tenantDir, chownDir)
+}
+
+func ensureSharedWorkspaceUnderDir(driverLabel, tenantDir string, chownDir volumeDirChownFunc) (string, error) {
+	wsDir := filepath.Join(tenantDir, "workspaces")
+	wsReal, err := ensureVolumeSubdirNoFollow(tenantDir, "workspaces", chownDir)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure tenant workspaces dir %s: %w", driverLabel, wsDir, err)
+	}
+	if !wsReal {
+		return "", fmt.Errorf("%s: tenant workspaces dir %s is not a real directory", driverLabel, wsDir)
+	}
+	if _, err := ensureVolumeSubdirNoFollow(wsDir, "default", chownDir); err != nil {
+		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, filepath.Join(wsDir, "default"), err)
+	}
+	return wsDir, nil
 }
 
 // ensureVolumeSubdirNoFollow ensures a single direct child directory under parent without

@@ -100,15 +100,15 @@ RUN npm install -g --registry="${NPM_REGISTRY}" \
 
 # Unprivileged tenant user (uid 1000 matches rootless Podman --userns=keep-id:uid=1000,gid=1000).
 RUN userdel -r node 2>/dev/null || true \
-    && groupadd --gid 1000 dsh \
-    && useradd --uid 1000 --gid 1000 --home-dir /home/dsh --create-home --shell /bin/bash dsh \
-    && mkdir -p /opt/pi-roam /opt/dsh-cloud/pi-guest-shim /run/dsh-cloud /run/dsh-cloud-llm \
-    && chown -R 1000:1000 /home/dsh /opt/pi-roam /run/dsh-cloud /run/dsh-cloud-llm
+    && groupadd --gid 1000 harness \
+    && useradd --uid 1000 --gid 1000 --home-dir /home/harness --create-home --shell /bin/bash harness \
+    && mkdir -p /workspace/default /opt/pi-roam /opt/dsh-cloud/pi-guest-shim /run/dsh-cloud /run/dsh-cloud-llm \
+    && chown -R 1000:1000 /home/harness /workspace /opt/pi-roam /run/dsh-cloud /run/dsh-cloud-llm
 
 # Preinstall official Pi Roam standalone bundle (includes pinned Node 26, esbuild, and pi-env)
 # into /opt/pi-roam owned by 1000:1000 with non-group-writable permissions.
 RUN if [ "${INSTALL_PI_ROAM}" = "1" ]; then \
-      su -s /bin/bash dsh -c ' \
+      su -s /bin/bash harness -c ' \
         set -euo pipefail; \
         export HOME=/opt/pi-roam; \
         export XDG_DATA_HOME=/opt/pi-roam/share; \
@@ -132,8 +132,9 @@ RUN chmod 0755 /usr/local/bin/pi-cloud-entrypoint /opt/dsh-cloud/pi-guest-shim/s
     && chmod 0644 /etc/profile.d/dsh-cloud-llm.sh
 
 USER 1000:1000
-ENV HOME=/home/dsh \
-    PI_CODING_AGENT_DIR=/home/dsh/.pi/agent \
+ENV HOME=/home/harness \
+    PI_CODING_AGENT_DIR=/home/harness/.pi/agent \
+    PI_CLOUD_WORKSPACE_DIR=/workspace/default \
     DSH_CLOUD_PI_SHIM_ROOT=/opt/dsh-cloud/pi-guest-shim
 
 EXPOSE 3080

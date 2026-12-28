@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Pi Agent cloud guest entrypoint for dsh-cloud.
-# Initializes the per-tenant persistent /home/dsh layout (strict 0700 perms for Pi Roam),
-# merges admin-managed LLM providers into ~/.pi/agent/models.json and Pi Roam models.json,
-# then execs the lightweight pi-cloud-shim (:3080) which lazy-starts @agegr/pi-web and Pi Roam.
+# Pi Agent cloud guest entrypoint for harness-cloud.
+# Initializes the per-tenant persistent /home/harness (strict 0700 perms for Pi Roam) and shared
+# /workspace layout, merges admin-managed LLM providers into ~/.pi/agent/models.json and Pi Roam
+# models.json, then execs the lightweight pi-cloud-shim (:3080) which lazy-starts @agegr/pi-web and Pi Roam.
 
-export HOME="${HOME:-/home/dsh}"
+export HOME="${HOME:-/home/harness}"
 export PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}"
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
 export XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
 export XDG_STATE_HOME="${XDG_STATE_HOME:-${HOME}/.local/state}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${HOME}/.cache}"
 
-DEFAULT_WORKSPACE="${PI_CLOUD_WORKSPACE_DIR:-${HOME}/workspaces/default}"
+DEFAULT_WORKSPACE="${PI_CLOUD_WORKSPACE_DIR:-/workspace/default}"
 SHIM_ROOT="${DSH_CLOUD_PI_SHIM_ROOT:-/opt/dsh-cloud/pi-guest-shim}"
 
 mkdir -p \
@@ -38,7 +38,7 @@ chmod 0700 \
 
 # Expose per-boot LLM egress proxy credentials to login shells so Pi Roam's shell-env
 # plugin (which spawns a minimal-env login shell) resolves $DEEPSEEK_API_KEY in models.json.
-# Kept strictly in ephemeral /run/dsh-cloud (0700, wiped on stop), never persisted in /home/dsh.
+# Kept strictly in ephemeral /run/dsh-cloud (0700, wiped on stop), never persisted in /home/harness.
 if [[ -d /run/dsh-cloud ]]; then
   (
     umask 077

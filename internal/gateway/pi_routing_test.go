@@ -197,7 +197,7 @@ func TestGatewayPiWorkspaceSwitchSSORootRoutingAndAuthHeaderIsolation(t *testing
 	reqWake.Header.Set("Accept", "text/html")
 	reqWake.AddCookie(sessCookie)
 	mux.ServeHTTP(recWake, reqWake)
-	if recWake.Code != http.StatusOK || !strings.Contains(recWake.Body.String(), "Pi Agent (Pi Roam)") || !strings.Contains(recWake.Body.String(), "/home/dsh/.pi") {
+	if recWake.Code != http.StatusOK || !strings.Contains(recWake.Body.String(), "Pi Agent (Pi Roam)") || !strings.Contains(recWake.Body.String(), "/home/harness/.pi") || !strings.Contains(recWake.Body.String(), "/workspace") {
 		t.Fatalf("GET /w/pi-roam waking page unexpected: code=%d body=%s", recWake.Code, recWake.Body.String())
 	}
 	var wsCookie *http.Cookie

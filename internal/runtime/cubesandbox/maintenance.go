@@ -12,7 +12,7 @@ import (
 	"github.com/zxrneu/harness-cloud/internal/runtime"
 )
 
-// ComputeDiskUsage reports live /home/dsh disk consumption when running, or the cached pre-pause value when paused.
+// ComputeDiskUsage reports live /home/harness + /workspace disk consumption when running, or the cached pre-pause value when paused.
 func (d *Driver) ComputeDiskUsage(ctx context.Context, tenantID string) (runtime.DiskUsage, error) {
 	st, ok, err := d.resolveTenantState(ctx, tenantID, "")
 	if err != nil {
@@ -47,7 +47,7 @@ func (d *Driver) ComputeDiskUsage(ctx context.Context, tenantID string) (runtime
 	return runtime.DiskUsage{Exists: true}, nil
 }
 
-// ExportDshHome temporarily resumes the quiesced sandbox (without launching dsh), archives /home/dsh/.dsh
+// ExportDshHome temporarily resumes the quiesced sandbox (without launching dsh), archives /home/harness/.dsh
 // excluding cache/ and node_modules/, streams it via envd GET /files, and pauses the sandbox again.
 func (d *Driver) ExportDshHome(ctx context.Context, tenantID string, dst io.Writer) error {
 	st, cleanup, err := d.withMaintenanceSandbox(ctx, tenantID, false)
@@ -65,9 +65,9 @@ func (d *Driver) ExportDshHome(ctx context.Context, tenantID string, dst io.Writ
 	// Export only regular files and directories (skipping symlinks, sockets, FIFOs, cache/, and node_modules/)
 	// so the archive matches portal's local exporter and round-trips cleanly through ImportDshHome.
 	exportScript := fmt.Sprintf(`set -eu
-mkdir -p /home/dsh/.dsh
+mkdir -p /home/harness/.dsh
 rm -f %s
-cd /home/dsh/.dsh
+cd /home/harness/.dsh
 LIST=$(mktemp /tmp/dsh-export-list-XXXXXX)
 trap 'rm -f "$LIST"' EXIT
 find . \
@@ -102,7 +102,7 @@ fi
 }
 
 // ImportDshHome validates the incoming Desktop-compatible .dsh tar.gz archive on the control plane,
-// uploads it to the quiesced sandbox via envd, atomically swaps /home/dsh/.dsh, and re-pauses the sandbox.
+// uploads it to the quiesced sandbox via envd, atomically swaps /home/harness/.dsh, and re-pauses the sandbox.
 func (d *Driver) ImportDshHome(ctx context.Context, tenantID string, src io.Reader, maxUncompressedBytes int64) error {
 	verifiedArchive, err := runtime.ValidateAndBufferTarGz(src, maxUncompressedBytes)
 	if err != nil {
@@ -122,20 +122,20 @@ func (d *Driver) ImportDshHome(ctx context.Context, tenantID string, src io.Read
 
 	importScript := fmt.Sprintf(`set -eu
 umask 077
-STAGE=$(mktemp -d /home/dsh/.dsh-import-XXXXXX)
+STAGE=$(mktemp -d /home/harness/.dsh-import-XXXXXX)
 cleanup() { rm -rf "$STAGE" %s; }
 trap cleanup EXIT
 tar --no-same-owner --no-same-permissions -xzf %s -C "$STAGE"
 chmod 0700 "$STAGE"
-BACKUP="/home/dsh/.dsh.bak.$$"
+BACKUP="/home/harness/.dsh.bak.$$"
 HAD_BACKUP=0
-if [ -d /home/dsh/.dsh ]; then
-  mv /home/dsh/.dsh "$BACKUP"
+if [ -d /home/harness/.dsh ]; then
+  mv /home/harness/.dsh "$BACKUP"
   HAD_BACKUP=1
 fi
-if ! mv "$STAGE" /home/dsh/.dsh; then
+if ! mv "$STAGE" /home/harness/.dsh; then
   if [ "$HAD_BACKUP" = "1" ]; then
-    mv "$BACKUP" /home/dsh/.dsh || true
+    mv "$BACKUP" /home/harness/.dsh || true
   fi
   exit 1
 fi
@@ -227,10 +227,19 @@ func (d *Driver) withMaintenanceSandbox(ctx context.Context, tenantID string, cr
 }
 
 func (d *Driver) measureLiveDiskUsage(ctx context.Context, st TenantState) (runtime.DiskUsage, error) {
-	script := `if [ ! -d /home/dsh ]; then echo "0 0 0"; exit 0; fi
-BYTES=$(du -sb /home/dsh 2>/dev/null | awk '{print $1}')
-FILES=$(find /home/dsh -type f 2>/dev/null | wc -l)
-echo "1 ${BYTES:-0} ${FILES:-0}"
+	script := `EXISTS=0
+BYTES=0
+FILES=0
+for DIR in /home/harness /workspace; do
+  if [ -d "$DIR" ]; then
+    EXISTS=1
+    B=$(du -sb "$DIR" 2>/dev/null | awk '{print $1}')
+    F=$(find "$DIR" -type f 2>/dev/null | wc -l)
+    BYTES=$((BYTES + ${B:-0}))
+    FILES=$((FILES + ${F:-0}))
+  fi
+done
+echo "${EXISTS} ${BYTES} ${FILES}"
 `
 	res, err := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
 		Cmd:  "/bin/sh",

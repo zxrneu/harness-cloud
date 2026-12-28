@@ -298,10 +298,12 @@ func (m *Manager) bootInstance(ctx context.Context, key store.InstanceKey, minAw
 		publicURL = cfg.PublicBaseURL + "/"
 	}
 
+	workspacePath := filepath.Join(cfg.DataDir, "tenants", tenantID, "workspaces")
 	handle, err := m.driver.Start(ctx, runtime.StartSpec{
 		TenantID:           tenantID,
 		AgentType:          string(agentType),
 		VolumePath:         volumePath,
+		WorkspacePath:      workspacePath,
 		PublicBaseURL:      publicURL,
 		TrustedAuthority:   cfg.PublicAuthority(),
 		GatewaySecret:      gatewaySecret,

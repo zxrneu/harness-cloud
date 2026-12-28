@@ -127,7 +127,7 @@ func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "Public gateway HTTP listen address")
 	fs.StringVar(&cfg.LLMProxyListenAddr, "llm-proxy-listen", cfg.LLMProxyListenAddr, "Internal host LLM proxy listen address")
 	fs.StringVar(&cfg.PublicBaseURL, "public-url", cfg.PublicBaseURL, "Public origin URL advertised to browsers and DSH instances")
-	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Persistent directory for SQLite control-plane DB and tenant /home/dsh volumes")
+	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Persistent directory for SQLite control-plane DB and tenant home/workspace volumes")
 	fs.StringVar(&cfg.HostDataDir, "host-data-dir", cfg.HostDataDir, "Optional host path mapped to --data-dir when dsh-cloud runs inside a container via host socket")
 	fs.StringVar(&cfg.ContainerNetwork, "container-network", cfg.ContainerNetwork, "Optional shared container network for sibling tenant containers (direct container DNS instead of loopback -p)")
 	fs.StringVar(&cfg.Driver, "driver", cfg.Driver, "Runtime driver: podman, firecracker, cubesandbox, or local")

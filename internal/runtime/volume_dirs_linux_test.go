@@ -136,26 +136,20 @@ func startConcurrentRenameExchange(t *testing.T, parentDir, nameA, nameB string)
 func TestEnsureVolumeRenameat2TOCTOU(t *testing.T) {
 	const iterations = 2500
 
-	t.Run("LocalProcessDriver_WorkspacesWithoutHostDefault", func(t *testing.T) {
+	t.Run("LocalProcessDriver_WorkspacesDefaultTOCTOU", func(t *testing.T) {
 		dataDir := t.TempDir()
 		drv := NewLocalProcessDriver(LocalConfig{DataDir: dataDir})
-		homeDir, err := drv.EnsureVolume(context.Background(), "alice", 0)
-		if err != nil {
+		if _, err := drv.EnsureVolume(context.Background(), "alice", 0); err != nil {
 			t.Fatalf("initial EnsureVolume: %v", err)
 		}
-
-		// Remove workspaces/default before starting the swap so EnsureVolume must also execute
-		// mkdirat(wsFD, "default", 0700) under active renameat2(RENAME_EXCHANGE) contention.
-		if err := os.Remove(filepath.Join(homeDir, "workspaces", "default")); err != nil {
-			t.Fatalf("remove workspaces/default: %v", err)
-		}
+		wsDir := filepath.Join(dataDir, "tenants", "alice", "workspaces")
 		hostTarget := t.TempDir()
-		evilLink := filepath.Join(homeDir, "evil_link")
+		evilLink := filepath.Join(wsDir, "evil_default")
 		if err := os.Symlink(hostTarget, evilLink); err != nil {
-			t.Fatalf("symlink evil_link: %v", err)
+			t.Fatalf("symlink evil_default: %v", err)
 		}
 
-		stopSwap := startConcurrentRenameExchange(t, homeDir, "workspaces", "evil_link")
+		stopSwap := startConcurrentRenameExchange(t, wsDir, "default", "evil_default")
 		for i := 0; i < iterations; i++ {
 			if _, err := drv.EnsureVolume(context.Background(), "alice", 0); err != nil {
 				_, _ = stopSwap()
@@ -169,13 +163,9 @@ func TestEnsureVolumeRenameat2TOCTOU(t *testing.T) {
 		if swaps < 2 {
 			t.Fatalf("expected concurrent renameat2 swaps > 1, got %d", swaps)
 		}
-		escapedDefault := filepath.Join(hostTarget, "default")
-		if _, err := os.Lstat(escapedDefault); !os.IsNotExist(err) {
-			t.Fatalf("TOCTOU escape: EnsureVolume created %s outside tenant volume (lstat err=%v)", escapedDefault, err)
-		}
 	})
 
-	t.Run("PodmanDriver_WorkspacesWithoutHostDefault", func(t *testing.T) {
+	t.Run("PodmanDriver_PiConfigRenameat2TOCTOU", func(t *testing.T) {
 		dataDir := t.TempDir()
 		drv := NewPodmanDriver(PodmanConfig{
 			Binary:  "docker",
@@ -213,23 +203,23 @@ func TestEnsureVolumeRenameat2TOCTOU(t *testing.T) {
 			return nil
 		}
 
-		homeDir, err := drv.EnsureVolume(context.Background(), "bob", 0)
+		piHomeDir, err := drv.EnsureAgentVolume(context.Background(), "bob", "pi", 0)
 		if err != nil {
-			t.Fatalf("initial EnsureVolume: %v", err)
+			t.Fatalf("initial EnsureAgentVolume pi: %v", err)
 		}
-		if err := os.Remove(filepath.Join(homeDir, "workspaces", "default")); err != nil {
-			t.Fatalf("remove workspaces/default: %v", err)
+		if err := os.Remove(filepath.Join(piHomeDir, ".pi", "agent")); err != nil {
+			t.Fatalf("remove .pi/agent: %v", err)
 		}
-		evilLink := filepath.Join(homeDir, "evil_link")
+		evilLink := filepath.Join(piHomeDir, "evil_link")
 		if err := os.Symlink(hostTarget, evilLink); err != nil {
 			t.Fatalf("symlink evil_link: %v", err)
 		}
 
-		stopSwap := startConcurrentRenameExchange(t, homeDir, "workspaces", "evil_link")
+		stopSwap := startConcurrentRenameExchange(t, piHomeDir, ".pi", "evil_link")
 		for i := 0; i < iterations; i++ {
-			if _, err := drv.EnsureVolume(context.Background(), "bob", 0); err != nil {
+			if _, err := drv.EnsureAgentVolume(context.Background(), "bob", "pi", 0); err != nil {
 				_, _ = stopSwap()
-				t.Fatalf("EnsureVolume iter %d failed: %v", i, err)
+				t.Fatalf("EnsureAgentVolume iter %d failed: %v", i, err)
 			}
 		}
 		swaps, swapErr := stopSwap()
@@ -239,13 +229,13 @@ func TestEnsureVolumeRenameat2TOCTOU(t *testing.T) {
 		if swaps < 2 || fchownCount < iterations {
 			t.Fatalf("expected active concurrency: swaps=%d fchownCount=%d", swaps, fchownCount)
 		}
-		escapedDefault := filepath.Join(hostTarget, "default")
-		if _, err := os.Lstat(escapedDefault); !os.IsNotExist(err) {
-			t.Fatalf("TOCTOU escape: EnsureVolume created %s outside tenant volume (lstat err=%v)", escapedDefault, err)
+		escapedAgent := filepath.Join(hostTarget, "agent")
+		if _, err := os.Lstat(escapedAgent); !os.IsNotExist(err) {
+			t.Fatalf("TOCTOU escape: EnsureAgentVolume created %s outside tenant volume (lstat err=%v)", escapedAgent, err)
 		}
 	})
 
-	t.Run("PodmanDriver_WorkspacesWithPreexistingHostDefault", func(t *testing.T) {
+	t.Run("PodmanDriver_PiConfigWithPreexistingHostChild", func(t *testing.T) {
 		dataDir := t.TempDir()
 		drv := NewPodmanDriver(PodmanConfig{
 			Binary:  "docker",
@@ -257,13 +247,13 @@ func TestEnsureVolumeRenameat2TOCTOU(t *testing.T) {
 		drv.getgid = func() int { return 0 }
 
 		hostTarget := t.TempDir()
-		hostDefault := filepath.Join(hostTarget, "default")
-		if err := os.Mkdir(hostDefault, 0o700); err != nil {
-			t.Fatalf("mkdir hostDefault: %v", err)
+		hostAgent := filepath.Join(hostTarget, "agent")
+		if err := os.Mkdir(hostAgent, 0o700); err != nil {
+			t.Fatalf("mkdir hostAgent: %v", err)
 		}
 		forbiddenInodes := map[inodeID]string{
-			statInode(t, hostTarget):  "hostTarget",
-			statInode(t, hostDefault): "hostTarget/default",
+			statInode(t, hostTarget): "hostTarget",
+			statInode(t, hostAgent):  "hostTarget/agent",
 		}
 		var fchownCount int
 		drv.fchown = func(fd, uid, gid int) error {
@@ -288,20 +278,20 @@ func TestEnsureVolumeRenameat2TOCTOU(t *testing.T) {
 			return nil
 		}
 
-		homeDir, err := drv.EnsureVolume(context.Background(), "carol", 0)
+		piHomeDir, err := drv.EnsureAgentVolume(context.Background(), "carol", "pi", 0)
 		if err != nil {
-			t.Fatalf("initial EnsureVolume: %v", err)
+			t.Fatalf("initial EnsureAgentVolume pi: %v", err)
 		}
-		evilLink := filepath.Join(homeDir, "evil_link")
+		evilLink := filepath.Join(piHomeDir, "evil_link")
 		if err := os.Symlink(hostTarget, evilLink); err != nil {
 			t.Fatalf("symlink evil_link: %v", err)
 		}
 
-		stopSwap := startConcurrentRenameExchange(t, homeDir, "workspaces", "evil_link")
+		stopSwap := startConcurrentRenameExchange(t, piHomeDir, ".pi", "evil_link")
 		for i := 0; i < iterations; i++ {
-			if _, err := drv.EnsureVolume(context.Background(), "carol", 0); err != nil {
+			if _, err := drv.EnsureAgentVolume(context.Background(), "carol", "pi", 0); err != nil {
 				_, _ = stopSwap()
-				t.Fatalf("EnsureVolume iter %d failed: %v", i, err)
+				t.Fatalf("EnsureAgentVolume iter %d failed: %v", i, err)
 			}
 		}
 		swaps, swapErr := stopSwap()
@@ -396,11 +386,10 @@ func TestEnsureVolumeRenameat2TOCTOU(t *testing.T) {
 			return nil
 		}
 
-		homeDir, err := drv.EnsureVolume(context.Background(), "erin", 0)
-		if err != nil {
+		if _, err := drv.EnsureVolume(context.Background(), "erin", 0); err != nil {
 			t.Fatalf("initial EnsureVolume: %v", err)
 		}
-		wsDir := filepath.Join(homeDir, "workspaces")
+		wsDir := filepath.Join(dataDir, "tenants", "erin", "workspaces")
 		evilLink := filepath.Join(wsDir, "evil_default")
 		if err := os.Symlink(hostTarget, evilLink); err != nil {
 			t.Fatalf("symlink evil_default: %v", err)
@@ -506,11 +495,12 @@ func TestEnsureVolumeProductionFchownPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureVolume production fchown path failed: %v", err)
 	}
+	wsDir := filepath.Join(filepath.Dir(homeDir), "workspaces")
 	for _, want := range []string{
 		homeDir,
 		filepath.Join(homeDir, ".dsh"),
-		filepath.Join(homeDir, "workspaces"),
-		filepath.Join(homeDir, "workspaces", "default"),
+		wsDir,
+		filepath.Join(wsDir, "default"),
 	} {
 		fi, err := os.Lstat(want)
 		if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
@@ -553,8 +543,9 @@ func TestEnsureVolumeNoFDLeaks(t *testing.T) {
 	outside := t.TempDir()
 	_ = os.RemoveAll(filepath.Join(symChildHome, ".dsh"))
 	_ = os.Symlink(outside, filepath.Join(symChildHome, ".dsh"))
-	_ = os.RemoveAll(filepath.Join(symChildHome, "workspaces"))
-	_ = os.Symlink(outside, filepath.Join(symChildHome, "workspaces"))
+	symChildWSDefault := filepath.Join(dataDir, "tenants", "fd-sym-child", "workspaces", "default")
+	_ = os.RemoveAll(symChildWSDefault)
+	_ = os.Symlink(outside, symChildWSDefault)
 
 	badHomeTenant := filepath.Join(dataDir, "tenants", "fd-bad-home")
 	_ = os.MkdirAll(badHomeTenant, 0o700)
@@ -609,18 +600,17 @@ func TestEnsureVolumeFIFOSkippedWithoutBlocking(t *testing.T) {
 		return nil
 	}
 
-	homeDir, err := drv.EnsureVolume(context.Background(), "fifo-user", 0)
-	if err != nil {
+	if _, err := drv.EnsureVolume(context.Background(), "fifo-user", 0); err != nil {
 		t.Fatalf("initial EnsureVolume: %v", err)
 	}
-	wsDir := filepath.Join(homeDir, "workspaces")
-	if err := os.RemoveAll(wsDir); err != nil {
-		t.Fatalf("remove workspaces: %v", err)
+	wsDefault := filepath.Join(dataDir, "tenants", "fifo-user", "workspaces", "default")
+	if err := os.RemoveAll(wsDefault); err != nil {
+		t.Fatalf("remove workspaces/default: %v", err)
 	}
-	if err := syscall.Mkfifo(wsDir, 0o600); err != nil {
-		t.Fatalf("mkfifo workspaces: %v", err)
+	if err := syscall.Mkfifo(wsDefault, 0o600); err != nil {
+		t.Fatalf("mkfifo workspaces/default: %v", err)
 	}
 	if _, err := drv.EnsureVolume(context.Background(), "fifo-user", 0); err != nil {
-		t.Fatalf("EnsureVolume with FIFO at workspaces failed: %v", err)
+		t.Fatalf("EnsureVolume with FIFO at workspaces/default failed: %v", err)
 	}
 }

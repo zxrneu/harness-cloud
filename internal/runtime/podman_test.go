@@ -104,10 +104,11 @@ func TestPodmanDriverHostDataDirTranslationAndEscapeGuard(t *testing.T) {
 		t.Fatal("expected podman-remote run invocation")
 	}
 
-	wantVol := filepath.Join(hostDataDir, "tenants", "alice", "home") + ":/home/dsh:rw"
+	wantVol := filepath.Join(hostDataDir, "tenants", "alice", "home") + ":/home/harness:rw"
+	wantWS := filepath.Join(hostDataDir, "tenants", "alice", "workspaces") + ":/workspace:rw"
 	wantSecret := filepath.Join(hostDataDir, "runtime-secrets", "alice", "secret") + ":/run/dsh-cloud:rw"
 	wantLLM := filepath.Join(hostDataDir, "runtime-secrets", "alice", "llm") + ":/run/dsh-cloud-llm:ro"
-	for _, want := range []string{wantVol, wantSecret, wantLLM, "--userns=keep-id:uid=1000,gid=1000", "--network=pasta:--map-host-loopback,169.254.1.2"} {
+	for _, want := range []string{wantVol, wantWS, wantSecret, wantLLM, "HOME=/home/harness", "DSH_HOME=/home/harness/.dsh", "DSH_CLOUD_DEFAULT_WORKSPACE=/workspace/default", "--userns=keep-id:uid=1000,gid=1000", "--network=pasta:--map-host-loopback,169.254.1.2"} {
 		if !slices.Contains(runArgs, want) {
 			t.Fatalf("missing expected arg %q in %v", want, runArgs)
 		}
@@ -353,16 +354,17 @@ func TestPodmanDriverEnsureVolumeDanglingAndValidSymlinkSafety(t *testing.T) {
 		return nil
 	}
 
-	// 1. Fresh volume creates and chowns home, workspaces, workspaces/default, and .dsh.
+	// 1. Fresh volume creates and chowns home, .dsh, shared workspaces, and workspaces/default.
 	homeDir, err := d.EnsureVolume(context.Background(), "frank", 0)
 	if err != nil {
 		t.Fatalf("initial EnsureVolume: %v", err)
 	}
 	dshDir := filepath.Join(homeDir, ".dsh")
+	wsDir := filepath.Join(dataDir, "tenants", "frank", "workspaces")
 	for _, want := range []string{
 		homeDir,
-		filepath.Join(homeDir, "workspaces"),
-		filepath.Join(homeDir, "workspaces", "default"),
+		wsDir,
+		filepath.Join(wsDir, "default"),
 		dshDir,
 	} {
 		if !chowned[want] {
@@ -430,7 +432,7 @@ func TestPodmanDriverEnsureVolumeWorkspacesAndHomeSymlinkSafety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initial EnsureVolume: %v", err)
 	}
-	wsDir := filepath.Join(homeDir, "workspaces")
+	wsDir := filepath.Join(dataDir, "tenants", "grace", "workspaces")
 	wsDefault := filepath.Join(wsDir, "default")
 	dshDir := filepath.Join(homeDir, ".dsh")
 	for _, want := range []string{homeDir, dshDir, wsDir, wsDefault} {
@@ -449,8 +451,7 @@ func TestPodmanDriverEnsureVolumeWorkspacesAndHomeSymlinkSafety(t *testing.T) {
 		}
 	}
 
-	// 2. workspaces -> hostDirWithDefault (containing pre-existing default/):
-	//    must NEVER lchown workspaces, workspaces/default, hostDirWithDefault, or hostDirWithDefault/default.
+	// 2. Shared workspaces -> hostDirWithDefault must fail closed and NEVER lchown target or target/default.
 	hostWithDefault := t.TempDir()
 	hostDefault := filepath.Join(hostWithDefault, "default")
 	if err := os.Mkdir(hostDefault, 0o700); err != nil {
@@ -463,8 +464,8 @@ func TestPodmanDriverEnsureVolumeWorkspacesAndHomeSymlinkSafety(t *testing.T) {
 		t.Fatalf("symlink workspaces -> hostWithDefault: %v", err)
 	}
 	clear(chowned)
-	if _, err := d.EnsureVolume(context.Background(), "grace", 0); err != nil {
-		t.Fatalf("EnsureVolume with workspaces -> hostWithDefault failed: %v", err)
+	if _, err := d.EnsureVolume(context.Background(), "grace", 0); err == nil {
+		t.Fatal("expected EnsureVolume with symlinked shared workspaces to fail closed")
 	}
 	for _, forbidden := range []string{wsDir, wsDefault, hostWithDefault, hostDefault} {
 		if chowned[forbidden] {
@@ -472,8 +473,7 @@ func TestPodmanDriverEnsureVolumeWorkspacesAndHomeSymlinkSafety(t *testing.T) {
 		}
 	}
 
-	// 3. workspaces -> hostDirWithoutDefault:
-	//    must NEVER create hostDirWithoutDefault/default and must NEVER lchown workspaces or workspaces/default.
+	// 3. Shared workspaces -> hostDirWithoutDefault must fail closed and NEVER create hostDirWithoutDefault/default.
 	hostWithoutDefault := t.TempDir()
 	if err := os.Remove(wsDir); err != nil {
 		t.Fatalf("remove workspaces symlink: %v", err)
@@ -482,8 +482,8 @@ func TestPodmanDriverEnsureVolumeWorkspacesAndHomeSymlinkSafety(t *testing.T) {
 		t.Fatalf("symlink workspaces -> hostWithoutDefault: %v", err)
 	}
 	clear(chowned)
-	if _, err := d.EnsureVolume(context.Background(), "grace", 0); err != nil {
-		t.Fatalf("EnsureVolume with workspaces -> hostWithoutDefault failed: %v", err)
+	if _, err := d.EnsureVolume(context.Background(), "grace", 0); err == nil {
+		t.Fatal("expected EnsureVolume with symlinked shared workspaces to fail closed")
 	}
 	escapedDefault := filepath.Join(hostWithoutDefault, "default")
 	if _, err := os.Lstat(escapedDefault); !os.IsNotExist(err) {
@@ -495,32 +495,32 @@ func TestPodmanDriverEnsureVolumeWorkspacesAndHomeSymlinkSafety(t *testing.T) {
 		}
 	}
 
-	// 4. Dangling workspaces symlink must succeed without EEXIST and must NOT lchown workspaces or workspaces/default.
+	// 4. Dangling workspaces/default symlink inside real workspaces must succeed and remain untouched.
 	if err := os.Remove(wsDir); err != nil {
 		t.Fatalf("remove workspaces symlink: %v", err)
 	}
+	if err := os.Mkdir(wsDir, 0o700); err != nil {
+		t.Fatalf("mkdir workspaces: %v", err)
+	}
 	const danglingTarget = "/nonexistent/workspaces/target"
-	if err := os.Symlink(danglingTarget, wsDir); err != nil {
-		t.Fatalf("create dangling workspaces symlink: %v", err)
+	if err := os.Symlink(danglingTarget, wsDefault); err != nil {
+		t.Fatalf("create dangling workspaces/default symlink: %v", err)
 	}
 	clear(chowned)
 	if _, err := d.EnsureVolume(context.Background(), "grace", 0); err != nil {
-		t.Fatalf("EnsureVolume with dangling workspaces symlink failed: %v", err)
+		t.Fatalf("EnsureVolume with dangling workspaces/default symlink failed: %v", err)
 	}
-	if chowned[wsDir] || chowned[wsDefault] {
-		t.Fatalf("dangling workspaces symlink must not be chowned: %v", chowned)
+	if !chowned[wsDir] || chowned[wsDefault] {
+		t.Fatalf("expected workspaces chowned and dangling default untouched: %v", chowned)
 	}
-	if target, err := os.Readlink(wsDir); err != nil || target != danglingTarget {
-		t.Fatalf("expected dangling workspaces symlink to remain %q, got target=%q err=%v", danglingTarget, target, err)
+	if target, err := os.Readlink(wsDefault); err != nil || target != danglingTarget {
+		t.Fatalf("expected dangling workspaces/default symlink to remain %q, got target=%q err=%v", danglingTarget, target, err)
 	}
 
-	// 5. Real workspaces dir with symlinked default child must chown workspaces but never default or its target.
+	// 5. Real workspaces dir with symlinked default child pointing to host dir must never chown default or its target.
 	hostDefaultTarget := t.TempDir()
-	if err := os.Remove(wsDir); err != nil {
-		t.Fatalf("remove dangling workspaces symlink: %v", err)
-	}
-	if err := os.Mkdir(wsDir, 0o700); err != nil {
-		t.Fatalf("mkdir workspaces: %v", err)
+	if err := os.Remove(wsDefault); err != nil {
+		t.Fatalf("remove dangling workspaces/default symlink: %v", err)
 	}
 	if err := os.Symlink(hostDefaultTarget, wsDefault); err != nil {
 		t.Fatalf("symlink workspaces/default: %v", err)
@@ -697,7 +697,11 @@ func TestPodmanDriverPiStartStopAndLogsIsolation(t *testing.T) {
 	for _, want := range []string{
 		"--name dsh-cloud-alice-pi",
 		"--label dsh.cloud.agent=pi",
-		"-e PI_CODING_AGENT_DIR=/home/dsh/.pi/agent",
+		filepath.Join(dataDir, "tenants", "alice", "pi-home") + ":/home/harness:rw",
+		filepath.Join(dataDir, "tenants", "alice", "workspaces") + ":/workspace:rw",
+		"-e HOME=/home/harness",
+		"-e PI_CODING_AGENT_DIR=/home/harness/.pi/agent",
+		"-e PI_CLOUD_WORKSPACE_DIR=/workspace/default",
 		"-e DSH_CLOUD_LLM_MODELS_JSON=/run/dsh-cloud-llm/models.json",
 		"-e DSH_CLOUD_DEFAULT_PROVIDER=dsh-cloud",
 		"-e DSH_CLOUD_DEFAULT_MODEL=deepseek-chat",

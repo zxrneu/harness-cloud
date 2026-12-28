@@ -377,7 +377,7 @@ export function createShimServer(options = {}) {
     .filter(Boolean);
   const publicBaseURL = String(options.publicBaseURL ?? process.env.DSH_CLOUD_PUBLIC_URL ?? '').trim();
   const publicHostForRoam = resolveRoamPublicHost(trustedHosts, publicBaseURL);
-  const workspaceDir = options.workspaceDir || process.env.PI_CLOUD_WORKSPACE_DIR || '/home/dsh/workspaces/default';
+  const workspaceDir = options.workspaceDir || process.env.PI_CLOUD_WORKSPACE_DIR || '/workspace/default';
   const piWebBin = options.piWebBin || process.env.PI_WEB_BIN || 'pi-web';
   const piRoamBin = options.piRoamBin || process.env.PI_ROAM_BIN || 'pi-roam';
 
@@ -392,7 +392,7 @@ export function createShimServer(options = {}) {
         PI_WEB_NO_OPEN: '1',
         PI_WEB_SKIP_VERSION_CHECK: '1',
         PI_WEB_ALLOWED_HOSTS: allowedHosts,
-        PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR || `${process.env.HOME || '/home/dsh'}/.pi/agent`,
+        PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR || `${process.env.HOME || '/home/harness'}/.pi/agent`,
       });
       console.error(`[pi-cloud-shim] lazy-starting @agegr/pi-web on 127.0.0.1:${piWebPort}`);
       return spawn(piWebBin, ['--hostname', '127.0.0.1', '--port', String(piWebPort), '--no-open'], {
@@ -409,10 +409,10 @@ export function createShimServer(options = {}) {
     bootTimeoutMs: 45000,
     spawnFn: () => {
       const env = buildBackendEnv({
-        XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME || `${process.env.HOME || '/home/dsh'}/.config`,
-        XDG_DATA_HOME: process.env.XDG_DATA_HOME || `${process.env.HOME || '/home/dsh'}/.local/share`,
-        XDG_STATE_HOME: process.env.XDG_STATE_HOME || `${process.env.HOME || '/home/dsh'}/.local/state`,
-        XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || `${process.env.HOME || '/home/dsh'}/.cache`,
+        XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME || `${process.env.HOME || '/home/harness'}/.config`,
+        XDG_DATA_HOME: process.env.XDG_DATA_HOME || `${process.env.HOME || '/home/harness'}/.local/share`,
+        XDG_STATE_HOME: process.env.XDG_STATE_HOME || `${process.env.HOME || '/home/harness'}/.local/state`,
+        XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || `${process.env.HOME || '/home/harness'}/.cache`,
       });
       const args = ['server', '--host', '127.0.0.1', '--port', String(piRoamPort)];
       if (publicHostForRoam) {

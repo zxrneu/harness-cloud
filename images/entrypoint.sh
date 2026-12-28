@@ -2,11 +2,12 @@
 set -euo pipefail
 
 # Standard DSH cloud guest entrypoint.
-# Initializes the per-tenant persistent /home/dsh layout on first boot, then execs unmodified `dsh web`.
+# Initializes the per-tenant persistent /home/harness and shared /workspace layout on first boot,
+# then execs unmodified `dsh web`.
 
-export HOME="${HOME:-/home/dsh}"
+export HOME="${HOME:-/home/harness}"
 export DSH_HOME="${DSH_HOME:-${HOME}/.dsh}"
-DEFAULT_WORKSPACE="${DSH_CLOUD_DEFAULT_WORKSPACE:-${HOME}/workspaces/default}"
+DEFAULT_WORKSPACE="${DSH_CLOUD_DEFAULT_WORKSPACE:-/workspace/default}"
 DSH_ROOT="${DSH_CLOUD_APP_ROOT:-/opt/dsh}"
 DSH_CLOUD_ROOT="${DSH_CLOUD_ROOT:-/opt/dsh-cloud}"
 CLOUD_PATCH="${DSH_CLOUD_PATCH:-${DSH_CLOUD_ROOT}/images/cloud-guest.patch.yml}"

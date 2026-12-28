@@ -6,12 +6,12 @@ English | [中文](README.zh.md)
 
 `harness-cloud` (formerly `dsh-cloud`) is a single-binary Go control plane, reverse proxy gateway, and host-side LLM egress proxy that runs multiple Coding Agent Harnesses on demand inside per-tenant isolated runtimes:
 
-- **DeepSeek Harness (`dsh`)**: Runs unmodified standard `dsh --profile web` mounted under `/u/<tenant>/`, with a dedicated persistent `/home/dsh` volume (`.dsh` + `workspaces/`).
-- **Pi Agent (`pi`)**: Preinstalls `@earendil-works/pi-coding-agent` (`pi` CLI), `@agegr/pi-web` (`/w/pi-web`), and official **Pi Roam** (`/w/pi-roam` with seamless owner SSO) inside an isolated per-tenant `pi-home` volume (`.pi/agent` + `.config/pi`), sharing tenant quotas and the host LLM egress proxy while running independently alongside DSH.
+- **DeepSeek Harness (`dsh`)**: Runs unmodified standard `dsh --profile web` mounted under `/u/<tenant>/`, with a dedicated persistent `/home/harness` volume (`.dsh/`) and shared `/workspace` project root.
+- **Pi Agent (`pi`)**: Preinstalls `@earendil-works/pi-coding-agent` (`pi` CLI), `@agegr/pi-web` (`/w/pi-web`), and official **Pi Roam** (`/w/pi-roam` with seamless owner SSO) inside an isolated per-tenant `pi-home` volume (`/home/harness` containing `.pi/agent` + `.config/pi`) while sharing the tenant's `/workspace` directory and quotas alongside DSH.
 
 Supported execution backends:
 - **Phase 1 — Podman / Docker (`--driver podman`)**: Rootless per-tenant containers supporting both DSH and Pi Agent with cgroup limits, pasta network isolation, and inner sandboxing.
-- **Phase 2 — Firecracker MicroVM (`--driver firecracker`)**: Linux KVM MicroVMs with read-only `ext4` rootfs, per-tenant sparse `ext4` `/home/dsh`, `virtio-vsock` ingress, and `nftables` TAP egress isolation (`bwrap` + `Landlock`).
+- **Phase 2 — Firecracker MicroVM (`--driver firecracker`)**: Linux KVM MicroVMs with read-only `ext4` rootfs, per-tenant sparse `ext4` `/home/harness` and optional `/workspace`, `virtio-vsock` ingress, and `nftables` TAP egress isolation (`bwrap` + `Landlock`).
 - **CubeSandbox MicroVM (`--driver cubesandbox`)**: Direct E2B-compatible CubeAPI + CubeProxy/`envd` remote KVM MicroVM management (see [`docs/cubesandbox-driver.zh.md`](docs/cubesandbox-driver.zh.md)).
 - **Local Development (`--driver local`)**: Per-tenant isolated host Node.js child processes for fast DSH iteration on macOS or Linux without container builds.
 
@@ -19,7 +19,7 @@ Supported execution backends:
 
 ## Architecture
 
-- **Per-tenant, per-agent isolation**: Each tenant owns isolated persistent volumes (`home/` for DSH, `pi-home/` for Pi Agent) and independent on-demand containers while sharing tenant disk and LLM token quotas.
+- **Per-tenant, per-agent isolation with shared workspaces**: Each tenant owns isolated engine homes (`home/` for DSH, `pi-home/` for Pi Agent, each mounted at `/home/harness`) plus a shared `workspaces/` volume mounted at `/workspace` (default cwd `/workspace/default`), with independent on-demand containers and unified tenant disk and LLM token quotas.
 - **Single-domain multi-workspace gateway**: Serves DSH under `/u/<tenant>/` and Pi Web / Pi Roam at root `/` via `/w/pi-web` and `/w/pi-roam` (deterministic subpath routing, Pi Roam automatic owner SSO, PWA Service Worker neutralization, bidirectional WebSocket tunneling, singleflight cold-start coalescing, and a waking screen).
 - **Unified authentication and private upstream secret**: Verifies HS256 gateway session cookies or RS256 OIDC JWTs (via JWKS), rejects cross-tenant access with `403`, strips spoofed `x-dsh-cloud-*` headers, and injects a per-boot 256-bit secret verified in constant time by [`@deepseek-ai/dsh-cloud-guest`](guest-plugin/README.md) (DSH) and [`pi-guest-shim`](pi-guest-shim/server.mjs) (Pi).
 - **Host LLM egress proxy & Admin LLM Catalog**: Issues per-boot `dsh_vt_*` virtual tokens per `(tenant, agentType)`. Supports legacy single-upstream fallback (`DEEPSEEK_API_KEY` + `HARNESS_CLOUD_UPSTREAM_LLM_URL`) and centrally managed multi-provider catalogs in `/admin` (rendered into `cloud-llm.patch.yml` for DSH and `models.json` with `$DEEPSEEK_API_KEY` interpolation for Pi, while preserving user BYOK providers).
@@ -138,7 +138,7 @@ Administrators can monitor and operate all tenant instances directly from `/admi
 - **Single-instance lifecycle**: Start, stop, or restart individual tenants. Stopping or restarting an instance with active tasks returns `409 Conflict` and prompts for explicit `force=1` confirmation.
 - **Tenant provisioning & live quotas**: Pre-create tenants with optional custom LLM token/disk quotas and an optional "start immediately" flag; update per-tenant `llmTokenQuota` / `diskQuotaBytes` or reset `llmTokensUsed` (token quota edits and resets take immediate effect in `llmproxy`).
 - **On-demand disk usage & logs**: Inspect tenant volume usage on demand (`GET .../disk-usage`) and view recent stdout/stderr logs (`GET .../logs?tail=200`) via `podman logs` (`--driver podman`) or the bounded in-memory ring buffer (`--driver local`; Firecracker Phase 1 reports unsupported gracefully).
-- **Dual-mode tenant deletion**: Stops/quiesces the instance and deletes SQLite control-plane records plus `runtime-secrets/<tenant>`. Host `/home/dsh` volumes are preserved by default; deleting the host volume requires explicit opt-in (`deleteVolume=true`) and exact `confirmTenantId` confirmation, strictly confined to `<data-dir>/tenants/<tenant>`.
+- **Dual-mode tenant deletion**: Stops/quiesces the instance and deletes SQLite control-plane records plus `runtime-secrets/<tenant>`. Host tenant volumes are preserved by default; deleting the host volume requires explicit opt-in (`deleteVolume=true`) and exact `confirmTenantId` confirmation, strictly confined to `<data-dir>/tenants/<tenant>`.
 
 ### Dynamic Runtime Configuration (`runtime-config.json`)
 
@@ -298,9 +298,14 @@ Requires `dsh_cloud_admin_session` cookie (from `/admin/login`) or `Authorizatio
 <data-dir>/
 ├── dsh-cloud.sqlite                 # Control-plane DB (WAL mode): tenants, instances, llm_providers
 ├── runtime-config.json              # Dynamic runtime override file (0600, host-editable & hot-reloadable)
-├── tenants/<tenant>/home/           # Persistent volume mounted as /home/dsh
-│   ├── .dsh/                        # Standard $DSH_HOME (compatible with Desktop ~/.dsh)
-│   └── workspaces/default/          # Default agent workspace directory
+├── tenants/<tenant>/
+│   ├── home/                        # DSH persistent home mounted as /home/harness
+│   │   └── .dsh/                    # Standard $DSH_HOME (compatible with Desktop ~/.dsh)
+│   ├── pi-home/                     # Pi persistent home mounted as /home/harness
+│   │   ├── .pi/agent/               # Pi Agent config, sessions, and merged models.json
+│   │   └── .config/pi/server/default/
+│   └── workspaces/                  # Shared project workspace mounted as /workspace in both DSH and Pi
+│       └── default/                 # Default working directory (/workspace/default)
 └── runtime-secrets/<tenant>/        # Ephemeral per-boot files (0700/0600, wiped on every boot)
     ├── secret/gateway-secret        # Mounted :rw at /run/dsh-cloud; unlinked immediately by @deepseek-ai/dsh-cloud-guest
     ├── llm/cloud-llm.patch.yml      # Mounted :ro at /run/dsh-cloud-llm (Podman)

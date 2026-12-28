@@ -176,12 +176,40 @@ func TestMultiAgentPiLifecycleProvisionQuotasAndDelete(t *testing.T) {
 		t.Fatalf("expected RunningCount=2 (dsh + pi), got %d", mgr.RunningCount())
 	}
 
-	// Verify Pi StartSpec received rendered models.json and default provider/model.
+	// Verify both DSH and Pi StartSpecs share the same tenant workspaces directory, and Pi got models.json.
 	drv.mu.Lock()
+	dshSpec := drv.specs["alice:dsh"]
 	piSpec := drv.specs["alice:pi"]
 	drv.mu.Unlock()
+	wantSharedWS := filepath.Join(dir, "tenants", "alice", "workspaces")
+	if dshSpec.WorkspacePath != wantSharedWS || piSpec.WorkspacePath != wantSharedWS {
+		t.Fatalf("expected shared WorkspacePath=%q for both agents, got dsh=%q pi=%q", wantSharedWS, dshSpec.WorkspacePath, piSpec.WorkspacePath)
+	}
 	if piSpec.PiModelsFile == "" || piSpec.DefaultLLMProvider != "deepseek" || piSpec.DefaultLLMModel != "deepseek-chat" {
 		t.Fatalf("unexpected Pi StartSpec: models=%q defProv=%q defModel=%q", piSpec.PiModelsFile, piSpec.DefaultLLMProvider, piSpec.DefaultLLMModel)
+	}
+
+	// Verify shared workspace files count toward dsh, pi, and all (without double-counting in all).
+	if err := os.MkdirAll(filepath.Join(wantSharedWS, "default"), 0o700); err != nil {
+		t.Fatalf("mkdir shared workspaces/default: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wantSharedWS, "default", "shared.txt"), []byte("1234567890"), 0o600); err != nil {
+		t.Fatalf("write shared workspace file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tenants", "alice", "home", "dsh.txt"), []byte("12345"), 0o600); err != nil {
+		t.Fatalf("write dsh file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tenants", "alice", "pi-home", "pi.txt"), []byte("123"), 0o600); err != nil {
+		t.Fatalf("write pi file: %v", err)
+	}
+	if uDSH, err := mgr.ComputeDiskUsageForAgent(ctx, "alice", "dsh"); err != nil || uDSH.UsedBytes != 15 || uDSH.FileCount != 2 {
+		t.Fatalf("dsh disk usage (home + shared workspaces): got %+v err=%v", uDSH, err)
+	}
+	if uPi, err := mgr.ComputeDiskUsageForAgent(ctx, "alice", "pi"); err != nil || uPi.UsedBytes != 13 || uPi.FileCount != 2 {
+		t.Fatalf("pi disk usage (pi-home + shared workspaces): got %+v err=%v", uPi, err)
+	}
+	if uAll, err := mgr.ComputeDiskUsageForAgent(ctx, "alice", "all"); err != nil || uAll.UsedBytes != 18 || uAll.FileCount != 3 {
+		t.Fatalf("all disk usage (home + pi-home + shared workspaces, no double count): got %+v err=%v", uAll, err)
 	}
 
 	// ReadInstanceLogsForAgent routes through MultiAgentDriver.ReadLogsForAgent.

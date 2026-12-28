@@ -254,7 +254,7 @@ func (f *fakeCubeCluster) proxyHandler() http.Handler {
 			stdout := ""
 			script := strings.Join(envelope.Process.Args, " ")
 			switch {
-			case strings.Contains(script, "du -sb /home/dsh"):
+			case strings.Contains(script, "for DIR in /home/harness /workspace"):
 				stdout = "1 4096 7\n"
 			case strings.Contains(script, "tail -n"):
 				stdout = "line1\nline2\n"

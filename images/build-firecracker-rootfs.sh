@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Phase 2 Firecracker rootfs exporter: converts the same dsh-cloud OCI image into a read-only ext4
-# root filesystem image paired with a minimal PID-1 guest init mounting /dev/vdb -> /home/dsh and
-# forwarding virtio-vsock port 3080 to the guest DSH Web listener.
+# Phase 2 Firecracker rootfs exporter: converts the same harness-cloud OCI image into a read-only ext4
+# root filesystem image paired with a minimal PID-1 guest init mounting /dev/vdb -> /home/harness (and
+# optional /dev/vdc -> /workspace) and forwarding virtio-vsock port 3080 to the guest DSH Web listener.
 #
 # Usage (on a Linux host with podman and e2fsprogs):
 #   ./cloud/images/build-firecracker-rootfs.sh <oci-image-tag> <output-rootfs.ext4> [size-mb]
@@ -38,17 +38,21 @@ set -eu
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-mkdir -p /dev/pts /run/dsh-cloud /home/dsh
+mkdir -p /dev/pts /run/dsh-cloud /home/harness /workspace/default
 mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /run
 mkdir -p /run/dsh-cloud
 if [ -b /dev/vdb ]; then
-  mount -t ext4 -o noatime /dev/vdb /home/dsh
+  mount -t ext4 -o noatime /dev/vdb /home/harness
 fi
-chown 1000:1000 /home/dsh /run/dsh-cloud
+if [ -b /dev/vdc ]; then
+  mount -t ext4 -o noatime /dev/vdc /workspace
+fi
+mkdir -p /workspace/default
+chown 1000:1000 /home/harness /workspace /workspace/default /run/dsh-cloud
 # Phase 2: guest agent reads per-boot secret & env over virtio-vsock control channel,
 # forwards vsock:3080 <-> 127.0.0.1:3080, and execs /usr/local/bin/dsh-cloud-entrypoint as uid 1000.
-exec su -s /bin/bash dsh -c "/usr/local/bin/dsh-cloud-entrypoint"
+exec su -s /bin/bash harness -c "/usr/local/bin/dsh-cloud-entrypoint"
 EOF
 chmod 0755 "${ROOTFS_DIR}/sbin/dsh-init"
 

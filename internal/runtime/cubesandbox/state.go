@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// DiskUsageCache stores the last observed /home/dsh disk consumption recorded before pausing a tenant.
+// DiskUsageCache stores the last observed /home/harness + /workspace disk consumption recorded before pausing a tenant.
 type DiskUsageCache struct {
 	UsedBytes  int64     `json:"usedBytes"`
 	FileCount  int       `json:"fileCount"`

@@ -6,12 +6,12 @@
 
 `harness-cloud`（原名 `dsh-cloud`）是单二进制 Go 控制面、反向代理网关与宿主侧 LLM 出口代理，用于在每租户隔离的运行时内按需编排多款 Coding Agent Harness：
 
-- **DeepSeek Harness (`dsh`)**：运行未分叉的标准 `dsh --profile web`（挂在 `/u/<tenant>/`），每租户独占持久化 `/home/dsh` 卷（含 `.dsh` 与 `workspaces/`）。
-- **Pi Agent (`pi`)**：内置 `@earendil-works/pi-coding-agent`（`pi` CLI）、`@agegr/pi-web`（`/w/pi-web`）与官方 **Pi Roam**（`/w/pi-roam`，含自动 Owner SSO 登录），每租户独占独立持久化 `pi-home` 卷（挂在 `/home/dsh`，含 `.pi/agent` 与 `.config/pi`），与 DSH 共享租户配额和宿主侧 LLM 代理，可同租户并发运行与一键切换。
+- **DeepSeek Harness (`dsh`)**：运行未分叉的标准 `dsh --profile web`（挂在 `/u/<tenant>/`），每租户独占持久化 `/home/harness` 卷（含 `.dsh/`）与共享 `/workspace` 工作区目录。
+- **Pi Agent (`pi`)**：内置 `@earendil-works/pi-coding-agent`（`pi` CLI）、`@agegr/pi-web`（`/w/pi-web`）与官方 **Pi Roam**（`/w/pi-roam`，含自动 Owner SSO 登录），每租户独占独立持久化 `pi-home` 卷（挂在 `/home/harness`，含 `.pi/agent` 与 `.config/pi`），同时与 DSH 共享租户 `/workspace` 项目目录、磁盘/Token 配额和宿主侧 LLM 代理，可同租户并发运行与一键切换。
 
 支持四种隔离运行后端：
 - **Phase 1 — Podman / Docker（`--driver podman`）**：非特权每租户容器，支持 DSH 与 Pi Agent 双引擎，具备 cgroup 资源配额、pasta 隔离网络与容器内二次沙箱。
-- **Phase 2 — Firecracker MicroVM（`--driver firecracker`）**：面向 Linux KVM 宿主机的轻量虚拟机，使用只读 `ext4` rootfs、每租户稀疏 `ext4` `/home/dsh`、`virtio-vsock` 入口通道与 `nftables` TAP 出口隔离（`bwrap` + `Landlock`）。
+- **Phase 2 — Firecracker MicroVM（`--driver firecracker`）**：面向 Linux KVM 宿主机的轻量虚拟机，使用只读 `ext4` rootfs、每租户稀疏 `ext4` `/home/harness` 与可选 `/workspace`、`virtio-vsock` 入口通道与 `nftables` TAP 出口隔离（`bwrap` + `Landlock`）。
 - **CubeSandbox MicroVM（`--driver cubesandbox`）**：通过纯 Go 直连 E2B 兼容 CubeAPI 与 CubeProxy/`envd` 托管远程 KVM MicroVM，支持同机与跨机部署、`cubecow` 停 `dsh` + `Pause/Resume` 持久化、TTL 自动续期、远程 `$DSH_HOME` 导出/导入与在线日志/磁盘用量统计（详见 [`docs/cubesandbox-driver.zh.md`](docs/cubesandbox-driver.zh.md)）。
 - **本地开发模式（`--driver local`）**：以每租户独立宿主机 Node.js 子进程运行标准 `dsh --profile web`，方便在 macOS 或 Linux 上免构建镜像快速迭代。
 
@@ -19,7 +19,7 @@
 
 ## 架构要点
 
-- **每租户每引擎独立隔离**：1 个租户可独立拥有 DSH（`home/`）与 Pi Agent（`pi-home/`）持久化卷与容器实例；实例间共享租户磁盘/Token 配额但互不干扰。
+- **每租户配置隔离 + 工作区共享**：1 个租户拥有各自独立的引擎家目录（DSH 为 `home/`，Pi Agent 为 `pi-home/`，容器内均挂在 `/home/harness`），同时共享一份 `workspaces/` 项目代码卷（容器内均挂在 `/workspace`，默认工作目录 `/workspace/default`），实例可独立按需启停并共享租户磁盘/Token 配额。
 - **单域名多工作区网关**：DSH 挂载在 `/u/<tenant>/`；Pi Web 与 Pi Roam 通过 `/w/pi-web`、`/w/pi-roam` 切换并复用根路径 `/`（含确定性子路径路由、Pi Roam 自动 Owner SSO、PWA Service Worker 隔离、双向 WebSocket 隧道、单飞冷启动合并与唤醒等待页）。
 - **统一鉴权与上游私有凭证直通**：网关校验 HS256 网关会话 Cookie 或 RS256 OIDC JWT（经 JWKS 验签），跨租户访问直接返回 `403`，清洗外部伪造的 `x-dsh-cloud-*` 头后注入每次启动随机生成的 256-bit 私有密钥，分别由 DSH [`@deepseek-ai/dsh-cloud-guest`](guest-plugin/README.zh.md) 与 Pi [`pi-guest-shim`](pi-guest-shim/server.mjs) 做常量时间校验。
 - **宿主侧 LLM 出口代理与统一模型管理**：按 `(tenant, agentType)` 签发每启动周期的 `dsh_vt_*` 虚拟 Token。支持单上游回退（`DEEPSEEK_API_KEY` + `HARNESS_CLOUD_UPSTREAM_LLM_URL`）及 `/admin` 统一配置的多厂商模型目录（自动分别渲染 DSH `cloud-llm.patch.yml` 与 Pi `models.json`，使用 `$DEEPSEEK_API_KEY` 环境变量插值且保留用户 BYOK 配置）。
@@ -138,7 +138,7 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 - **单实例生命周期控制**：支持单个租户启动、停止与重启；遇到活跃任务时默认返回 `409 Conflict` 并引导二次确认强制执行（`?force=1`）。
 - **租户预创建与实时配额管理**：支持预创建租户（可自定义初始 LLM Token / 磁盘配额及勾选“创建后立即启动”）；在详情抽屉内可随时修改单租户 `llmTokenQuota`、`diskQuotaBytes` 或一键重置已用 Token（Token 配额调整与归零立即在 `llmproxy` 生效）。
 - **按需磁盘占用与运行日志**：支持按需扫描数据卷大小与文件数（`GET .../disk-usage`），并支持查看最近实例输出日志（`GET .../logs?tail=200`：`podman` 驱动调用 `podman logs`，`local` 驱动读取有界内存环形缓冲，`firecracker` Phase 1 友好提示暂不支持）。
-- **双模式安全删除**：先停止/静默实例并清理数据库控制面记录与 `runtime-secrets/<tenant>`。默认保留宿主机 `/home/dsh` 数据卷；勾选“同时彻底删除宿主机数据卷”时前后端均强制校验 `confirmTenantId == tenantId`，且删除路径严格限定在 `<data-dir>/tenants/<tenant>` 目录内。
+- **双模式安全删除**：先停止/静默实例并清理数据库控制面记录与 `runtime-secrets/<tenant>`。默认保留宿主机租户数据卷；勾选“同时彻底删除宿主机数据卷”时前后端均强制校验 `confirmTenantId == tenantId`，且删除路径严格限定在 `<data-dir>/tenants/<tenant>` 目录内。
 
 ### 动态配置中心（`runtime-config.json`）
 
@@ -311,9 +311,14 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 <data-dir>/
 ├── dsh-cloud.sqlite                 # 控制面数据库（WAL 模式）：tenants、instances、llm_providers
 ├── runtime-config.json              # 动态配置覆盖文件（0600，支持宿主机编辑与 /admin 热重载）
-├── tenants/<tenant>/home/           # 挂载为容器 /home/dsh 的持久化目录
-│   ├── .dsh/                        # 标准 $DSH_HOME（与桌面端 ~/.dsh 完全兼容）
-│   └── workspaces/default/          # 默认 Agent 工作区目录
+├── tenants/<tenant>/
+│   ├── home/                        # DSH 持久化家目录（挂载为容器 /home/harness）
+│   │   └── .dsh/                    # 标准 $DSH_HOME（与桌面端 ~/.dsh 完全兼容）
+│   ├── pi-home/                     # Pi 持久化家目录（挂载为容器 /home/harness）
+│   │   ├── .pi/agent/               # Pi Agent 配置、会话与合并后的 models.json
+│   │   └── .config/pi/server/default/
+│   └── workspaces/                  # DSH 与 Pi 共享的项目工作区（容器内均挂载为 /workspace）
+│       └── default/                 # 默认工作目录（/workspace/default）
 └── runtime-secrets/<tenant>/        # 单次启动临时文件目录（0700/0600，每次启动前清理重建）
     ├── secret/gateway-secret        # 以 :rw 挂载至 /run/dsh-cloud，由 @deepseek-ai/dsh-cloud-guest 读取后立即 unlink
     ├── llm/cloud-llm.patch.yml      # 以只读 :ro 挂载至 /run/dsh-cloud-llm（Podman 模式）

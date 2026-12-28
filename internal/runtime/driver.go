@@ -41,7 +41,8 @@ func DefaultNetworkPolicy(llmProxyPort int, outboundProxy string) NetworkPolicy 
 type StartSpec struct {
 	TenantID           string
 	AgentType          string // "dsh" (default) or "pi"
-	VolumePath         string // Host path mounted as /home/dsh (contains .dsh or .pi and workspaces)
+	VolumePath         string // Host path mounted as /home/harness (contains .dsh or .pi/.config)
+	WorkspacePath      string // Host path mounted as /workspace (shared across DSH and Pi for the tenant)
 	PublicBaseURL      string // e.g. https://cloud.example.com/u/alice/
 	TrustedAuthority   string // e.g. cloud.example.com
 	GatewaySecret      string // Per-boot 256-bit base64url secret passed via ephemeral file

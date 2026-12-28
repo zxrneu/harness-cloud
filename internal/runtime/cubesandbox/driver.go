@@ -22,7 +22,9 @@ const (
 	metaNode    = "dsh.cloud.node"
 
 	guestPort       = 3080
-	guestUser       = "dsh"
+	guestUser       = "harness"
+	guestHomeDir    = "/home/harness"
+	guestWorkspace  = "/workspace"
 	guestSecretPath = "/run/dsh-cloud/gateway-secret"
 	guestLLMPatch   = "/run/dsh-cloud-llm/cloud-llm.patch.yml"
 	guestPIDPath    = "/run/dsh-cloud/dsh.pid"
@@ -204,7 +206,7 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 		Cmd:  "/bin/sh",
 		Args: []string{"-c", launchCmd},
 		User: guestUser,
-		Cwd:  "/home/dsh/workspaces/default",
+		Cwd:  guestWorkspace + "/default",
 		Envs: envs,
 	}); runErr != nil || res.ExitCode != 0 {
 		return nil, fmt.Errorf("cubesandbox: launch dsh failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
@@ -219,8 +221,8 @@ func (d *Driver) prepareAndInjectSecrets(ctx context.Context, st TenantState, sp
 	// Recreate /run/dsh-cloud and /run/dsh-cloud-llm cleanly to prevent symlink planting across boots.
 	prepCmd := `set -eu
 rm -rf /run/dsh-cloud /run/dsh-cloud-llm
-mkdir -p /run/dsh-cloud /run/dsh-cloud-llm /home/dsh/.dsh /home/dsh/workspaces/default
-chown 1000:1000 /run/dsh-cloud /run/dsh-cloud-llm /home/dsh /home/dsh/.dsh /home/dsh/workspaces /home/dsh/workspaces/default
+mkdir -p /run/dsh-cloud /run/dsh-cloud-llm /home/harness/.dsh /workspace/default
+chown 1000:1000 /run/dsh-cloud /run/dsh-cloud-llm /home/harness /home/harness/.dsh /workspace /workspace/default
 chmod 0700 /run/dsh-cloud /run/dsh-cloud-llm
 `
 	if res, runErr := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
@@ -272,14 +274,15 @@ func buildGuestEnvs(spec runtime.StartSpec, domain, upstreamHost string, hasLLMP
 	trustedHosts = append(trustedHosts, upstreamHost)
 
 	envs := map[string]string{
-		"HOME":                   "/home/dsh",
-		"DSH_HOME":               "/home/dsh/.dsh",
-		"DSH_CLOUD_SECRET_FILE":  guestSecretPath,
-		"DSH_CLOUD_BIND_PORT":    strconv.Itoa(guestPort),
-		"DSH_CLOUD_PUBLIC_URL":   spec.PublicBaseURL,
-		"DSH_CLOUD_TRUSTED_HOST": strings.Join(trustedHosts, ","),
-		"DEEPSEEK_API_KEY":       spec.LLMVirtualToken,
-		"DEEPSEEK_BASE_URL":      spec.LLMProxyBaseURL,
+		"HOME":                        guestHomeDir,
+		"DSH_HOME":                    guestHomeDir + "/.dsh",
+		"DSH_CLOUD_DEFAULT_WORKSPACE": guestWorkspace + "/default",
+		"DSH_CLOUD_SECRET_FILE":       guestSecretPath,
+		"DSH_CLOUD_BIND_PORT":         strconv.Itoa(guestPort),
+		"DSH_CLOUD_PUBLIC_URL":        spec.PublicBaseURL,
+		"DSH_CLOUD_TRUSTED_HOST":      strings.Join(trustedHosts, ","),
+		"DEEPSEEK_API_KEY":            spec.LLMVirtualToken,
+		"DEEPSEEK_BASE_URL":           spec.LLMProxyBaseURL,
 	}
 	if hasLLMPatch {
 		envs["DSH_CLOUD_LLM_PATCH"] = guestLLMPatch
@@ -302,7 +305,7 @@ func buildGuestEnvs(spec runtime.StartSpec, domain, upstreamHost string, hasLLMP
 }
 
 // Stop gracefully shuts down dsh inside the MicroVM, cleans runtime secrets, caches disk usage,
-// and pauses the CubeSandbox MicroVM so /home/dsh persists in CubeCoW while releasing all RAM/vCPU.
+// and pauses the CubeSandbox MicroVM so /home/harness and /workspace persist in CubeCoW while releasing all RAM/vCPU.
 func (d *Driver) Stop(ctx context.Context, tenantID string, runtimeID string, grace time.Duration) error {
 	d.stopKeepalive(tenantID)
 

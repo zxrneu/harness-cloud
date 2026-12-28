@@ -31,16 +31,16 @@ func serveWakingPageForWorkspace(w http.ResponseWriter, tenantID string, ws stor
 	}
 
 	title := "DeepSeek Harness"
-	volumeHint := "/home/dsh"
+	volumeHint := "/workspace & /home/harness/.dsh"
 	serviceLabel := "DSH"
 	switch ws {
 	case store.WorkspacePiWeb:
 		title = "Pi Agent (Pi Web)"
-		volumeHint = "/home/dsh/.pi"
+		volumeHint = "/workspace & /home/harness/.pi"
 		serviceLabel = "Pi Agent"
 	case store.WorkspacePiRoam:
 		title = "Pi Agent (Pi Roam)"
-		volumeHint = "/home/dsh/.pi"
+		volumeHint = "/workspace & /home/harness/.pi"
 		serviceLabel = "Pi Agent"
 	}
 

@@ -53,7 +53,7 @@ func NewLocalProcessDriver(cfg LocalConfig) *LocalProcessDriver {
 // Name returns "local".
 func (d *LocalProcessDriver) Name() string { return "local" }
 
-// EnsureVolume creates the tenant's isolated /home/dsh equivalent directory with 0700 permissions.
+// EnsureVolume creates the tenant's isolated home and shared workspace directories with 0700 permissions.
 func (d *LocalProcessDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
 	tenantDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID)
 	return ensureTenantVolumeTree("local", tenantDir, nil)
@@ -101,7 +101,15 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 
 	binPath := filepath.Join(d.cfg.RepoRoot, "apps", "cli", "lib", "bin.js")
 	patchPath := filepath.Join(cloudRoot, "images", "cloud-guest.patch.yml")
-	defaultWorkspace := filepath.Join(spec.VolumePath, "workspaces", "default")
+	workspaceRoot := strings.TrimSpace(spec.WorkspacePath)
+	if workspaceRoot == "" {
+		if d.cfg.DataDir != "" && strings.TrimSpace(spec.TenantID) != "" {
+			workspaceRoot = filepath.Join(d.cfg.DataDir, "tenants", spec.TenantID, "workspaces")
+		} else {
+			workspaceRoot = filepath.Join(filepath.Dir(spec.VolumePath), "workspaces")
+		}
+	}
+	defaultWorkspace := filepath.Join(workspaceRoot, "default")
 
 	cmdArgs := make([]string, 0, 14)
 	if spec.NodeMaxOldSpaceMB > 0 {

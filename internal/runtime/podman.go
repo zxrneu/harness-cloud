@@ -73,12 +73,13 @@ func (d *PodmanDriver) SupportsAgent(agentType string) bool {
 	return a == "dsh" || a == "pi"
 }
 
-// EnsureVolume creates the tenant's persistent DSH /home/dsh directory hierarchy with 0700 permissions.
+// EnsureVolume creates the tenant's persistent DSH home and shared workspace hierarchy with 0700 permissions.
 func (d *PodmanDriver) EnsureVolume(ctx context.Context, tenantID string, quotaBytes int64) (string, error) {
 	return d.EnsureAgentVolume(ctx, tenantID, "dsh", quotaBytes)
 }
 
-// EnsureAgentVolume creates the tenant's persistent home directory for agentType ("dsh" -> home, "pi" -> pi-home).
+// EnsureAgentVolume creates the tenant's persistent home directory for agentType ("dsh" -> home, "pi" -> pi-home)
+// along with the shared tenant workspaces directory (mounted as /workspace in both DSH and Pi containers).
 func (d *PodmanDriver) EnsureAgentVolume(_ context.Context, tenantID string, agentType string, _ int64) (string, error) {
 	tenantDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID)
 	if normalizeRuntimeAgent(agentType) == "pi" {
@@ -90,6 +91,7 @@ func (d *PodmanDriver) EnsureAgentVolume(_ context.Context, tenantID string, age
 type podmanStartMounts struct {
 	secretDir             string // local path cleaned up on start failure
 	volumeMountSrc        string
+	workspaceMountSrc     string
 	secretMountSrc        string
 	llmMountSrc           string
 	llmPatchContainerPath string
@@ -212,10 +214,30 @@ func (d *PodmanDriver) prepareStartMounts(spec StartSpec, agentType string) (pod
 		_ = os.RemoveAll(llmDir)
 	}
 
+	workspacePath := strings.TrimSpace(spec.WorkspacePath)
+	if workspacePath == "" {
+		if d.cfg.DataDir != "" && strings.TrimSpace(spec.TenantID) != "" {
+			workspacePath = filepath.Join(d.cfg.DataDir, "tenants", spec.TenantID, "workspaces")
+		} else if strings.TrimSpace(spec.VolumePath) != "" {
+			workspacePath = filepath.Join(filepath.Dir(spec.VolumePath), "workspaces")
+		}
+	}
+	if workspacePath != "" && filepath.Base(workspacePath) == "workspaces" {
+		if _, err := ensureSharedWorkspaceTree("podman", filepath.Dir(workspacePath), d.volumeChownFunc()); err != nil {
+			_ = os.RemoveAll(secretDir)
+			return podmanStartMounts{}, err
+		}
+	}
+
 	volumeMountSrc, err := d.translateMountPath(spec.VolumePath)
 	if err != nil {
 		_ = os.RemoveAll(secretDir)
 		return podmanStartMounts{}, fmt.Errorf("podman: translate volume path: %w", err)
+	}
+	workspaceMountSrc, err := d.translateMountPath(workspacePath)
+	if err != nil {
+		_ = os.RemoveAll(secretDir)
+		return podmanStartMounts{}, fmt.Errorf("podman: translate workspace path: %w", err)
 	}
 	secretMountSrc, err := d.translateMountPath(secretDir)
 	if err != nil {
@@ -243,6 +265,7 @@ func (d *PodmanDriver) prepareStartMounts(spec StartSpec, agentType string) (pod
 	return podmanStartMounts{
 		secretDir:             secretDir,
 		volumeMountSrc:        volumeMountSrc,
+		workspaceMountSrc:     workspaceMountSrc,
 		secretMountSrc:        secretMountSrc,
 		llmMountSrc:           llmMountSrc,
 		llmPatchContainerPath: llmPatchContainerPath,
@@ -280,9 +303,10 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, agentTy
 	}
 
 	args = append(args,
-		"-v", fmt.Sprintf("%s:/home/dsh:rw", mounts.volumeMountSrc),
+		"-v", fmt.Sprintf("%s:/home/harness:rw", mounts.volumeMountSrc),
+		"-v", fmt.Sprintf("%s:/workspace:rw", mounts.workspaceMountSrc),
 		"-v", fmt.Sprintf("%s:/run/dsh-cloud:rw", mounts.secretMountSrc),
-		"-e", "HOME=/home/dsh",
+		"-e", "HOME=/home/harness",
 		"-e", "DSH_CLOUD_SECRET_FILE=/run/dsh-cloud/gateway-secret",
 		"-e", "DSH_CLOUD_BIND_PORT=3080",
 		"-e", "DSH_CLOUD_PUBLIC_URL="+spec.PublicBaseURL,
@@ -292,7 +316,10 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, agentTy
 	)
 
 	if agentType == "pi" {
-		args = append(args, "-e", "PI_CODING_AGENT_DIR=/home/dsh/.pi/agent")
+		args = append(args,
+			"-e", "PI_CODING_AGENT_DIR=/home/harness/.pi/agent",
+			"-e", "PI_CLOUD_WORKSPACE_DIR=/workspace/default",
+		)
 		if mounts.piModelsContainerPath != "" {
 			args = append(args,
 				"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", mounts.llmMountSrc),
@@ -306,7 +333,10 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, agentTy
 			args = append(args, "-e", "DSH_CLOUD_DEFAULT_MODEL="+strings.TrimSpace(spec.DefaultLLMModel))
 		}
 	} else {
-		args = append(args, "-e", "DSH_HOME=/home/dsh/.dsh")
+		args = append(args,
+			"-e", "DSH_HOME=/home/harness/.dsh",
+			"-e", "DSH_CLOUD_DEFAULT_WORKSPACE=/workspace/default",
+		)
 		if mounts.llmPatchContainerPath != "" {
 			args = append(args,
 				"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", mounts.llmMountSrc),

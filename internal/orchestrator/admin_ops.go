@@ -455,7 +455,8 @@ func (m *Manager) ComputeDiskUsage(ctx context.Context, tenantID string) (DiskUs
 	return m.ComputeDiskUsageForAgent(ctx, tenantID, "all")
 }
 
-// ComputeDiskUsageForAgent calculates disk consumption for "dsh", "pi", or "all" (both home and pi-home).
+// ComputeDiskUsageForAgent calculates disk consumption for "dsh" (home + shared workspaces),
+// "pi" (pi-home + shared workspaces), or "all" (home + pi-home + shared workspaces).
 func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string, agentScope string) (DiskUsageView, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return DiskUsageView{}, err
@@ -492,18 +493,32 @@ func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string,
 
 	cfg := m.config()
 	piPath := filepath.Join(cfg.DataDir, "tenants", tenantID, "pi-home")
+	wsPath := filepath.Join(cfg.DataDir, "tenants", tenantID, "workspaces")
 	var roots []string
+	appendUnique := func(p string) {
+		if strings.TrimSpace(p) == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		for _, existing := range roots {
+			if filepath.Clean(existing) == clean {
+				return
+			}
+		}
+		roots = append(roots, p)
+	}
 	switch scope {
 	case "pi":
 		out.VolumePath = piPath
-		roots = []string{piPath}
+		appendUnique(piPath)
+		appendUnique(wsPath)
 	case "dsh":
-		roots = []string{rec.VolumePath}
+		appendUnique(rec.VolumePath)
+		appendUnique(wsPath)
 	default:
-		roots = []string{rec.VolumePath}
-		if piPath != rec.VolumePath {
-			roots = append(roots, piPath)
-		}
+		appendUnique(rec.VolumePath)
+		appendUnique(piPath)
+		appendUnique(wsPath)
 	}
 
 	for _, root := range roots {

@@ -98,9 +98,9 @@ export function ensureDefaultSettings(settingsPath, defaultProvider, defaultMode
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const managedSource = process.env.DSH_CLOUD_LLM_MODELS_JSON || '';
-  const piAgentDir = process.env.PI_CODING_AGENT_DIR || join(process.env.HOME || '/home/dsh', '.pi', 'agent');
+  const piAgentDir = process.env.PI_CODING_AGENT_DIR || join(process.env.HOME || '/home/harness', '.pi', 'agent');
   const roamConfigDir = join(
-    process.env.XDG_CONFIG_HOME || join(process.env.HOME || '/home/dsh', '.config'),
+    process.env.XDG_CONFIG_HOME || join(process.env.HOME || '/home/harness', '.config'),
     'pi',
     'server',
     'default',
