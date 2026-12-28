@@ -465,24 +465,44 @@ func (a *Authenticator) verifyHS256Claims(token string) (jwtClaims, error) {
 }
 
 // AuthenticateRequest extracts and validates either an Authorization Bearer JWT or the gateway session cookie.
+// If an Authorization Bearer header is present and invalid, it fails closed without falling back to cookies.
 func (a *Authenticator) AuthenticateRequest(r *http.Request) (Principal, error) {
-	return a.AuthenticateRequestAndRenew(nil, r)
+	return a.authenticateRequest(nil, r, false)
 }
 
 // AuthenticateRequestAndRenew validates credentials and performs debounced sliding expiration renewal
 // for stateful SQLite cookie sessions when w is non-nil.
 func (a *Authenticator) AuthenticateRequestAndRenew(w http.ResponseWriter, r *http.Request) (Principal, error) {
+	return a.authenticateRequest(w, r, false)
+}
+
+// AuthenticateRequestAllowingForeignBearer behaves like AuthenticateRequest, except when an invalid
+// Authorization Bearer token is accompanied by a platform session cookie (e.g. Pi Roam sending its
+// own inner Bearer token alongside dsh_cloud_session), it falls back to authenticating the cookie.
+func (a *Authenticator) AuthenticateRequestAllowingForeignBearer(r *http.Request) (Principal, error) {
+	return a.authenticateRequest(nil, r, true)
+}
+
+// AuthenticateRequestAndRenewAllowingForeignBearer is the sliding-renewal counterpart of
+// AuthenticateRequestAllowingForeignBearer for proxied Pi Roam HTTP requests.
+func (a *Authenticator) AuthenticateRequestAndRenewAllowingForeignBearer(w http.ResponseWriter, r *http.Request) (Principal, error) {
+	return a.authenticateRequest(w, r, true)
+}
+
+func (a *Authenticator) authenticateRequest(w http.ResponseWriter, r *http.Request, allowForeignBearer bool) (Principal, error) {
 	if authz := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authz), "bearer ") {
 		token := strings.TrimSpace(authz[len("bearer "):])
-		if principal, err := a.VerifyToken(token); err == nil {
+		principal, err := a.VerifyToken(token)
+		if err == nil {
 			return principal, nil
-		} else {
-			// If a browser session cookie is also present (for example, Pi Roam sends its own
-			// Authorization: Bearer <roam-token> alongside dsh_cloud_session), fall back to
-			// authenticating the platform session cookie instead of rejecting the request.
-			if cookie, cErr := r.Cookie(SessionCookieName); cErr != nil || strings.TrimSpace(cookie.Value) == "" {
-				return Principal{}, err
-			}
+		}
+		if !allowForeignBearer {
+			return Principal{}, err
+		}
+		// Pi Roam sends its own Authorization: Bearer <roam-token> alongside dsh_cloud_session;
+		// only fall back when a platform session cookie is actually present.
+		if cookie, cErr := r.Cookie(SessionCookieName); cErr != nil || strings.TrimSpace(cookie.Value) == "" {
+			return Principal{}, err
 		}
 	}
 	cookie, err := r.Cookie(SessionCookieName)

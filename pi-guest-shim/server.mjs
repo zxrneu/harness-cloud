@@ -244,6 +244,48 @@ function createManagedBackend(name, opts) {
   };
 }
 
+export function extractHostname(authority) {
+  const raw = String(authority || '').trim();
+  if (!raw) return '';
+  // Bare IPv6 literal without brackets (e.g. "::1" or "2001:db8::1").
+  if (!raw.startsWith('[') && raw.indexOf(':') !== raw.lastIndexOf(':')) {
+    return raw.toLowerCase();
+  }
+  try {
+    const parsed = new URL(`http://${raw}`);
+    return parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  } catch {
+    return raw.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+  }
+}
+
+export function isLoopbackHost(authority) {
+  const host = extractHostname(authority);
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host.endsWith('.localhost');
+}
+
+export function buildPiWebAllowedHosts(trustedHosts) {
+  const out = new Set(['127.0.0.1', 'localhost']);
+  for (const raw of trustedHosts) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    out.add(trimmed);
+    const bare = extractHostname(trimmed);
+    if (bare) out.add(bare);
+  }
+  return [...out].join(',');
+}
+
+export function resolveRoamPublicHost(trustedHosts) {
+  for (const raw of trustedHosts) {
+    const bare = extractHostname(raw);
+    if (bare && !isLoopbackHost(bare)) {
+      return bare;
+    }
+  }
+  return '';
+}
+
 /**
  * Create the Pi cloud gateway shim HTTP server.
  * Options allow injecting mock backends/hooks for deterministic unit tests.
@@ -261,7 +303,7 @@ export function createShimServer(options = {}) {
     .split(',')
     .map((h) => h.trim())
     .filter(Boolean);
-  const publicHostForRoam = trustedHosts[0] || '';
+  const publicHostForRoam = resolveRoamPublicHost(trustedHosts);
   const workspaceDir = options.workspaceDir || process.env.PI_CLOUD_WORKSPACE_DIR || '/home/dsh/workspaces/default';
   const piWebBin = options.piWebBin || process.env.PI_WEB_BIN || 'pi-web';
   const piRoamBin = options.piRoamBin || process.env.PI_ROAM_BIN || 'pi-roam';
@@ -270,7 +312,7 @@ export function createShimServer(options = {}) {
     port: piWebPort,
     bootTimeoutMs: 35000,
     spawnFn: () => {
-      const allowedHosts = [...new Set([...trustedHosts, '127.0.0.1', 'localhost'])].join(',');
+      const allowedHosts = buildPiWebAllowedHosts(trustedHosts);
       const env = buildBackendEnv({
         PORT: String(piWebPort),
         PI_WEB_HOSTNAME: '127.0.0.1',
@@ -300,7 +342,7 @@ export function createShimServer(options = {}) {
         XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || `${process.env.HOME || '/home/dsh'}/.cache`,
       });
       const args = ['server', '--host', '127.0.0.1', '--port', String(piRoamPort)];
-      if (publicHostForRoam && !publicHostForRoam.startsWith('127.0.0.1') && !publicHostForRoam.startsWith('localhost')) {
+      if (publicHostForRoam) {
         args.push('--public-host', publicHostForRoam);
       }
       console.error(`[pi-cloud-shim] lazy-starting pi-roam on 127.0.0.1:${piRoamPort}`);
@@ -397,8 +439,8 @@ export function createShimServer(options = {}) {
     if (!out.host && !out.Host) {
       out.host = `127.0.0.1:${targetPort}`;
     }
-    if (backendUI === 'pi-roam' && (!publicHostForRoam || publicHostForRoam.startsWith('127.0.0.1') || publicHostForRoam.startsWith('localhost'))) {
-      // Loopback dev access: present 127.0.0.1:<port> so Pi Roam accepts local requests seamlessly.
+    if (backendUI === 'pi-roam' && !publicHostForRoam) {
+      // Loopback dev access (including 127.0.0.1, localhost, [::1]): present 127.0.0.1:<port> so Pi Roam accepts local requests seamlessly.
       out.host = `127.0.0.1:${targetPort}`;
       delete out.Host;
     }
@@ -548,13 +590,23 @@ export function createShimServer(options = {}) {
     try {
       await backend.ensureStarted();
     } catch {
-      clientSocket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
-      clientSocket.destroy();
+      if (!clientSocket.destroyed) {
+        clientSocket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+        clientSocket.destroy();
+      }
+      return;
+    }
+
+    if (clientSocket.destroyed) {
       return;
     }
 
     let connected = false;
     const upstreamSocket = net.createConnection({ host: '127.0.0.1', port: backend.port }, () => {
+      if (clientSocket.destroyed) {
+        upstreamSocket.destroy();
+        return;
+      }
       connected = true;
       const headers = sanitizeProxyHeaders(req.headers, backend.port, backendUI);
       const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
@@ -574,17 +626,20 @@ export function createShimServer(options = {}) {
       clientSocket.pipe(upstreamSocket);
     });
 
+    const cleanup = () => {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+    };
+
     upstreamSocket.on('error', () => {
       if (!connected && !clientSocket.destroyed) {
         clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
       }
-      clientSocket.destroy();
-      upstreamSocket.destroy();
+      cleanup();
     });
-    clientSocket.on('error', () => {
-      clientSocket.destroy();
-      upstreamSocket.destroy();
-    });
+    upstreamSocket.on('close', cleanup);
+    clientSocket.on('error', cleanup);
+    clientSocket.on('close', cleanup);
   });
 
   const stopBackends = () => {

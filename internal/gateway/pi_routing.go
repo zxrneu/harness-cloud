@@ -185,7 +185,7 @@ func (p *Proxy) servePiRoamSSO(w http.ResponseWriter, r *http.Request, tenantID 
 
 	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusSeeOther || resp.StatusCode == http.StatusTemporaryRedirect {
 		loc := strings.TrimSpace(resp.Header.Get("Location"))
-		if strings.HasPrefix(loc, "/_pi-roam/") {
+		if isSafePiRoamSSOLocation(loc) {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 			p.manager.TouchTrafficForAgent(tenantID, store.AgentPi)
 			w.Header().Set("Cache-Control", "no-store")
@@ -200,6 +200,25 @@ func (p *Proxy) servePiRoamSSO(w http.ResponseWriter, r *http.Request, tenantID 
 	}
 	w.Header().Set("Retry-After", "2")
 	http.Error(w, msg, http.StatusServiceUnavailable)
+}
+
+func isSafePiRoamSSOLocation(loc string) bool {
+	if loc == "" || strings.ContainsAny(loc, "\r\n\\") {
+		return false
+	}
+	if !strings.HasPrefix(loc, "/_pi-roam/") && !strings.HasPrefix(loc, "/_p4/") {
+		return false
+	}
+	basePath := loc
+	if idx := strings.IndexAny(basePath, "?#"); idx >= 0 {
+		basePath = basePath[:idx]
+	}
+	for _, seg := range strings.Split(basePath, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // ServeRootOrPi serves the catch-all "/" route:
@@ -220,14 +239,24 @@ func (p *Proxy) ServeRootOrPi(w http.ResponseWriter, r *http.Request) {
 
 	wsUpgrade := isWebSocketUpgrade(r)
 	if r.URL.Path == "/" {
+		cookieWS := p.readWorkspaceCookie(r)
+		allowForeignBearer := cookieWS == store.WorkspacePiRoam
 		var (
 			principal auth.Principal
 			err       error
 		)
 		if wsUpgrade {
-			principal, err = p.auth.AuthenticateRequest(r)
+			if allowForeignBearer {
+				principal, err = p.auth.AuthenticateRequestAllowingForeignBearer(r)
+			} else {
+				principal, err = p.auth.AuthenticateRequest(r)
+			}
 		} else {
-			principal, err = p.auth.AuthenticateRequestAndRenew(w, r)
+			if allowForeignBearer {
+				principal, err = p.auth.AuthenticateRequestAndRenewAllowingForeignBearer(w, r)
+			} else {
+				principal, err = p.auth.AuthenticateRequestAndRenew(w, r)
+			}
 		}
 		if err != nil {
 			if !wsUpgrade && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
@@ -246,7 +275,6 @@ func (p *Proxy) ServeRootOrPi(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		cookieWS := p.readWorkspaceCookie(r)
 		ws := p.resolveEffectiveWorkspace(r, principal)
 		if ws == store.WorkspaceDSH {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -277,14 +305,23 @@ func (p *Proxy) ServeRootOrPi(w http.ResponseWriter, r *http.Request) {
 	}
 
 	passivePoll := !wsUpgrade && isPiPassivePoll(r, cleanPath)
+	allowForeignBearer := targetWS == store.WorkspacePiRoam
 	var (
 		principal auth.Principal
 		err       error
 	)
 	if wsUpgrade || passivePoll {
-		principal, err = p.auth.AuthenticateRequest(r)
+		if allowForeignBearer {
+			principal, err = p.auth.AuthenticateRequestAllowingForeignBearer(r)
+		} else {
+			principal, err = p.auth.AuthenticateRequest(r)
+		}
 	} else {
-		principal, err = p.auth.AuthenticateRequestAndRenew(w, r)
+		if allowForeignBearer {
+			principal, err = p.auth.AuthenticateRequestAndRenewAllowingForeignBearer(w, r)
+		} else {
+			principal, err = p.auth.AuthenticateRequestAndRenew(w, r)
+		}
 	}
 	if err != nil {
 		if wantsHTML(r) {
@@ -335,12 +372,17 @@ func isPiPassivePoll(r *http.Request, cleanPath string) bool {
 		return false
 	}
 	switch cleanPath {
-	case "/sw.js", "/manifest.webmanifest":
+	case "/sw.js",
+		"/manifest.webmanifest",
+		"/favicon.ico",
+		"/robots.txt",
+		"/apple-touch-icon.png",
+		"/apple-touch-icon-precomposed.png":
 		return true
 	case "/api/sessions":
 		return r.URL.Query().Get("summary") == "1"
 	default:
-		return false
+		return strings.HasPrefix(cleanPath, "/apple-touch-icon-") && strings.HasSuffix(cleanPath, ".png")
 	}
 }
 
@@ -357,6 +399,9 @@ func (p *Proxy) servePiRequest(w http.ResponseWriter, r *http.Request, principal
 			http.Error(w, "cross-origin websocket rejected", http.StatusForbidden)
 			return
 		}
+	} else if principal.AuthViaCookie && isUnsafeBrowserCrossOrigin(r) {
+		http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+		return
 	}
 
 	inst, running := p.manager.GetRunningForAgent(principal.TenantID, store.AgentPi)

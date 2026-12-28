@@ -169,19 +169,22 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 
 | CLI 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| `--listen` | `DSH_CLOUD_LISTEN` | `127.0.0.1:8090` | 对外网关 HTTP 监听地址 |
-| `--llm-proxy-listen` | `DSH_CLOUD_LLM_PROXY_LISTEN` | `127.0.0.1:18091` | 宿主侧内部 LLM 出口代理监听地址 |
-| — | `DSH_CLOUD_LLM_PROXY_CONTAINER_HOST` | `host.containers.internal` | 容器内访问宿主机 LLM 代理使用的主机名 |
-| `--public-url` | `DSH_CLOUD_PUBLIC_URL` | `http://127.0.0.1:8090` | 对外公开访问地址（同步传给 DSH `--trusted-host`） |
-| `--data-dir` | `DSH_CLOUD_DATA_DIR` | `~/.dsh-cloud-data` | 持久化目录，存放 `dsh-cloud.sqlite` 与租户 `/home/dsh` 卷 |
-| `--host-data-dir` | `DSH_CLOUD_HOST_DATA_DIR` | `""` | 容器化运行控制面时对应的宿主机数据目录绝对路径（用于翻译 `-v` 挂载源路径） |
-| `--container-network` | `DSH_CLOUD_CONTAINER_NETWORK` | `""` | 可选的兄弟容器共享网络名（启用后跳过回环 `-p`，直接按容器名 `:3080` 连通） |
-| — | `DSH_CLOUD_NODE_ID` | `node-local-1` | 记录在 SQLite 中的逻辑节点标识 |
-| `--driver` | `DSH_CLOUD_DRIVER` | `podman` | 运行时驱动：`podman`、`firecracker` 或 `local` |
-| — | `DSH_CLOUD_PODMAN_BIN` | `podman` | Podman CLI 可执行文件路径或名称 |
-| `--image` | `DSH_CLOUD_IMAGE` | `localhost/dsh-cloud-guest:latest` | 运行标准 `dsh --profile web` 的共享 OCI 镜像 |
-| `--cloud-root` | `DSH_CLOUD_ROOT` | 当前工作目录 | 包含 `images/` 与 `guest-plugin/` 的 `dsh-cloud` 根目录 |
-| `--dev-repo-mount` | `DSH_CLOUD_DEV_REPO_MOUNT` | `""` | 可选的宿主机 `deepseek-harness` 仓库路径（`local` 驱动默认优先使用 `third_party/deepseek-harness` 子模块，也可用于 `podman` 只读挂载） |
+| `--listen` | `HARNESS_CLOUD_LISTEN` | `127.0.0.1:8090` | 对外网关 HTTP 监听地址（所有 `HARNESS_CLOUD_*` 均向后兼容 `DSH_CLOUD_*`） |
+| `--llm-proxy-listen` | `HARNESS_CLOUD_LLM_PROXY_LISTEN` | `127.0.0.1:18091` | 宿主侧内部 LLM 出口代理监听地址 |
+| — | `HARNESS_CLOUD_LLM_PROXY_CONTAINER_HOST` | `host.containers.internal` | 容器内访问宿主机 LLM 代理使用的主机名 |
+| `--public-url` | `HARNESS_CLOUD_PUBLIC_URL` | `http://127.0.0.1:8090` | 对外公开访问地址（同步传给 DSH `--trusted-host` 与 Pi `PI_WEB_ALLOWED_HOSTS` / `--public-host`） |
+| `--data-dir` | `HARNESS_CLOUD_DATA_DIR` | `~/.harness-cloud-data` | 持久化目录，存放 `harness-cloud.sqlite` 与租户卷（若已有 `~/.dsh-cloud-data` 自动复用） |
+| `--host-data-dir` | `HARNESS_CLOUD_HOST_DATA_DIR` | `""` | 容器化运行控制面时对应的宿主机数据目录绝对路径（用于翻译 `-v` 挂载源路径） |
+| `--container-network` | `HARNESS_CLOUD_CONTAINER_NETWORK` | `""` | 可选的兄弟容器共享网络名（启用后跳过回环 `-p`，直接按容器名 `:3080` 连通） |
+| — | `HARNESS_CLOUD_NODE_ID` | `node-local-1` | 记录在 SQLite 中的逻辑节点标识 |
+| `--driver` | `HARNESS_CLOUD_DRIVER` | `podman` | 运行时驱动：`podman`、`firecracker`、`cubesandbox` 或 `local` |
+| — | `HARNESS_CLOUD_PODMAN_BIN` | `podman` | Podman / Docker CLI 可执行文件路径或名称 |
+| `--image` | `HARNESS_CLOUD_IMAGE` | `localhost/harness-cloud-dsh:latest` | 运行标准 `dsh --profile web` 的共享 OCI 镜像 |
+| `--pi-enabled` | `HARNESS_CLOUD_PI_ENABLED` | `true` | 是否启用 Pi Agent（`Pi Web` + `Pi Roam`）工作区（支持 `/admin` 热开关） |
+| `--pi-image` | `HARNESS_CLOUD_PI_IMAGE` | `localhost/harness-cloud-pi:latest` | 运行 Pi Agent（`pi` CLI、`@agegr/pi-web`、官方 Pi Roam）的共享 OCI 镜像 |
+| `--default-workspace` | `HARNESS_CLOUD_DEFAULT_WORKSPACE` | `dsh` | 新用户默认工作区（`dsh`、`pi-web` 或 `pi-roam`） |
+| `--cloud-root` | `HARNESS_CLOUD_ROOT` | 当前工作目录 | 包含 `images/` 与 `guest-plugin/` 的 `harness-cloud` 根目录 |
+| `--dev-repo-mount` | `HARNESS_CLOUD_DEV_REPO_MOUNT` | `""` | 可选的宿主机 `deepseek-harness` 仓库路径（`local` 驱动默认优先使用 `third_party/deepseek-harness` 子模块，也可用于 `podman` 只读挂载） |
 
 ### 鉴权与管理员
 
@@ -341,7 +344,7 @@ Guest 插件单元测试位于 [`guest-plugin/tests/cloud-guest.spec.ts`](guest-
 [`internal/runtime/firecracker.go`](internal/runtime/firecracker.go) 已定义 `FirecrackerDriver` 契约、每租户稀疏 `ext4` 卷路径布局、`virtio-vsock` `CONNECT 3080` 拨号器与 `nftables` TAP 出口隔离规则生成器（阻断东西向、RFC1918 与云元数据地址 `169.254.169.254`），配合 [`images/build-firecracker-rootfs.sh`](images/build-firecracker-rootfs.sh) 面向 Linux KVM 宿主机完成 Phase 2 扩展：
 
 ```sh
-./images/build-firecracker-rootfs.sh localhost/dsh-cloud-guest:latest /var/lib/dsh-cloud/rootfs.ext4 2048
+./images/build-firecracker-rootfs.sh localhost/harness-cloud-dsh:latest /var/lib/harness-cloud/rootfs.ext4 2048
 ```
 
 ## 延伸阅读

@@ -267,15 +267,33 @@ func TestGatewayPiWorkspaceSwitchSSORootRoutingAndAuthHeaderIsolation(t *testing
 	echo = nil
 	recWebAsset := httptest.NewRecorder()
 	reqWebAsset := httptest.NewRequest(http.MethodGet, "/_next/static/app.js", nil)
-	reqWebAsset.AddCookie(sessCookie)
-	reqWebAsset.Header.Set("Authorization", "Bearer should-be-stripped")
+	reqWebAsset.Header.Set("Authorization", "Bearer "+bearerTok)
 	mux.ServeHTTP(recWebAsset, reqWebAsset)
 	if recWebAsset.Code != http.StatusOK {
-		t.Fatalf("GET /_next/static/app.js: got %d body=%s", recWebAsset.Code, recWebAsset.Body.String())
+		t.Fatalf("GET /_next/static/app.js with valid platform Bearer: got %d body=%s", recWebAsset.Code, recWebAsset.Body.String())
 	}
 	_ = json.Unmarshal(recWebAsset.Body.Bytes(), &echo)
 	if echo["ui"] != "pi-web" || echo["auth"] != "" {
 		t.Fatalf("pi-web must strip Authorization and set ui=pi-web, got %+v", echo)
+	}
+
+	// Foreign/invalid Bearer alongside a valid session Cookie must fail closed (401) on pi-web and DSH routes.
+	recWebBadBearer := httptest.NewRecorder()
+	reqWebBadBearer := httptest.NewRequest(http.MethodGet, "/_next/static/app.js", nil)
+	reqWebBadBearer.AddCookie(sessCookie)
+	reqWebBadBearer.Header.Set("Authorization", "Bearer invalid-foreign-token")
+	mux.ServeHTTP(recWebBadBearer, reqWebBadBearer)
+	if recWebBadBearer.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /_next/static/app.js with invalid Bearer + Cookie must return 401, got %d", recWebBadBearer.Code)
+	}
+
+	recDSHBadBearer := httptest.NewRecorder()
+	reqDSHBadBearer := httptest.NewRequest(http.MethodGet, "/u/alice/api/ping", nil)
+	reqDSHBadBearer.AddCookie(sessCookie)
+	reqDSHBadBearer.Header.Set("Authorization", "Bearer invalid-foreign-token")
+	mux.ServeHTTP(recDSHBadBearer, reqDSHBadBearer)
+	if recDSHBadBearer.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /u/alice/api/ping with invalid Bearer + Cookie must return 401, got %d", recDSHBadBearer.Code)
 	}
 
 	echo = nil
@@ -291,3 +309,148 @@ func TestGatewayPiWorkspaceSwitchSSORootRoutingAndAuthHeaderIsolation(t *testing
 		t.Fatalf("platform Bearer JWT must NEVER be forwarded upstream even to pi-roam, got auth=%q", echo["auth"])
 	}
 }
+
+func TestGatewayCSRFPassiveProbesAndRoamP4SSORedirect(t *testing.T) {
+	// 1. Validate isSafePiRoamSSOLocation contract.
+	for _, good := range []string{
+		"/_pi-roam/sign-in/owner/#tok123",
+		"/_p4/sign-in/owner/#tok456",
+	} {
+		if !isSafePiRoamSSOLocation(good) {
+			t.Fatalf("expected %q to be accepted by isSafePiRoamSSOLocation", good)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"https://evil.example/_pi-roam/sign-in/owner/#x",
+		"//evil.example/_pi-roam/sign-in/owner/#x",
+		"/_pi-roam/../admin",
+		"/_p4/sign-in/owner/#tok\r\nSet-Cookie: a=b",
+		"/_pi-roam\\evil",
+	} {
+		if isSafePiRoamSSOLocation(bad) {
+			t.Fatalf("expected %q to be rejected by isSafePiRoamSSOLocation", bad)
+		}
+	}
+
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	cfg.PiEnabled = true
+	cfg.BootTimeout = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "pi-csrf.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	lp, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+	drv := &piGatewayDriver{dataDir: dir}
+	mgr := orchestrator.NewManager(cfg, st, drv, lp, nil)
+	defer mgr.Shutdown(context.Background())
+
+	authenticator := auth.New(auth.Options{
+		SigningSecret: cfg.AuthSigningSecret,
+		Store:         st,
+		SessionTTL:    time.Hour,
+	})
+	hash, _ := auth.HashPassword("password123")
+	if _, err := st.CreateUser(context.Background(), store.UserRecord{
+		Username:         "bob",
+		PasswordHash:     hash,
+		Status:           store.UserActive,
+		DefaultWorkspace: string(store.WorkspacePiWeb),
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	sessTok, _, err := authenticator.CreateUserSession(context.Background(), "bob", "UA", "127.0.0.1", false)
+	if err != nil {
+		t.Fatalf("CreateUserSession: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: auth.SessionCookieName, Value: sessTok}
+	wsCookie := &http.Cookie{Name: WorkspaceCookieName, Value: "pi-web"}
+	bearerTok, _, _ := authenticator.IssueSessionToken("bob", "bob")
+
+	proxy := NewProxy(authenticator, mgr, true, 5*time.Second)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /w/{workspace}", proxy.ServeWorkspaceSwitch)
+	mux.HandleFunc("/u/", proxy.ServeTenant)
+	mux.HandleFunc("/", proxy.ServeRootOrPi)
+
+	// 2. Passive browser probes (/favicon.ico, /robots.txt, /apple-touch-icon.png) must NOT wake a stopped Pi instance.
+	for _, probePath := range []string{"/favicon.ico", "/robots.txt", "/apple-touch-icon.png", "/apple-touch-icon-180x180.png"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, probePath, nil)
+		req.AddCookie(sessCookie)
+		req.AddCookie(wsCookie)
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("passive probe %s on stopped Pi: got %d, want 503", probePath, rec.Code)
+		}
+		if _, running := mgr.GetRunningForAgent("bob", store.AgentPi); running {
+			t.Fatalf("passive probe %s must not wake stopped Pi instance", probePath)
+		}
+	}
+
+	// 3. Cross-origin / same-site-subdomain Cookie-authenticated POST requests must be rejected with 403
+	//    BEFORE waking Pi or DSH containers.
+	csrfCases := []struct {
+		name         string
+		path         string
+		origin       string
+		secFetchSite string
+	}{
+		{name: "pi-web-sibling-subdomain", path: "/api/chat", origin: "https://other.example.com", secFetchSite: "same-site"},
+		{name: "pi-web-same-site-no-origin", path: "/api/chat", secFetchSite: "same-site"},
+		{name: "pi-roam-cross-site", path: "/v1/run", origin: "https://evil.test", secFetchSite: "cross-site"},
+		{name: "dsh-sibling-subdomain", path: "/u/bob/api/chat", origin: "https://other.example.com", secFetchSite: "same-site"},
+	}
+	for _, tc := range csrfCases {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{}`))
+		req.Host = "cloud.example.com"
+		req.AddCookie(sessCookie)
+		req.AddCookie(wsCookie)
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if tc.secFetchSite != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+		}
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("CSRF case %s (%s): got %d, want 403 (body=%s)", tc.name, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	if _, running := mgr.GetRunningForAgent("bob", store.AgentPi); running {
+		t.Fatal("rejected CSRF request must not wake Pi instance")
+	}
+
+	// 4. Same-origin Cookie-authenticated POST and Bearer-authenticated POST succeed.
+	recSameOrigin := httptest.NewRecorder()
+	reqSameOrigin := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{}`))
+	reqSameOrigin.Host = "cloud.example.com"
+	reqSameOrigin.Header.Set("Origin", "https://cloud.example.com")
+	reqSameOrigin.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqSameOrigin.AddCookie(sessCookie)
+	reqSameOrigin.AddCookie(wsCookie)
+	mux.ServeHTTP(recSameOrigin, reqSameOrigin)
+	if recSameOrigin.Code != http.StatusOK {
+		t.Fatalf("same-origin POST /api/chat: got %d, want 200 (body=%s)", recSameOrigin.Code, recSameOrigin.Body.String())
+	}
+
+	recBearerPost := httptest.NewRecorder()
+	reqBearerPost := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{}`))
+	reqBearerPost.Host = "cloud.example.com"
+	reqBearerPost.Header.Set("Authorization", "Bearer "+bearerTok)
+	mux.ServeHTTP(recBearerPost, reqBearerPost)
+	if recBearerPost.Code != http.StatusOK {
+		t.Fatalf("Bearer POST /api/chat: got %d, want 200 (body=%s)", recBearerPost.Code, recBearerPost.Body.String())
+	}
+}
+

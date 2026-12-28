@@ -114,13 +114,12 @@ RUN if [ "${INSTALL_PI_ROAM}" = "1" ]; then \
         export XDG_DATA_HOME=/opt/pi-roam/share; \
         export XDG_CONFIG_HOME=/opt/pi-roam/config; \
         mkdir -p /opt/pi-roam/.local/bin /opt/pi-roam/share /opt/pi-roam/config; \
-        curl -fsSL https://pi.dev/roam/install.sh | sh -s -- --no-start </dev/null || \
         curl -fsSL https://pi.dev/roam/install.sh | sh </dev/null; \
       ' \
-      && if [ -x /opt/pi-roam/.local/bin/pi-roam ]; then \
-           ln -sfn /opt/pi-roam/.local/bin/pi-roam /usr/local/bin/pi-roam; \
-         fi \
-      && chmod -R go-w /opt/pi-roam; \
+      && test -x /opt/pi-roam/.local/bin/pi-roam \
+      && ln -sfn /opt/pi-roam/.local/bin/pi-roam /usr/local/bin/pi-roam \
+      && chmod -R go-w /opt/pi-roam \
+      && test -x /usr/local/bin/pi-roam; \
     fi
 
 COPY pi-guest-shim /opt/dsh-cloud/pi-guest-shim

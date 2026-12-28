@@ -169,19 +169,22 @@ All settings can be configured via environment variables; common options also ac
 
 | CLI Flag | Environment Variable | Default | Description |
 |---|---|---|---|
-| `--listen` | `DSH_CLOUD_LISTEN` | `127.0.0.1:8090` | Public gateway HTTP listen address |
-| `--llm-proxy-listen` | `DSH_CLOUD_LLM_PROXY_LISTEN` | `127.0.0.1:18091` | Internal host LLM egress proxy listen address |
-| — | `DSH_CLOUD_LLM_PROXY_CONTAINER_HOST` | `host.containers.internal` | Hostname used by containers to reach the host LLM proxy |
-| `--public-url` | `DSH_CLOUD_PUBLIC_URL` | `http://127.0.0.1:8090` | Public origin URL advertised to browsers and DSH `--trusted-host` |
-| `--data-dir` | `DSH_CLOUD_DATA_DIR` | `~/.dsh-cloud-data` | Persistent directory for `dsh-cloud.sqlite` and tenant `/home/dsh` volumes |
-| `--host-data-dir` | `DSH_CLOUD_HOST_DATA_DIR` | `""` | Absolute host path mapped to `--data-dir` when running `dsh-cloud` inside a container via host socket |
-| `--container-network` | `DSH_CLOUD_CONTAINER_NETWORK` | `""` | Optional shared container network for sibling containers (skips loopback `-p`, dials `<containerName>:3080`) |
-| — | `DSH_CLOUD_NODE_ID` | `node-local-1` | Logical node identifier recorded in SQLite |
-| `--driver` | `DSH_CLOUD_DRIVER` | `podman` | Runtime driver: `podman`, `firecracker`, or `local` |
-| — | `DSH_CLOUD_PODMAN_BIN` | `podman` | Path or name of the Podman CLI binary |
-| `--image` | `DSH_CLOUD_IMAGE` | `localhost/dsh-cloud-guest:latest` | OCI container image running standard `dsh --profile web` |
-| `--cloud-root` | `DSH_CLOUD_ROOT` | current working dir | Standalone `dsh-cloud` root containing `images/` and `guest-plugin/` |
-| `--dev-repo-mount` | `DSH_CLOUD_DEV_REPO_MOUNT` | `""` | Optional host `deepseek-harness` repo path (`local` driver defaults to the `third_party/deepseek-harness` submodule; also mounts read-only in `podman`) |
+| `--listen` | `HARNESS_CLOUD_LISTEN` | `127.0.0.1:8090` | Public gateway HTTP listen address (all `HARNESS_CLOUD_*` env vars also accept legacy `DSH_CLOUD_*` fallbacks) |
+| `--llm-proxy-listen` | `HARNESS_CLOUD_LLM_PROXY_LISTEN` | `127.0.0.1:18091` | Internal host LLM egress proxy listen address |
+| — | `HARNESS_CLOUD_LLM_PROXY_CONTAINER_HOST` | `host.containers.internal` | Hostname used by containers to reach the host LLM proxy |
+| `--public-url` | `HARNESS_CLOUD_PUBLIC_URL` | `http://127.0.0.1:8090` | Public origin URL advertised to browsers, DSH `--trusted-host`, and Pi `PI_WEB_ALLOWED_HOSTS` / `--public-host` |
+| `--data-dir` | `HARNESS_CLOUD_DATA_DIR` | `~/.harness-cloud-data` | Persistent directory for `harness-cloud.sqlite` and tenant volumes (auto-reuses `~/.dsh-cloud-data` if present) |
+| `--host-data-dir` | `HARNESS_CLOUD_HOST_DATA_DIR` | `""` | Absolute host path mapped to `--data-dir` when running `harness-cloud` inside a container via host socket |
+| `--container-network` | `HARNESS_CLOUD_CONTAINER_NETWORK` | `""` | Optional shared container network for sibling containers (skips loopback `-p`, dials `<containerName>:3080`) |
+| — | `HARNESS_CLOUD_NODE_ID` | `node-local-1` | Logical node identifier recorded in SQLite |
+| `--driver` | `HARNESS_CLOUD_DRIVER` | `podman` | Runtime driver: `podman`, `firecracker`, `cubesandbox`, or `local` |
+| — | `HARNESS_CLOUD_PODMAN_BIN` | `podman` | Path or name of the Podman/Docker CLI binary |
+| `--image` | `HARNESS_CLOUD_IMAGE` | `localhost/harness-cloud-dsh:latest` | OCI container image running standard `dsh --profile web` |
+| `--pi-enabled` | `HARNESS_CLOUD_PI_ENABLED` | `true` | Enable Pi Agent (`Pi Web` + `Pi Roam`) workspaces (hot-toggleable in `/admin`) |
+| `--pi-image` | `HARNESS_CLOUD_PI_IMAGE` | `localhost/harness-cloud-pi:latest` | OCI container image running Pi Agent (`@earendil-works/pi-coding-agent`, `@agegr/pi-web`, Pi Roam) |
+| `--default-workspace` | `HARNESS_CLOUD_DEFAULT_WORKSPACE` | `dsh` | Default workspace for new users (`dsh`, `pi-web`, or `pi-roam`) |
+| `--cloud-root` | `HARNESS_CLOUD_ROOT` | current working dir | Standalone `harness-cloud` root containing `images/` and `guest-plugin/` |
+| `--dev-repo-mount` | `HARNESS_CLOUD_DEV_REPO_MOUNT` | `""` | Optional host `deepseek-harness` repo path (`local` driver defaults to the `third_party/deepseek-harness` submodule; also mounts read-only in `podman`) |
 
 ### Authentication & Admin
 
@@ -328,7 +331,7 @@ The guest plugin unit tests live in [`guest-plugin/tests/cloud-guest.spec.ts`](g
 [`internal/runtime/firecracker.go`](internal/runtime/firecracker.go) defines the `FirecrackerDriver` contract, per-tenant sparse `ext4` volume layout, `virtio-vsock` `CONNECT 3080` dialer, and `nftables` TAP egress isolation ruleset (blocking East-West, RFC1918, and cloud metadata `169.254.169.254`), paired with [`images/build-firecracker-rootfs.sh`](images/build-firecracker-rootfs.sh) for Linux KVM hosts:
 
 ```sh
-./images/build-firecracker-rootfs.sh localhost/dsh-cloud-guest:latest /var/lib/dsh-cloud/rootfs.ext4 2048
+./images/build-firecracker-rootfs.sh localhost/harness-cloud-dsh:latest /var/lib/harness-cloud/rootfs.ext4 2048
 ```
 
 ## Further Reading

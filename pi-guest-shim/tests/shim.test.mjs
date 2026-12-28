@@ -6,7 +6,14 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { ensureDefaultSettings, mergeManagedModels } from '../merge-models.mjs';
-import { createShimServer, loadGatewaySecret } from '../server.mjs';
+import {
+  buildPiWebAllowedHosts,
+  createShimServer,
+  extractHostname,
+  isLoopbackHost,
+  loadGatewaySecret,
+  resolveRoamPublicHost,
+} from '../server.mjs';
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -192,3 +199,28 @@ test('createShimServer enforces secret auth, routes pi-web/pi-roam, neutralizes 
     await close(mockPiRoam);
   }
 });
+
+test('host normalization strips ports for Pi Roam --public-host, includes bare hostnames for Pi Web, and recognizes IPv6 loopback', () => {
+  assert.equal(extractHostname('cloud.example.com:8443'), 'cloud.example.com');
+  assert.equal(extractHostname('10.0.0.5:8090'), '10.0.0.5');
+  assert.equal(extractHostname('[::1]:8090'), '::1');
+  assert.equal(extractHostname('[2001:db8::1]:8443'), '2001:db8::1');
+
+  assert.equal(isLoopbackHost('127.0.0.1:8090'), true);
+  assert.equal(isLoopbackHost('localhost:8090'), true);
+  assert.equal(isLoopbackHost('[::1]:8090'), true);
+  assert.equal(isLoopbackHost('cloud.example.com:8443'), false);
+
+  const allowed = buildPiWebAllowedHosts(['10.0.0.5:8090', 'cloud.example.com:8443']).split(',');
+  assert.ok(allowed.includes('10.0.0.5:8090'));
+  assert.ok(allowed.includes('10.0.0.5'));
+  assert.ok(allowed.includes('cloud.example.com:8443'));
+  assert.ok(allowed.includes('cloud.example.com'));
+  assert.ok(allowed.includes('127.0.0.1'));
+  assert.ok(allowed.includes('localhost'));
+
+  assert.equal(resolveRoamPublicHost(['127.0.0.1:8090', 'localhost:8090', '[::1]:8090']), '');
+  assert.equal(resolveRoamPublicHost(['127.0.0.1:8090', 'cloud.example.com:8443']), 'cloud.example.com');
+  assert.equal(resolveRoamPublicHost(['10.0.0.5:8090']), '10.0.0.5');
+});
+

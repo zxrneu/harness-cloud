@@ -1,19 +1,19 @@
-# CubeSandbox MicroVM template image for dsh-cloud (--driver cubesandbox).
-# Reuses the pre-built standard dsh-cloud-guest image (same Node.js, Python, LibreOffice,
+# CubeSandbox MicroVM template image for Harness Cloud (harness-cloud --driver cubesandbox).
+# Reuses the pre-built standard harness-cloud-dsh image (same Node.js, Python, LibreOffice,
 # unmodified deepseek-harness, @deepseek-ai/dsh-cloud-guest, and /usr/local/bin/dsh-cloud-entrypoint),
 # clearing the default foreground ENTRYPOINT so CubeSandbox's PID 1 + envd (:49983) owns VM boot
-# while dsh-cloud injects per-boot secrets and launches dsh-cloud-entrypoint on demand.
+# while harness-cloud injects per-boot secrets and launches dsh-cloud-entrypoint on demand.
 #
 # Example build:
 #   # 1. Build standard guest image first:
 #   podman build -f images/Containerfile --build-context dsh_cloud=. \
-#     -t localhost/dsh-cloud-guest:latest third_party/deepseek-harness
+#     -t localhost/harness-cloud-dsh:latest third_party/deepseek-harness
 #   # 2. Wrap into CubeSandbox template image:
 #   podman build -f images/Containerfile.cubesandbox \
-#     --build-arg BASE_IMAGE=localhost/dsh-cloud-guest:latest \
-#     -t <your-registry>/dsh-cloud-guest-cubesandbox:latest .
+#     --build-arg BASE_IMAGE=localhost/harness-cloud-dsh:latest \
+#     -t <your-registry>/harness-cloud-dsh-cubesandbox:latest .
 
-ARG BASE_IMAGE=localhost/dsh-cloud-guest:latest
+ARG BASE_IMAGE=localhost/harness-cloud-dsh:latest
 FROM ${BASE_IMAGE}
 
 USER root

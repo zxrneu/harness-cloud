@@ -161,6 +161,9 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "cross-origin websocket rejected", http.StatusForbidden)
 			return
 		}
+	} else if principal.AuthViaCookie && isUnsafeBrowserCrossOrigin(r) {
+		http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+		return
 	}
 
 	inst, running := p.manager.GetRunning(tenantID)
@@ -711,4 +714,17 @@ func isPassiveBackgroundPoll(r *http.Request, strippedPath string) bool {
 	default:
 		return false
 	}
+}
+
+// isUnsafeBrowserCrossOrigin returns true for state-changing HTTP requests (anything other than
+// GET, HEAD, OPTIONS) carrying cross-site or same-site cross-origin browser metadata/Origin/Referer.
+func isUnsafeBrowserCrossOrigin(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	if auth.IsCrossSiteRequest(r) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-site")
 }
