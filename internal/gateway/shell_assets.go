@@ -203,6 +203,8 @@ func shouldAttemptShellInjection(r *http.Request, strippedPath string) bool {
 		strings.HasPrefix(cleanPath, "/_chord/") ||
 		strings.HasPrefix(cleanPath, "/_p4/") ||
 		strings.HasPrefix(cleanPath, "/_pi-roam/sign-in/") ||
+		strings.HasPrefix(cleanPath, "/_pi-roam/invite/") ||
+		cleanPath == "/_pi-roam/invite" ||
 		strings.HasPrefix(cleanPath, "/assets/") ||
 		strings.HasPrefix(cleanPath, "/static/") {
 		return false
@@ -252,6 +254,10 @@ func maybeInjectWorkspaceShellForWorkspace(resp *http.Response, tenantID string,
 // in a single pass: the synchronous HTTP crypto.randomUUID polyfill in <head> (for non-HTTPS Pi Roam
 // origins where browsers omit crypto.randomUUID) and/or the deferred Shadow DOM workspace shell before </body>.
 func maybeInjectWorkspaceHTML(resp *http.Response, tenantID string, ws store.WorkspaceKind, injectShell, injectCryptoPolyfill bool) error {
+	return maybeInjectWorkspaceHTMLWithCollab(resp, tenantID, ws, injectShell, injectCryptoPolyfill, "")
+}
+
+func maybeInjectWorkspaceHTMLWithCollab(resp *http.Response, tenantID string, ws store.WorkspaceKind, injectShell, injectCryptoPolyfill bool, collabTarget string) error {
 	if (!injectShell && !injectCryptoPolyfill) || resp == nil || resp.StatusCode != http.StatusOK || resp.Body == nil {
 		return nil
 	}
@@ -358,8 +364,12 @@ func maybeInjectWorkspaceHTML(resp *http.Response, tenantID string, ws store.Wor
 			out = injectAtHeadStart(out, polyfillTag)
 		}
 		if needShell {
+			collabAttr := ""
+			if strings.TrimSpace(collabTarget) != "" {
+				collabAttr = fmt.Sprintf(` data-collab-target="%s"`, html.EscapeString(strings.TrimSpace(collabTarget)))
+			}
 			shellTag := []byte(fmt.Sprintf(
-				`<script id="%s"%s src="%s?v=%s" data-tenant="%s" data-workspace="%s" data-agent="%s" defer></script>`,
+				`<script id="%s"%s src="%s?v=%s" data-tenant="%s" data-workspace="%s" data-agent="%s"%s defer></script>`,
 				workspaceShellScriptID,
 				nonceAttr,
 				workspaceShellAssetPath,
@@ -367,6 +377,7 @@ func maybeInjectWorkspaceHTML(resp *http.Response, tenantID string, ws store.Wor
 				html.EscapeString(tenantID),
 				html.EscapeString(string(ws)),
 				html.EscapeString(string(agent)),
+				collabAttr,
 			))
 			out = injectBeforeClosingTag(out, shellTag)
 		}

@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
 import { ensureDefaultSettings, mergeManagedModels } from '../merge-models.mjs';
+import {
+  hasRoamOwnerRow,
+  normalizeOwnerName,
+  syncRoamOwnerName,
+  syncRoamPublicBasePlugin,
+} from '../sync-roam-owner.mjs';
 import {
   buildPiWebAllowedHosts,
   createShimServer,
@@ -375,5 +383,234 @@ test('parsePiRoamStatusWorkers parses plain-text pi-roam status output and JSON 
   );
   assert.equal(parsePiRoamStatusWorkers(JSON.stringify({ workers: [525, 612] })), 2);
   assert.equal(parsePiRoamStatusWorkers('stopped\n'), 0);
+});
+
+function seedMockRoamStore(storePath, ownerName = 'Harness') {
+  mkdirSync(dirname(storePath), { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(storePath);
+  try {
+    db.exec(`
+      CREATE TABLE "pi.things.store:pi.things.owner" (
+        "mark" TEXT NOT NULL,
+        "person" TEXT NOT NULL,
+        "$v" INTEGER NOT NULL,
+        PRIMARY KEY ("mark")
+      ) STRICT, WITHOUT ROWID;
+      CREATE TABLE "pi.things.store:pi.things.persons" (
+        "person" TEXT NOT NULL,
+        "name" TEXT NOT NULL,
+        "owner" INTEGER NOT NULL CHECK ("owner" BETWEEN -9007199254740991 AND 9007199254740991),
+        "madeBy" TEXT NOT NULL,
+        "madeBy$v" INTEGER NOT NULL,
+        "madeByKey" TEXT NOT NULL,
+        "$v" INTEGER NOT NULL,
+        PRIMARY KEY ("person")
+      ) STRICT, WITHOUT ROWID;
+    `);
+    db.prepare(`INSERT INTO "pi.things.store:pi.things.persons" ("person", "name", "owner", "madeBy", "madeBy$v", "madeByKey", "$v") VALUES (?, ?, 1, '{"kind":"plugin","plugin":"pi.things"}', 1, 'plugin:pi.things', 1)`)
+      .run('person-owner-1', ownerName);
+    db.prepare(`INSERT INTO "pi.things.store:pi.things.owner" ("mark", "person", "$v") VALUES ('owner', ?, 1)`)
+      .run('person-owner-1');
+  } finally {
+    db.close();
+  }
+}
+
+function readRoamOwnerRow(storePath) {
+  const db = new DatabaseSync(storePath, { readOnly: true });
+  try {
+    return db.prepare(`SELECT person, name, "$v" AS ver FROM "pi.things.store:pi.things.persons" WHERE person = 'person-owner-1'`).get();
+  } finally {
+    db.close();
+  }
+}
+
+test('syncRoamOwnerName migrates Harness, preserves manual Pi Roam rename, and updates on platform DisplayName change', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-roam-owner-sync-'));
+  try {
+    const storePath = join(dir, 'data', 'pi', 'pis', 'default', 'server', 'store.sqlite');
+    const statePath = join(dir, 'config', 'pi', 'server', 'default', '.dsh-cloud-owner-sync.json');
+
+    assert.equal(normalizeOwnerName('  Alice\n\tChen  '), 'Alice Chen');
+    assert.equal(hasRoamOwnerRow(storePath), false);
+
+    // 1. Missing store.sqlite returns missing-db without writing state file.
+    assert.deepEqual(syncRoamOwnerName({ storePath, statePath, desiredName: 'Alice Chen' }), { status: 'missing-db' });
+    assert.equal(existsSync(statePath), false);
+
+    // 2. Legacy/fresh "Harness" migrates to "Alice Chen" and keeps 0600 permissions.
+    seedMockRoamStore(storePath, 'Harness');
+    assert.equal(hasRoamOwnerRow(storePath), true);
+
+    const res1 = syncRoamOwnerName({ storePath, statePath, desiredName: 'Alice Chen' });
+    assert.equal(res1.status, 'updated');
+    assert.equal(res1.previousName, 'Harness');
+    assert.equal(res1.name, 'Alice Chen');
+    assert.equal(readRoamOwnerRow(storePath).name, 'Alice Chen');
+    assert.equal(readRoamOwnerRow(storePath).ver, 2);
+    assert.equal(statSync(storePath).mode & 0o777, 0o600);
+
+    // 3. User manually renames inside Pi Roam UI to "Alice Local" while platform DisplayName is unchanged -> preserved!
+    {
+      const db = new DatabaseSync(storePath);
+      db.prepare(`UPDATE "pi.things.store:pi.things.persons" SET name = ?, "$v" = "$v" + 1 WHERE person = 'person-owner-1'`).run('Alice Local');
+      db.close();
+    }
+    const res2 = syncRoamOwnerName({ storePath, statePath, desiredName: 'Alice Chen' });
+    assert.equal(res2.status, 'preserved-manual-rename');
+    assert.equal(readRoamOwnerRow(storePath).name, 'Alice Local');
+
+    // 4. Platform DisplayName changes to "陈爱丽" -> overwrites with new platform name and updates state file.
+    const res3 = syncRoamOwnerName({ storePath, statePath, desiredName: '陈爱丽' });
+    assert.equal(res3.status, 'updated');
+    assert.equal(res3.previousName, 'Alice Local');
+    assert.equal(res3.name, '陈爱丽');
+    assert.equal(readRoamOwnerRow(storePath).name, '陈爱丽');
+    assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).lastSyncedName, '陈爱丽');
+
+    // 5. Missing tables degrade safely with schema-unavailable.
+    const emptyDbPath = join(dir, 'empty.sqlite');
+    const emptyDb = new DatabaseSync(emptyDbPath);
+    emptyDb.exec('CREATE TABLE foo (id INTEGER PRIMARY KEY)');
+    emptyDb.close();
+    assert.deepEqual(
+      syncRoamOwnerName({ storePath: emptyDbPath, statePath, desiredName: 'Alice' }),
+      { status: 'schema-unavailable' },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('syncRoamPublicBasePlugin writes and cleans up harnesscloud.public-base plugin cleanly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-roam-pubbase-'));
+  try {
+    const configDir = join(dir, 'config', 'pi', 'server', 'default');
+    const synced = syncRoamPublicBasePlugin({
+      configDir,
+      publicBase: 'https://cloud.example.com/r/alice/',
+    });
+    assert.equal(synced.status, 'synced');
+    assert.equal(synced.base, 'https://cloud.example.com/r/alice');
+    assert.equal(synced.joinUrl, 'https://cloud.example.com/r/alice/_pi-roam/invite');
+
+    const pluginDir = join(configDir, 'plugins', 'harness-cloud-public-base');
+    const manifest = JSON.parse(readFileSync(join(pluginDir, 'plugin.json'), 'utf8'));
+    assert.equal(manifest.name, 'harnesscloud.public-base');
+    const serverTs = readFileSync(join(pluginDir, 'server.ts'), 'utf8');
+    assert.match(serverTs, /"https:\/\/cloud\.example\.com\/r\/alice"/);
+    assert.match(serverTs, /"https:\/\/cloud\.example\.com\/r\/alice\/_pi-roam\/invite"/);
+
+    // Clearing publicBase removes the generated plugin directory.
+    const removed = syncRoamPublicBasePlugin({ configDir, publicBase: '' });
+    assert.equal(removed.status, 'removed');
+    assert.equal(existsSync(pluginDir), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createShimServer runs first-boot Pi Roam bootstrap restart to replace initial Harness owner before serving', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-roam-bootstrap-'));
+  const storePath = join(dir, 'store.sqlite');
+  const statePath = join(dir, '.dsh-cloud-owner-sync.json');
+  const configDir = join(dir, 'config');
+  const secret = 'b'.repeat(44);
+
+  // Allocate a free port for the simulated pi-roam backend.
+  const probeSrv = http.createServer();
+  const roamPort = await listen(probeSrv);
+  await close(probeSrv);
+
+  let spawnCount = 0;
+  let activeMock = null;
+  const mockChildren = [];
+
+  const { server, stopBackends } = createShimServer({
+    expectedSecret: Buffer.from(secret, 'ascii'),
+    piRoamPort: roamPort,
+    roamOwnerName: 'Alice Chen',
+    roamPublicBase: 'https://cloud.example.com/r/alice',
+    roamStorePath: storePath,
+    roamSyncStatePath: statePath,
+    roamConfigDir: configDir,
+    piRoamSpawnFn: () => {
+      spawnCount += 1;
+      const runNum = spawnCount;
+      const fakeChild = new EventEmitter();
+      fakeChild.pid = 999999; // invalid negative pgid forces fallback to fakeChild.kill()
+      fakeChild.exitCode = null;
+      fakeChild.killed = false;
+      const srv = http.createServer((req, res) => {
+        const owner = readRoamOwnerRow(storePath).name;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ runNum, owner }));
+      });
+      activeMock = srv;
+      if (runNum === 1) {
+        // First boot simulates Pi Roam initializing store.sqlite with default "Harness".
+        seedMockRoamStore(storePath, 'Harness');
+      }
+      srv.listen(roamPort, '127.0.0.1');
+      fakeChild.kill = () => {
+        fakeChild.killed = true;
+        fakeChild.exitCode = 0;
+        srv.close(() => fakeChild.emit('exit', 0, 'SIGTERM'));
+      };
+      mockChildren.push({ child: fakeChild, srv });
+      return fakeChild;
+    },
+  });
+
+  const shimPort = await listen(server);
+  try {
+    // Fire two concurrent requests; both must wait for the single-flight bootstrap restart and observe "Alice Chen".
+    const reqOnce = () =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: shimPort,
+            path: '/v1/me',
+            method: 'GET',
+            headers: {
+              'x-dsh-cloud-gateway-secret': secret,
+              'x-dsh-cloud-pi-ui': 'pi-roam',
+            },
+          },
+          (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+
+    const [r1, r2] = await Promise.all([reqOnce(), reqOnce()]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(spawnCount, 2, 'first-boot bootstrap must start once to seed DB and restart once with synced owner');
+    assert.equal(r1.json.runNum, 2);
+    assert.equal(r2.json.runNum, 2);
+    assert.equal(r1.json.owner, 'Alice Chen');
+    assert.equal(r2.json.owner, 'Alice Chen');
+    assert.equal(existsSync(join(configDir, 'plugins', 'harness-cloud-public-base', 'server.ts')), true);
+  } finally {
+    stopBackends();
+    for (const item of mockChildren) {
+      try {
+        item.srv.close();
+      } catch {}
+    }
+    if (activeMock) {
+      try {
+        activeMock.close();
+      } catch {}
+    }
+    await close(server);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 

@@ -316,10 +316,19 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, agentTy
 	)
 
 	if agentType == "pi" {
+		ownerName := strings.TrimSpace(spec.OwnerDisplayName)
+		if ownerName == "" {
+			ownerName = spec.TenantID
+		}
 		args = append(args,
+			"--hostname", containerHostnameForTenantAgent(spec.TenantID, agentType),
 			"-e", "PI_CODING_AGENT_DIR=/home/harness/.pi/agent",
 			"-e", "PI_CLOUD_WORKSPACE_DIR=/workspace/default",
+			"-e", "DSH_CLOUD_OWNER_NAME="+ownerName,
 		)
+		if roamPub := strings.TrimSpace(spec.PiRoamPublicBase); roamPub != "" {
+			args = append(args, "-e", "DSH_CLOUD_ROAM_PUBLIC_BASE="+roamPub)
+		}
 		if mounts.piModelsContainerPath != "" {
 			args = append(args,
 				"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", mounts.llmMountSrc),
@@ -808,6 +817,36 @@ func containerNameForTenantAgent(tenantID, agentType string) string {
 		return "dsh-cloud-" + tenantID + "-pi"
 	}
 	return containerNameForTenant(tenantID)
+}
+
+// containerHostnameForTenantAgent returns a readable RFC-1123 container hostname (<= 63 chars)
+// for a tenant's Pi container (e.g. "alice-pi"), avoiding random container-ID hex hostnames in Pi Roam.
+func containerHostnameForTenantAgent(tenantID, agentType string) string {
+	suffix := ""
+	if normalizeRuntimeAgent(agentType) == "pi" {
+		suffix = "-pi"
+	}
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(tenantID)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+		case r == '-' || r == '_':
+			b.WriteByte('-')
+		}
+	}
+	prefix := strings.Trim(b.String(), "-")
+	maxPrefix := 63 - len(suffix)
+	if len(prefix) > maxPrefix {
+		prefix = strings.TrimRight(prefix[:maxPrefix], "-")
+	}
+	if prefix == "" {
+		if suffix == "-pi" {
+			return "pi-tenant"
+		}
+		return "tenant"
+	}
+	return prefix + suffix
 }
 
 func normalizeRuntimeAgent(raw string) string {

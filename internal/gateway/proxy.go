@@ -24,13 +24,14 @@ const (
 	PiUIHeader = "x-dsh-cloud-pi-ui"
 )
 
-// Proxy handles authenticated /u/{tenant}/..., /w/{workspace}, and root-mounted Pi HTTP and WebSocket routing.
+// Proxy handles authenticated /u/{tenant}/..., /w/{workspace}, /r/{tenant}/..., and root-mounted Pi HTTP and WebSocket routing.
 type Proxy struct {
 	auth                  *auth.Authenticator
 	manager               *orchestrator.Manager
 	isPublicHTTPS         bool
 	wakeHoldTimeoutNs     atomic.Int64
 	workspaceShellEnabled atomic.Bool
+	guestWakeLimiter      *guestWakeLimiter
 }
 
 // NewProxy constructs a multi-tenant, multi-workspace reverse proxy.
@@ -39,9 +40,10 @@ func NewProxy(a *auth.Authenticator, m *orchestrator.Manager, isPublicHTTPS bool
 		wakeHoldTimeout = 25 * time.Second
 	}
 	p := &Proxy{
-		auth:          a,
-		manager:       m,
-		isPublicHTTPS: isPublicHTTPS,
+		auth:             a,
+		manager:          m,
+		isPublicHTTPS:    isPublicHTTPS,
+		guestWakeLimiter: newGuestWakeLimiter(guestWakeWindow, guestWakeLimit),
 	}
 	p.wakeHoldTimeoutNs.Store(int64(wakeHoldTimeout))
 	p.workspaceShellEnabled.Store(true)
@@ -217,6 +219,22 @@ func (p *Proxy) proxyHTTP(
 	touchTraffic bool,
 	preserveAuth bool,
 ) {
+	p.proxyHTTPWithShell(w, r, tenantID, agentType, workspaceKind, strippedPath, inst, touchTraffic, preserveAuth, tenantID, "")
+}
+
+func (p *Proxy) proxyHTTPWithShell(
+	w http.ResponseWriter,
+	r *http.Request,
+	tenantID string,
+	agentType store.AgentType,
+	workspaceKind store.WorkspaceKind,
+	strippedPath string,
+	inst *orchestrator.ActiveInstance,
+	touchTraffic bool,
+	preserveAuth bool,
+	shellTenant string,
+	collabTarget string,
+) {
 	targetURL, err := url.Parse(inst.Handle.Endpoint)
 	if err != nil {
 		http.Error(w, "invalid upstream endpoint", http.StatusBadGateway)
@@ -233,7 +251,7 @@ func (p *Proxy) proxyHTTP(
 		prefix = "/u/" + tenantID + "/"
 	}
 	eligibleHTML := shouldAttemptShellInjection(r, strippedPath)
-	injectShell := p.workspaceShellEnabled.Load() && eligibleHTML
+	injectShell := p.workspaceShellEnabled.Load() && eligibleHTML && shellTenant != ""
 	injectCryptoPolyfill := !p.isPublicHTTPS && workspaceKind == store.WorkspacePiRoam && eligibleHTML
 	rp := &httputil.ReverseProxy{
 		Transport:     inst.Handle.Transport,
@@ -279,7 +297,7 @@ func (p *Proxy) proxyHTTP(
 				rewriteLocationHeader(resp.Header, prefix)
 			}
 			if injectShell || injectCryptoPolyfill {
-				if err := maybeInjectWorkspaceHTML(resp, tenantID, workspaceKind, injectShell, injectCryptoPolyfill); err != nil {
+				if err := maybeInjectWorkspaceHTMLWithCollab(resp, shellTenant, workspaceKind, injectShell, injectCryptoPolyfill, collabTarget); err != nil {
 					return err
 				}
 			}
@@ -614,7 +632,7 @@ func stripCloudCookies(h http.Header) {
 			}
 			name, _, _ := strings.Cut(trimmed, "=")
 			name = strings.TrimSpace(name)
-			if name == auth.SessionCookieName || name == auth.AdminCookieName || name == WorkspaceCookieName {
+			if name == auth.SessionCookieName || name == auth.AdminCookieName || name == WorkspaceCookieName || name == RoamTargetCookieName {
 				continue
 			}
 			kept = append(kept, trimmed)
@@ -653,7 +671,7 @@ func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
 		}
 		cookieName, _, _ := strings.Cut(strings.TrimSpace(parts[0]), "=")
 		cookieName = strings.TrimSpace(cookieName)
-		if cookieName == "" || cookieName == auth.SessionCookieName || cookieName == auth.AdminCookieName || cookieName == WorkspaceCookieName {
+		if cookieName == "" || cookieName == auth.SessionCookieName || cookieName == auth.AdminCookieName || cookieName == WorkspaceCookieName || cookieName == RoamTargetCookieName {
 			continue
 		}
 		filtered := make([]string, 0, len(parts)+2)

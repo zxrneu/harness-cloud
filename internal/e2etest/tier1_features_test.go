@@ -190,11 +190,11 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		initial.Static["firecrackerEnableSnap"] != true {
 		t.Fatalf("unexpected Firecracker static fields: %+v", initial.Static)
 	}
-	if len(initial.OverriddenFields) != 30 {
-		t.Fatalf("overriddenFields len=%d, want 30", len(initial.OverriddenFields))
+	if len(initial.OverriddenFields) != 31 {
+		t.Fatalf("overriddenFields len=%d, want 31", len(initial.OverriddenFields))
 	}
 
-	// 2. PUT /cloud-api/v1/admin/config exercising ALL 30 DynamicOverrides fields
+	// 2. PUT /cloud-api/v1/admin/config exercising ALL 31 DynamicOverrides fields
 	all29 := map[string]any{
 		"idleTimeout":            "20m",
 		"idleCheckInterval":      "30s",
@@ -213,6 +213,7 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		"outboundHttpProxy":      "http://proxy.internal:3128",
 		"containerImage":         "localhost/dsh-cloud-guest:v2",
 		"piEnabled":              true,
+		"piRoamSharingEnabled":   false,
 		"piContainerImage":       "localhost/dsh-cloud-pi:v2",
 		"defaultWorkspace":       "pi-web",
 		"cubeSandboxTemplateId":  "tmpl-custom-v2",
@@ -264,6 +265,7 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		"outboundHttpProxy":      "http://proxy.internal:3128",
 		"containerImage":         "localhost/dsh-cloud-guest:v2",
 		"piEnabled":              true,
+		"piRoamSharingEnabled":   false,
 		"piContainerImage":       "localhost/dsh-cloud-pi:v2",
 		"defaultWorkspace":       "pi-web",
 		"cubeSandboxTemplateId":  "tmpl-custom-v2",
@@ -402,7 +404,7 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		t.Fatalf("DynamicOverrides.Count()=%d, want 2", ov.Count())
 	}
 	ovMap := ov.OverriddenMap()
-	if len(ovMap) != 30 || !ovMap["idleTimeout"] || !ovMap["allowUserLogs"] || ovMap["defaultCpuMilli"] {
+	if len(ovMap) != 31 || !ovMap["idleTimeout"] || !ovMap["allowUserLogs"] || ovMap["defaultCpuMilli"] {
 		t.Fatalf("unexpected OverriddenMap: len=%d idle=%v logs=%v cpu=%v",
 			len(ovMap), ovMap["idleTimeout"], ovMap["allowUserLogs"], ovMap["defaultCpuMilli"])
 	}

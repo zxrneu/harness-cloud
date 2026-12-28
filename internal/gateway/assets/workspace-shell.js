@@ -16,6 +16,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
   const tenantFromAttr = currentScript ? (currentScript.getAttribute('data-tenant') || '').trim() : '';
   const workspaceFromAttr = currentScript ? (currentScript.getAttribute('data-workspace') || '').trim() : '';
   const agentFromAttr = currentScript ? (currentScript.getAttribute('data-agent') || '').trim() : '';
+  const collabTargetFromAttr = currentScript ? (currentScript.getAttribute('data-collab-target') || '').trim() : '';
 
   function resolveTenantId() {
     if (tenantFromAttr) return tenantFromAttr;
@@ -24,6 +25,8 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
   }
 
   const TENANT_ID = resolveTenantId();
+  const COLLAB_TARGET = collabTargetFromAttr;
+  const IS_COLLAB = Boolean(COLLAB_TARGET && COLLAB_TARGET !== TENANT_ID);
   const WORKSPACE_KIND = workspaceFromAttr || (window.location.pathname.startsWith('/u/') ? 'dsh' : 'pi-web');
   const AGENT_TYPE = agentFromAttr || (WORKSPACE_KIND === 'dsh' ? 'dsh' : 'pi');
   const AGENT_QUERY = 'agent=' + encodeURIComponent(AGENT_TYPE);
@@ -33,6 +36,24 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
     'pi-roam': 'Pi Roam',
   };
   const WORKSPACE_LABEL = WORKSPACE_LABELS[WORKSPACE_KIND] || 'DSH';
+
+  if (WORKSPACE_KIND === 'pi-roam') {
+    const activeTarget = IS_COLLAB ? COLLAB_TARGET : TENANT_ID;
+    const stashCurrentRoamToken = () => {
+      try {
+        localStorage.setItem('dsh_cloud_roam_active_target', activeTarget);
+        const tok = localStorage.getItem('pi.sign-in');
+        if (tok) {
+          localStorage.setItem('dsh_cloud_roam_token:' + activeTarget, tok);
+        }
+      } catch (_) {}
+    };
+    stashCurrentRoamToken();
+    window.addEventListener('pagehide', stashCurrentRoamToken);
+    window.addEventListener('storage', (ev) => {
+      if (ev && ev.key === 'pi.sign-in') stashCurrentRoamToken();
+    });
+  }
 
   const TEMPLATE = document.createElement('template');
   TEMPLATE.innerHTML = TEMPLATE_HTML;
@@ -69,8 +90,10 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       }
       this.bindGlobalEvents();
       this.applyPosition();
-      this.pollStatus(true);
-      this.startTickLoop();
+      if (!IS_COLLAB) {
+        this.pollStatus(true);
+        this.startTickLoop();
+      }
     }
 
     disconnectedCallback() {
@@ -114,6 +137,35 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
         this.shadowRoot.appendChild(st);
       }
       this.shadowRoot.appendChild(TEMPLATE.content.cloneNode(true));
+      if (IS_COLLAB) {
+        this.$('pill-dot').className = 'dot ok';
+        this.$('edge-dot').className = 'dot ok';
+        this.$('pill-ws').textContent = '协作中';
+        this.$('pill-tenant').textContent = COLLAB_TARGET;
+        this.$('drawer-title').textContent = '协作中 · ' + COLLAB_TARGET + ' 的 Pi Roam';
+        this.$('drawer-tenant').textContent = '我的账号 @' + TENANT_ID;
+        this.$('drawer-state-badge').textContent = '协作会话';
+        this.$('drawer-state-badge').className = 'badge ok';
+        const switcher = this.$('ws-switcher-section');
+        if (switcher) {
+          switcher.hidden = false;
+          const title = switcher.querySelector('.section-title');
+          if (title) title.textContent = '返回我的工作区';
+        }
+        const logsTab = this.$('tab-logs');
+        if (logsTab) logsTab.hidden = true;
+        const overviewPanel = this.$('panel-overview');
+        if (overviewPanel) {
+          overviewPanel.querySelectorAll('section.section').forEach((sec) => {
+            if (sec.id !== 'ws-switcher-section') sec.hidden = true;
+          });
+        }
+        this.shadowRoot.querySelectorAll('.ws-chip').forEach((chip) => {
+          chip.classList.remove('is-active');
+          chip.removeAttribute('aria-current');
+        });
+        return;
+      }
       this.$('pill-ws').textContent = WORKSPACE_LABEL;
       this.$('pill-tenant').textContent = TENANT_ID;
       this.$('drawer-title').textContent = WORKSPACE_KIND === 'dsh' ? 'DeepSeek Harness' : ('Pi Agent · ' + WORKSPACE_LABEL);

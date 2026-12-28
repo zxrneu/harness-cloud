@@ -180,8 +180,9 @@ All settings can be configured via environment variables; common options also ac
 | `--driver` | `HARNESS_CLOUD_DRIVER` | `podman` | Runtime driver: `podman`, `firecracker`, `cubesandbox`, or `local` |
 | — | `HARNESS_CLOUD_PODMAN_BIN` | `podman` | Path or name of the Podman/Docker CLI binary |
 | `--image` | `HARNESS_CLOUD_IMAGE` | `localhost/harness-cloud-dsh:latest` | OCI container image running standard `dsh --profile web` |
-| `--pi-enabled` | `HARNESS_CLOUD_PI_ENABLED` | `true` | Enable Pi Agent (`Pi Web` + `Pi Roam`) workspaces (hot-toggleable in `/admin`) |
-| `--pi-image` | `HARNESS_CLOUD_PI_IMAGE` | `localhost/harness-cloud-pi:latest` | OCI container image running Pi Agent (`@earendil-works/pi-coding-agent`, `@agegr/pi-web`, Pi Roam) |
+| `--enable-pi` | `HARNESS_CLOUD_PI_ENABLED` | `true` | Enable Pi Agent (`Pi Web` + `Pi Roam`) workspaces (hot-toggleable in `/admin`) |
+| `--pi-roam-sharing` | `HARNESS_CLOUD_PI_ROAM_SHARING_ENABLED` | `true` | Allow single-domain Pi Roam invite collaboration via `/r/<tenant>/*` including external anonymous guests (hot-toggleable in `/admin` and per-tenant in `/account`) |
+| `--pi-image` | `HARNESS_CLOUD_PI_IMAGE` | `localhost/harness-cloud-pi:latest` | OCI container image running Pi Agent (`@earendil-works/pi-coding-agent`, `@agegr/pi-web`, Pi Roam with per-tenant Owner identity sync & readable `<tenant>-pi` hostname) |
 | `--default-workspace` | `HARNESS_CLOUD_DEFAULT_WORKSPACE` | `dsh` | Default workspace for new users (`dsh`, `pi-web`, or `pi-roam`) |
 | `--cloud-root` | `HARNESS_CLOUD_ROOT` | current working dir | Standalone `harness-cloud` root containing `images/` and `guest-plugin/` |
 | `--dev-repo-mount` | `HARNESS_CLOUD_DEV_REPO_MOUNT` | `""` | Optional host `deepseek-harness` repo path (`local` driver defaults to the `third_party/deepseek-harness` submodule; also mounts read-only in `podman`) |

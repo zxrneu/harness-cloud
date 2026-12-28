@@ -2,6 +2,7 @@ package gateway
 
 import (
 	_ "embed"
+	"encoding/json"
 	"html"
 	"io"
 	"net/http"
@@ -12,6 +13,9 @@ import (
 
 //go:embed assets/waking.html
 var wakingPageTemplate string
+
+//go:embed assets/waking_guest.html
+var wakingGuestPageTemplate string
 
 func serveWakingPage(w http.ResponseWriter, tenantID string) {
 	serveWakingPageForWorkspace(w, tenantID, store.WorkspaceDSH, "/u/"+tenantID+"/")
@@ -53,6 +57,24 @@ func serveWakingPageForWorkspace(w http.ResponseWriter, tenantID string, ws stor
 		"{{TARGET_URL}}", html.EscapeString(targetURL),
 	)
 	rendered := r.Replace(wakingPageTemplate)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, rendered)
+}
+
+func serveGuestWakingPage(w http.ResponseWriter, tenantID, targetURL string) {
+	if targetURL == "" || !strings.HasPrefix(targetURL, "/") || strings.HasPrefix(targetURL, "//") {
+		targetURL = "/r/" + tenantID + "/"
+	}
+	statusURLJSON, _ := json.Marshal("/r/" + tenantID + "/_status")
+	targetURLJSON, _ := json.Marshal(targetURL)
+	r := strings.NewReplacer(
+		"{{TENANT_ID}}", html.EscapeString(tenantID),
+		"{{STATUS_URL_JSON}}", string(statusURLJSON),
+		"{{TARGET_URL_JSON}}", string(targetURLJSON),
+	)
+	rendered := r.Replace(wakingGuestPageTemplate)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)

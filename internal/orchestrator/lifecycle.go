@@ -293,18 +293,28 @@ func (m *Manager) bootInstance(ctx context.Context, key store.InstanceKey, minAw
 
 	containerImage := cfg.ContainerImage
 	publicURL := cfg.PublicBaseURL + "/u/" + tenantID + "/"
+	ownerDisplayName := tenantID
+	piRoamPublicBase := ""
 	if agentType == store.AgentPi {
 		containerImage = cfg.PiContainerImage
 		publicURL = cfg.PublicBaseURL + "/"
+		if userRec, uErr := m.store.GetUser(ctx, tenantID); uErr == nil {
+			ownerDisplayName = resolveOwnerDisplayName(userRec.DisplayName, tenantID)
+		}
+		if cfg.PiRoamSharingEnabled && strings.TrimSpace(cfg.PublicBaseURL) != "" {
+			piRoamPublicBase = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/") + "/r/" + tenantID
+		}
 	}
 
 	workspacePath := filepath.Join(cfg.DataDir, "tenants", tenantID, "workspaces")
 	handle, err := m.driver.Start(ctx, runtime.StartSpec{
 		TenantID:           tenantID,
+		OwnerDisplayName:   ownerDisplayName,
 		AgentType:          string(agentType),
 		VolumePath:         volumePath,
 		WorkspacePath:      workspacePath,
 		PublicBaseURL:      publicURL,
+		PiRoamPublicBase:   piRoamPublicBase,
 		TrustedAuthority:   cfg.PublicAuthority(),
 		GatewaySecret:      gatewaySecret,
 		LLMVirtualToken:    virtualToken,
@@ -684,4 +694,34 @@ func extractPort(listenAddr string) int {
 		return 18091
 	}
 	return p
+}
+
+// resolveOwnerDisplayName sanitizes a user's optional display name for Pi Roam's owner profile,
+// falling back to tenantID when empty or composed solely of control/whitespace characters.
+func resolveOwnerDisplayName(displayName, tenantID string) string {
+	var b strings.Builder
+	prevSpace := false
+	for _, r := range strings.TrimSpace(displayName) {
+		if r < 0x20 || r == 0x7f {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if r == ' ' || r == '\t' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" {
+		return tenantID
+	}
+	return cleaned
 }

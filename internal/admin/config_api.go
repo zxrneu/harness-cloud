@@ -60,6 +60,7 @@ type DynamicConfigView struct {
 	OutboundHTTPProxy           string `json:"outboundHttpProxy"`
 	ContainerImage              string `json:"containerImage"`
 	PiEnabled                   bool   `json:"piEnabled"`
+	PiRoamSharingEnabled        bool   `json:"piRoamSharingEnabled"`
 	PiContainerImage            string `json:"piContainerImage"`
 	DefaultWorkspace            string `json:"defaultWorkspace"`
 	CubeSandboxTemplateID       string `json:"cubeSandboxTemplateId"`
@@ -292,6 +293,7 @@ func toDynamicConfigView(c config.Config) DynamicConfigView {
 		OutboundHTTPProxy:           c.OutboundHTTPProxy,
 		ContainerImage:              c.ContainerImage,
 		PiEnabled:                   c.PiEnabled,
+		PiRoamSharingEnabled:        c.PiRoamSharingEnabled,
 		PiContainerImage:            c.PiContainerImage,
 		DefaultWorkspace:            c.DefaultWorkspace,
 		CubeSandboxTemplateID:       c.CubeSandboxTemplateID,

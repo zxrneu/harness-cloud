@@ -294,3 +294,121 @@ func TestComputeDiskUsageTranslatesHostDataDir(t *testing.T) {
 		t.Fatalf("expected translated VolumePath %q, got %q", localHome, usage.VolumePath)
 	}
 }
+
+func TestPiOwnerIdentityAndSharingGuards(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	cfg.PiEnabled = true
+	cfg.PiRoamSharingEnabled = true
+	cfg.MasterDeepSeekAPIKey = "sk-master"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "pi-identity.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	if _, err := st.CreateUser(ctx, store.UserRecord{
+		Username:     "alice",
+		DisplayName:  "  Alice\nChen  ",
+		PasswordHash: "hash",
+		Status:       store.UserActive,
+	}); err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	if _, err := st.CreateUser(ctx, store.UserRecord{
+		Username:     "bob",
+		DisplayName:  "",
+		PasswordHash: "hash",
+		Status:       store.UserActive,
+	}); err != nil {
+		t.Fatalf("CreateUser bob: %v", err)
+	}
+
+	drv := &piFakeDriver{dataDir: dir}
+	proxy, err := llmproxy.New(cfg.UpstreamLLMBaseURL, cfg.MasterDeepSeekAPIKey, st)
+	if err != nil {
+		t.Fatalf("llmproxy.New: %v", err)
+	}
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	defer mgr.Shutdown(ctx)
+
+	// 1. Alice gets sanitized DisplayName + PiRoamPublicBase.
+	if _, err := mgr.EnsureRunningForAgent(ctx, "alice", store.AgentPi); err != nil {
+		t.Fatalf("EnsureRunning alice pi: %v", err)
+	}
+	if _, err := mgr.EnsureRunningForAgent(ctx, "bob", store.AgentPi); err != nil {
+		t.Fatalf("EnsureRunning bob pi: %v", err)
+	}
+	// Legacy unbound tenant falls back to tenantID.
+	if _, err := mgr.EnsureRunningForAgent(ctx, "legacy", store.AgentPi); err != nil {
+		t.Fatalf("EnsureRunning legacy pi: %v", err)
+	}
+
+	drv.mu.Lock()
+	byTenant := map[string]runtime.StartSpec{
+		"alice":  drv.specs["alice:pi"],
+		"bob":    drv.specs["bob:pi"],
+		"legacy": drv.specs["legacy:pi"],
+	}
+	drv.mu.Unlock()
+	if byTenant["alice"].OwnerDisplayName != "Alice Chen" {
+		t.Fatalf("alice OwnerDisplayName = %q, want %q", byTenant["alice"].OwnerDisplayName, "Alice Chen")
+	}
+	if byTenant["alice"].PiRoamPublicBase != "https://cloud.example.com/r/alice" {
+		t.Fatalf("alice PiRoamPublicBase = %q", byTenant["alice"].PiRoamPublicBase)
+	}
+	if byTenant["bob"].OwnerDisplayName != "bob" {
+		t.Fatalf("bob fallback OwnerDisplayName = %q, want bob", byTenant["bob"].OwnerDisplayName)
+	}
+	if byTenant["legacy"].OwnerDisplayName != "legacy" {
+		t.Fatalf("legacy fallback OwnerDisplayName = %q, want legacy", byTenant["legacy"].OwnerDisplayName)
+	}
+
+	// 2. Sharing guards: active user allowed, unbound denied, per-user toggle & global toggle respected.
+	if ok, err := mgr.PiRoamSharingAllowed(ctx, "alice"); err != nil || !ok {
+		t.Fatalf("expected alice sharing allowed, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := mgr.PiRoamSharingAllowed(ctx, "legacy"); err != nil || ok {
+		t.Fatalf("expected unbound legacy tenant sharing denied, got ok=%v err=%v", ok, err)
+	}
+	if _, err := st.UpdateUserPiRoamSharing(ctx, "alice", false); err != nil {
+		t.Fatalf("disable alice sharing: %v", err)
+	}
+	if ok, err := mgr.PiRoamSharingAllowed(ctx, "alice"); err != nil || ok {
+		t.Fatalf("expected disabled alice sharing denied, got ok=%v err=%v", ok, err)
+	}
+	if _, err := st.UpdateUserPiRoamSharing(ctx, "alice", true); err != nil {
+		t.Fatalf("re-enable alice sharing: %v", err)
+	}
+	cfgOff := cfg
+	cfgOff.PiRoamSharingEnabled = false
+	mgr.UpdateConfig(cfgOff)
+	if ok, err := mgr.PiRoamSharingAllowed(ctx, "alice"); err != nil || ok {
+		t.Fatalf("expected global off to deny alice sharing, got ok=%v err=%v", ok, err)
+	}
+
+	// 3. HasInitializedPiRoam checks running instance or on-disk store.sqlite.
+	if err := mgr.StopInstanceForAgent(ctx, "bob", store.AgentPi, true); err != nil {
+		t.Fatalf("stop bob pi: %v", err)
+	}
+	if mgr.HasInitializedPiRoam(ctx, "bob") {
+		t.Fatal("stopped bob without store.sqlite must report HasInitializedPiRoam=false")
+	}
+	storeFile := filepath.Join(dir, "tenants", "bob", "pi-home", ".local", "share", "pi", "pis", "default", "server", "store.sqlite")
+	if err := os.MkdirAll(filepath.Dir(storeFile), 0o700); err != nil {
+		t.Fatalf("mkdir store dir: %v", err)
+	}
+	if err := os.WriteFile(storeFile, []byte("sqlite"), 0o600); err != nil {
+		t.Fatalf("write fake store.sqlite: %v", err)
+	}
+	if !mgr.HasInitializedPiRoam(ctx, "bob") {
+		t.Fatal("stopped bob with store.sqlite must report HasInitializedPiRoam=true")
+	}
+}

@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>正在连接 Pi Roam — Harness Cloud</title>
+  <link rel="stylesheet" href="/auth/assets/auth.css" />
+  <style>
+    .wake-shell { width: min(440px, 100%); }
+    .wake-head { display: flex; align-items: center; gap: 0.9rem; margin-bottom: 1.1rem; }
+    .wake-spinner {
+      width: 36px; height: 36px; border-radius: 50%;
+      border: 3px solid var(--border-strong); border-top-color: var(--accent);
+      animation: wake-spin 0.85s linear infinite; flex-shrink: 0;
+    }
+    .wake-spinner.is-paused { animation: none; border-top-color: var(--danger); }
+    @keyframes wake-spin { to { transform: rotate(360deg); } }
+    .wake-meta {
+      margin-top: 0.9rem; display: flex; justify-content: space-between; align-items: center;
+      font-size: 0.78rem; color: var(--text-muted); font-family: var(--font-mono);
+    }
+    .wake-actions { display: flex; gap: 0.55rem; margin-top: 1rem; }
+  </style>
+</head>
+<body class="auth-body">
+  <main class="wake-shell">
+    <section class="auth-card" aria-live="polite">
+      <div class="wake-head">
+        <div class="wake-spinner" id="spinner" aria-hidden="true"></div>
+        <div>
+          <h1 style="margin:0 0 0.2rem;font-size:1.1rem;">正在唤醒 Pi Roam 工作区</h1>
+          <p class="muted-text" style="margin:0;">目标实例 <code>{{TENANT_ID}}</code> 正在从休眠恢复，就绪后将自动进入…</p>
+        </div>
+      </div>
+
+      <div class="wake-meta">
+        <span id="status">状态：starting</span>
+        <span id="elapsed">已等待 0 秒</span>
+      </div>
+
+      <div id="error" class="alert alert-danger" style="margin-top:1rem;margin-bottom:0;" hidden></div>
+
+      <div class="wake-actions" id="error-actions" hidden>
+        <button id="retry" type="button" class="btn btn-primary">重试连接</button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      var statusURL = {{STATUS_URL_JSON}};
+      var target = {{TARGET_URL_JSON}};
+      if (typeof target !== 'string' || target.charAt(0) !== '/' || target.indexOf('//') === 0) {
+        target = '/';
+      }
+      var statusEl = document.getElementById('status');
+      var elapsedEl = document.getElementById('elapsed');
+      var errorEl = document.getElementById('error');
+      var errorActions = document.getElementById('error-actions');
+      var spinnerEl = document.getElementById('spinner');
+      var retryBtn = document.getElementById('retry');
+      var startAt = Date.now();
+      var stopped = false;
+      var stoppedCount = 0;
+      var pollTimer = null;
+
+      function schedulePoll(ms) {
+        if (pollTimer) clearTimeout(pollTimer);
+        if (stopped) return;
+        pollTimer = setTimeout(poll, ms);
+      }
+
+      var timer = setInterval(function () {
+        if (stopped) return;
+        var sec = Math.max(0, Math.floor((Date.now() - startAt) / 1000));
+        elapsedEl.textContent = '已等待 ' + sec + ' 秒';
+      }, 500);
+
+      function showError(msg) {
+        stopped = true;
+        if (pollTimer) clearTimeout(pollTimer);
+        spinnerEl.classList.add('is-paused');
+        errorEl.textContent = msg || 'Pi Roam 实例暂不可用，请稍后重试或联系工作区所有者。';
+        errorEl.hidden = false;
+        errorActions.hidden = false;
+      }
+
+      retryBtn.addEventListener('click', function () {
+        window.location.replace(target + (window.location.hash || ''));
+      });
+
+      function poll() {
+        if (stopped) return;
+        fetch(statusURL, { cache: 'no-store', credentials: 'same-origin' })
+          .then(function (r) {
+            if (r.status === 403 || r.status === 404) {
+              showError('该 Pi Roam 工作区未开放外部协作访问或不存在。');
+              return null;
+            }
+            return r.ok ? r.json() : null;
+          })
+          .then(function (data) {
+            if (stopped) return;
+            if (!data) { schedulePoll(1000); return; }
+            if (data.state) {
+              statusEl.textContent = '状态：' + data.state;
+              if (data.state === 'running') {
+                stopped = true;
+                clearInterval(timer);
+                window.location.replace(target + (window.location.hash || ''));
+                return;
+              }
+              if (data.state === 'stopped') {
+                stoppedCount += 1;
+                if (stoppedCount >= 5) {
+                  showError('实例未能完成启动，请点击重试或联系工作区所有者。');
+                  return;
+                }
+              } else {
+                stoppedCount = 0;
+              }
+            }
+            schedulePoll(800);
+          })
+          .catch(function () { schedulePoll(1200); });
+      }
+      poll();
+    })();
+  </script>
+</body>
+</html>

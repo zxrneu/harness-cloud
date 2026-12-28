@@ -2,8 +2,11 @@ package orchestrator
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -167,6 +170,72 @@ func (m *Manager) PiAvailable() bool {
 		return false
 	}
 	return m.driverSupportsAgent(store.AgentPi)
+}
+
+// PiRoamSharingAllowed reports whether tenantID currently permits external/cross-tenant Pi Roam collaboration.
+func (m *Manager) PiRoamSharingAllowed(ctx context.Context, tenantID string) (bool, error) {
+	if err := auth.ValidateTenantID(tenantID); err != nil {
+		return false, nil
+	}
+	if !m.PiAvailable() {
+		return false, nil
+	}
+	cfg := m.config()
+	if !cfg.PiRoamSharingEnabled {
+		return false, nil
+	}
+	userRec, err := m.store.GetUser(ctx, tenantID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if userRec.Status != store.UserActive || !userRec.PiRoamSharingEnabled {
+		return false, nil
+	}
+	return true, nil
+}
+
+// HasInitializedPiRoam reports whether tenantID already has an initialized Pi Roam store on disk
+// (or a live Pi container), preventing unauthenticated scanners from cold-starting unused accounts.
+func (m *Manager) HasInitializedPiRoam(_ context.Context, tenantID string) bool {
+	if err := auth.ValidateTenantID(tenantID); err != nil {
+		return false
+	}
+	key := instanceKey(tenantID, store.AgentPi)
+	m.mu.Lock()
+	_, isRunning := m.active[key]
+	_, isBooting := m.booting[key]
+	m.mu.Unlock()
+	if isRunning || isBooting {
+		return true
+	}
+	cfg := m.config()
+	if cfg.DataDir == "" {
+		return false
+	}
+	storePath := filepath.Join(cfg.DataDir, "tenants", tenantID, "pi-home", ".local", "share", "pi", "pis", "default", "server", "store.sqlite")
+	fi, err := os.Stat(storePath)
+	return err == nil && !fi.IsDir()
+}
+
+// GuestInstanceState returns the sanitized lifecycle state of tenantID's Pi container without
+// exposing driver, node, error, or quota internals to unauthenticated guest callers.
+func (m *Manager) GuestInstanceState(tenantID string) store.InstanceState {
+	key := instanceKey(tenantID, store.AgentPi)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, stopping := m.stopping[key]; stopping {
+		return store.StateStopping
+	}
+	if _, booting := m.booting[key]; booting {
+		return store.StateStarting
+	}
+	if _, running := m.active[key]; running {
+		return store.StateRunning
+	}
+	return store.StateStopped
 }
 
 func (m *Manager) driverSupportsAgent(agentType store.AgentType) bool {

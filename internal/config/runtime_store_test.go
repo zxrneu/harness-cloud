@@ -542,6 +542,15 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 			},
 		},
 		{
+			key: "piRoamSharingEnabled", validJSON: `false`, altValidJSON: `true`,
+			badTypeJSONs: boolBadTypes, wantTypeErr: "piRoamSharingEnabled must be a boolean",
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.PiRoamSharingEnabled {
+					t.Fatal("PiRoamSharingEnabled = true, want false")
+				}
+			},
+		},
+		{
 			key: "allowUserLogs", validJSON: `false`, altValidJSON: `true`,
 			badTypeJSONs: boolBadTypes, wantTypeErr: "allowUserLogs must be a boolean",
 			verifyMerged: func(t *testing.T, m Config) {
@@ -656,15 +665,15 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 	}
 
 	// 1. Field-count & metadata sync guard.
-	if got := reflect.TypeOf(DynamicOverrides{}).NumField(); got != 30 {
-		t.Fatalf("DynamicOverrides field count = %d, want 30", got)
+	if got := reflect.TypeOf(DynamicOverrides{}).NumField(); got != 31 {
+		t.Fatalf("DynamicOverrides field count = %d, want 31", got)
 	}
-	if len(specs) != 30 {
-		t.Fatalf("contract spec count = %d, want 30", len(specs))
+	if len(specs) != 31 {
+		t.Fatalf("contract spec count = %d, want 31", len(specs))
 	}
 	emptyMap := (DynamicOverrides{}).OverriddenMap()
-	if len(emptyMap) != 30 {
-		t.Fatalf("OverriddenMap() length = %d, want 30", len(emptyMap))
+	if len(emptyMap) != 31 {
+		t.Fatalf("OverriddenMap() length = %d, want 31", len(emptyMap))
 	}
 	seenKeys := make(map[string]bool, len(specs))
 	for _, sp := range specs {
@@ -820,8 +829,8 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 				t.Fatalf("set %q: %v", sp.key, err)
 			}
 		}
-		if all.Count() != 30 {
-			t.Fatalf("Count() = %d, want 30", all.Count())
+		if all.Count() != 31 {
+			t.Fatalf("Count() = %d, want 31", all.Count())
 		}
 		for k, v := range all.OverriddenMap() {
 			if !v {
@@ -857,8 +866,8 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 			t.Fatalf("reopen NewRuntimeStore: %v", err)
 		}
 		snap := reopened.Snapshot()
-		if snap.Overrides.Count() != 30 {
-			t.Fatalf("reopened Count() = %d, want 30", snap.Overrides.Count())
+		if snap.Overrides.Count() != 31 {
+			t.Fatalf("reopened Count() = %d, want 31", snap.Overrides.Count())
 		}
 		for _, sp := range specs {
 			sp.verifyMerged(t, snap.Effective)

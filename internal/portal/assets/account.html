@@ -195,6 +195,13 @@
               <option value="pi-roam">Pi Agent · Pi Roam</option>
             </select>
           </div>
+          <div class="field" id="pi-roam-sharing-field" hidden>
+            <label style="display:flex;align-items:center;gap:0.5rem;cursor:pointer;">
+              <input id="pi-roam-sharing" name="piRoamSharingEnabled" type="checkbox" style="width:auto;margin:0;" />
+              <span>允许 Pi Roam 邀请协作（支持外部匿名访客与平台用户通过邀请链接加入）</span>
+            </label>
+            <p class="field-hint" id="pi-roam-sharing-hint">关闭后将立即阻断外部与跨租户访问你的 Pi Roam 实例。</p>
+          </div>
           <button type="submit" class="btn btn-primary">保存资料</button>
         </form>
       </section>

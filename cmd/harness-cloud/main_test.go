@@ -144,7 +144,7 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 
 		expectedNames := []string{
 			"listen", "llm-proxy-listen", "public-url", "data-dir", "host-data-dir",
-			"container-network", "driver", "image", "pi-image", "enable-pi", "default-workspace",
+			"container-network", "driver", "image", "pi-image", "enable-pi", "pi-roam-sharing", "default-workspace",
 			"cube-api-url", "cube-proxy-url",
 			"cube-template-id", "max-running-instances", "cloud-root", "dev-repo-mount",
 			"idle-timeout", "allow-self-registration", "workspace-shell", "allow-user-logs",
@@ -154,8 +154,8 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 		fs.VisitAll(func(f *flag.Flag) {
 			seen[f.Name] = true
 		})
-		if len(seen) != 24 {
-			t.Fatalf("expected 24 registered CLI flags, got %d", len(seen))
+		if len(seen) != 25 {
+			t.Fatalf("expected 25 registered CLI flags, got %d", len(seen))
 		}
 		for _, name := range expectedNames {
 			if !seen[name] {

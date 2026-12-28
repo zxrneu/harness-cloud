@@ -180,8 +180,9 @@ Docker Compose、macOS Docker Desktop / Podman Machine 与生产配置详情请�
 | `--driver` | `HARNESS_CLOUD_DRIVER` | `podman` | 运行时驱动：`podman`、`firecracker`、`cubesandbox` 或 `local` |
 | — | `HARNESS_CLOUD_PODMAN_BIN` | `podman` | Podman / Docker CLI 可执行文件路径或名称 |
 | `--image` | `HARNESS_CLOUD_IMAGE` | `localhost/harness-cloud-dsh:latest` | 运行标准 `dsh --profile web` 的共享 OCI 镜像 |
-| `--pi-enabled` | `HARNESS_CLOUD_PI_ENABLED` | `true` | 是否启用 Pi Agent（`Pi Web` + `Pi Roam`）工作区（支持 `/admin` 热开关） |
-| `--pi-image` | `HARNESS_CLOUD_PI_IMAGE` | `localhost/harness-cloud-pi:latest` | 运行 Pi Agent（`pi` CLI、`@agegr/pi-web`、官方 Pi Roam）的共享 OCI 镜像 |
+| `--enable-pi` | `HARNESS_CLOUD_PI_ENABLED` | `true` | 是否启用 Pi Agent（`Pi Web` + `Pi Roam`）工作区（支持 `/admin` 热开关） |
+| `--pi-roam-sharing` | `HARNESS_CLOUD_PI_ROAM_SHARING_ENABLED` | `true` | 是否允许单域名 Pi Roam 邀请协作（`/r/<tenant>/*`，支持外部匿名访客与跨租户切换；支持 `/admin` 全局与 `/account` 个人热开关） |
+| `--pi-image` | `HARNESS_CLOUD_PI_IMAGE` | `localhost/harness-cloud-pi:latest` | 运行 Pi Agent（`pi` CLI、`@agegr/pi-web`、官方 Pi Roam，含租户 Owner 名称智能同步与 `<tenant>-pi` 容器主机名）的共享 OCI 镜像 |
 | `--default-workspace` | `HARNESS_CLOUD_DEFAULT_WORKSPACE` | `dsh` | 新用户默认工作区（`dsh`、`pi-web` 或 `pi-roam`） |
 | `--cloud-root` | `HARNESS_CLOUD_ROOT` | 当前工作目录 | 包含 `images/` 与 `guest-plugin/` 的 `harness-cloud` 根目录 |
 | `--dev-repo-mount` | `HARNESS_CLOUD_DEV_REPO_MOUNT` | `""` | 可选的宿主机 `deepseek-harness` 仓库路径（`local` 驱动默认优先使用 `third_party/deepseek-harness` 子模块，也可用于 `podman` 只读挂载） |

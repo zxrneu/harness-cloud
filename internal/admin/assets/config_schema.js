@@ -182,6 +182,15 @@ export const CONFIG_FIELDS = [
         desc: '在 Podman/Docker 驱动下开放 Pi Web 与 Pi Roam 工作区入口与容器编排',
     },
     {
+        key: 'piRoamSharingEnabled',
+        group: 'network',
+        type: 'bool',
+        label: '允许 Pi Roam 邀请协作',
+        env: 'HARNESS_CLOUD_PI_ROAM_SHARING_ENABLED',
+        effect: 'immediate',
+        desc: '允许租户通过单域名 /r/<tenant>/_pi-roam/invite/... 邀请外部匿名访客或平台用户协作访问 Pi Roam',
+    },
+    {
         key: 'piContainerImage',
         group: 'network',
         type: 'text_required',

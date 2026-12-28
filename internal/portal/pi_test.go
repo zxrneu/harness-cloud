@@ -18,11 +18,38 @@ import (
 	"github.com/zxrneu/harness-cloud/internal/config"
 	"github.com/zxrneu/harness-cloud/internal/llmproxy"
 	"github.com/zxrneu/harness-cloud/internal/orchestrator"
+	"github.com/zxrneu/harness-cloud/internal/runtime"
 	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
 type piPortalDriver struct {
 	noopDriver
+	srv *httptest.Server
+}
+
+func (d *piPortalDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.InstanceHandle, error) {
+	if d.srv == nil {
+		d.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == orchestrator.GuestStatusPath {
+				_ = json.NewEncoder(w).Encode(orchestrator.GuestStatus{Ready: true})
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+	}
+	return &runtime.InstanceHandle{
+		RuntimeID: "cid-" + spec.TenantID + "-" + spec.AgentType,
+		Endpoint:  d.srv.URL,
+		Transport: d.srv.Client().Transport,
+	}, nil
+}
+
+func (d *piPortalDriver) StopForAgent(_ context.Context, _, _, _ string, _ time.Duration) error {
+	return nil
+}
+
+func (d *piPortalDriver) ReadLogsForAgent(_ context.Context, _, _, _ string, _ int) (string, error) {
+	return "", nil
 }
 
 func (d *piPortalDriver) SupportsAgent(agentType string) bool {
@@ -62,6 +89,11 @@ func TestPortalPiStatusProfileAndBackupRoundTrip(t *testing.T) {
 
 	lp, _ := llmproxy.New("https://api.deepseek.com", "", st)
 	drv := &piPortalDriver{noopDriver: noopDriver{dataDir: dir}}
+	defer func() {
+		if drv.srv != nil {
+			drv.srv.Close()
+		}
+	}()
 	mgr := orchestrator.NewManager(cfg, st, drv, lp, nil)
 	authenticator := auth.New(auth.Options{
 		SigningSecret: cfg.AuthSigningSecret,
@@ -118,14 +150,45 @@ func TestPortalPiStatusProfileAndBackupRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected Pi status view: %+v", stView)
 	}
 
-	// 3. PATCH /me/profile defaultWorkspace=pi-roam persists cleanly.
+	// 3. PATCH /me/profile defaultWorkspace=pi-roam and piRoamSharingEnabled persist cleanly,
+	//    and piRestartRecommended reflects whether Pi is running when displayName changes.
 	recProf := httptest.NewRecorder()
-	reqProf := httptest.NewRequest(http.MethodPatch, "/cloud-api/v1/me/profile", strings.NewReader(`{"displayName":"Alice Pi","defaultWorkspace":"pi-roam"}`))
+	reqProf := httptest.NewRequest(http.MethodPatch, "/cloud-api/v1/me/profile", strings.NewReader(`{"displayName":"Alice Pi","defaultWorkspace":"pi-roam","piRoamSharingEnabled":false}`))
 	reqProf.Header.Set("Content-Type", "application/json")
 	reqProf.AddCookie(cookie)
 	mux.ServeHTTP(recProf, reqProf)
-	if recProf.Code != http.StatusOK || !strings.Contains(recProf.Body.String(), `"defaultWorkspace":"pi-roam"`) {
-		t.Fatalf("PATCH profile defaultWorkspace=pi-roam: got %d body=%s", recProf.Code, recProf.Body.String())
+	if recProf.Code != http.StatusOK ||
+		!strings.Contains(recProf.Body.String(), `"defaultWorkspace":"pi-roam"`) ||
+		!strings.Contains(recProf.Body.String(), `"piRoamSharingEnabled":false`) ||
+		!strings.Contains(recProf.Body.String(), `"piRestartRecommended":false`) {
+		t.Fatalf("PATCH profile while Pi stopped: got %d body=%s", recProf.Code, recProf.Body.String())
+	}
+
+	// Start Pi -> changing displayName returns piRestartRecommended=true; unchanged displayName returns false.
+	if _, err := mgr.EnsureRunningForAgent(context.Background(), "alice", store.AgentPi); err != nil {
+		t.Fatalf("EnsureRunningForAgent alice pi: %v", err)
+	}
+	recProfRun := httptest.NewRecorder()
+	reqProfRun := httptest.NewRequest(http.MethodPatch, "/cloud-api/v1/me/profile", strings.NewReader(`{"displayName":"Alice Updated","piRoamSharingEnabled":true}`))
+	reqProfRun.Header.Set("Content-Type", "application/json")
+	reqProfRun.AddCookie(cookie)
+	mux.ServeHTTP(recProfRun, reqProfRun)
+	if recProfRun.Code != http.StatusOK ||
+		!strings.Contains(recProfRun.Body.String(), `"piRoamSharingEnabled":true`) ||
+		!strings.Contains(recProfRun.Body.String(), `"piRestartRecommended":true`) {
+		t.Fatalf("PATCH profile displayName while Pi running: got %d body=%s", recProfRun.Code, recProfRun.Body.String())
+	}
+
+	recProfSame := httptest.NewRecorder()
+	reqProfSame := httptest.NewRequest(http.MethodPatch, "/cloud-api/v1/me/profile", strings.NewReader(`{"displayName":"Alice Updated","email":"alice@example.com"}`))
+	reqProfSame.Header.Set("Content-Type", "application/json")
+	reqProfSame.AddCookie(cookie)
+	mux.ServeHTTP(recProfSame, reqProfSame)
+	if recProfSame.Code != http.StatusOK || !strings.Contains(recProfSame.Body.String(), `"piRestartRecommended":false`) {
+		t.Fatalf("PATCH profile unchanged displayName while Pi running: got %d body=%s", recProfSame.Code, recProfSame.Body.String())
+	}
+	if err := mgr.StopInstanceForAgent(context.Background(), "alice", store.AgentPi, true); err != nil {
+		t.Fatalf("stop alice pi: %v", err)
 	}
 
 	// 4. Pi Home (.pi) export & import round-trip.

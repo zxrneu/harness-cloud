@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS users (
 	status TEXT NOT NULL DEFAULT 'active',
 	must_change_password INTEGER NOT NULL DEFAULT 0,
 	default_workspace TEXT NOT NULL DEFAULT 'dsh',
+	pi_roam_sharing_enabled INTEGER NOT NULL DEFAULT 1,
 	last_login_at TEXT,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
@@ -162,6 +163,9 @@ CREATE INDEX IF NOT EXISTS idx_user_sessions_expires
 		return fmt.Errorf("store: migrate schema: %w", err)
 	}
 	if err := migrateUsersDefaultWorkspace(db); err != nil {
+		return err
+	}
+	if err := migrateUsersPiRoamSharing(db); err != nil {
 		return err
 	}
 	if err := migrateInstancesCompositeKey(db); err != nil {
@@ -202,6 +206,20 @@ func migrateUsersDefaultWorkspace(db *sql.DB) error {
 	}
 	if _, err := db.Exec(`ALTER TABLE users ADD COLUMN default_workspace TEXT NOT NULL DEFAULT 'dsh'`); err != nil {
 		return fmt.Errorf("store: add users.default_workspace: %w", err)
+	}
+	return nil
+}
+
+func migrateUsersPiRoamSharing(db *sql.DB) error {
+	hasCol, err := tableHasColumn(db, "users", "pi_roam_sharing_enabled")
+	if err != nil {
+		return fmt.Errorf("store: inspect users columns: %w", err)
+	}
+	if hasCol {
+		return nil
+	}
+	if _, err := db.Exec(`ALTER TABLE users ADD COLUMN pi_roam_sharing_enabled INTEGER NOT NULL DEFAULT 1`); err != nil {
+		return fmt.Errorf("store: add users.pi_roam_sharing_enabled: %w", err)
 	}
 	return nil
 }

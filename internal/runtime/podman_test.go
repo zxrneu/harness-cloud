@@ -746,3 +746,76 @@ func TestPodmanDriverPiStartStopAndLogsIsolation(t *testing.T) {
 		t.Fatalf("StopForAgent(pi) must NOT touch DSH secret file! got raw=%q err=%v", string(raw), err)
 	}
 }
+
+func TestPodmanPiHostnameAndOwnerEnv(t *testing.T) {
+	cases := []struct {
+		tenant string
+		want   string
+	}{
+		{"alice", "alice-pi"},
+		{"bob_dev_01", "bob-dev-01-pi"},
+		{strings.Repeat("a", 63), strings.Repeat("a", 60) + "-pi"},
+		{strings.Repeat("a", 59) + "_z", strings.Repeat("a", 59) + "-pi"},
+	}
+	for _, tc := range cases {
+		if got := containerHostnameForTenantAgent(tc.tenant, "pi"); got != tc.want {
+			t.Fatalf("containerHostnameForTenantAgent(%q, pi) = %q, want %q", tc.tenant, got, tc.want)
+		}
+		if len(containerHostnameForTenantAgent(tc.tenant, "pi")) > 63 {
+			t.Fatalf("hostname for %q exceeded 63 chars", tc.tenant)
+		}
+	}
+
+	dataDir := t.TempDir()
+	var runArgs []string
+	d := NewPodmanDriver(PodmanConfig{
+		Binary:  "podman",
+		Image:   "localhost/harness-cloud-dsh:latest",
+		PiImage: "localhost/harness-cloud-pi:latest",
+		DataDir: dataDir,
+	})
+	d.goos = "linux"
+	d.getuid = func() int { return 1000 }
+	d.getgid = func() int { return 1000 }
+	d.pickPort = func() (int, error) { return 43210, nil }
+	d.probePastaLoopback = func(context.Context) bool { return true }
+	d.execCmd = func(_ context.Context, _ bool, _ string, args ...string) (string, error) {
+		if len(args) > 0 && args[0] == "run" {
+			runArgs = append([]string(nil), args...)
+			return "cid-pi-identity\n", nil
+		}
+		return "", nil
+	}
+
+	piVol, err := d.EnsureAgentVolume(context.Background(), "alice_dev", "pi", 0)
+	if err != nil {
+		t.Fatalf("EnsureAgentVolume: %v", err)
+	}
+	if _, err := d.Start(context.Background(), StartSpec{
+		TenantID:         "alice_dev",
+		OwnerDisplayName: "Alice Chen",
+		AgentType:        "pi",
+		VolumePath:       piVol,
+		PublicBaseURL:    "https://cloud.example.com/",
+		PiRoamPublicBase: "https://cloud.example.com/r/alice_dev",
+		TrustedAuthority: "cloud.example.com",
+		GatewaySecret:    "sec-12345678901234567890123456789012",
+		LLMVirtualToken:  "dsh_vt_test",
+		LLMProxyBaseURL:  "http://host.containers.internal:18091/internal/llm",
+		CPUMilli:         1000,
+		MemoryBytes:      1024 * 1024 * 1024,
+	}); err != nil {
+		t.Fatalf("Start pi: %v", err)
+	}
+
+	joined := strings.Join(runArgs, " ")
+	for _, want := range []string{
+		"--hostname alice-dev-pi",
+		"-e DSH_CLOUD_OWNER_NAME=Alice Chen",
+		"-e DSH_CLOUD_ROAM_PUBLIC_BASE=https://cloud.example.com/r/alice_dev",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("pi run args missing %q:\n%s", want, joined)
+		}
+	}
+}

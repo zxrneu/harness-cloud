@@ -14,36 +14,41 @@ import (
 )
 
 type profileView struct {
-	Username           string              `json:"username"`
-	TenantID           string              `json:"tenantId"`
-	DisplayName        string              `json:"displayName"`
-	Email              string              `json:"email"`
-	DefaultWorkspace   store.WorkspaceKind `json:"defaultWorkspace"`
-	PiEnabled          bool                `json:"piEnabled"`
-	MustChangePassword bool                `json:"mustChangePassword"`
-	LastLoginAt        *time.Time          `json:"lastLoginAt,omitempty"`
-	CreatedAt          time.Time           `json:"createdAt"`
-	WorkspaceURL       string              `json:"workspaceUrl"`
+	Username                 string              `json:"username"`
+	TenantID                 string              `json:"tenantId"`
+	DisplayName              string              `json:"displayName"`
+	Email                    string              `json:"email"`
+	DefaultWorkspace         store.WorkspaceKind `json:"defaultWorkspace"`
+	PiEnabled                bool                `json:"piEnabled"`
+	PiRoamSharingEnabled     bool                `json:"piRoamSharingEnabled"`
+	NodePiRoamSharingEnabled bool                `json:"nodePiRoamSharingEnabled"`
+	MustChangePassword       bool                `json:"mustChangePassword"`
+	LastLoginAt              *time.Time          `json:"lastLoginAt,omitempty"`
+	CreatedAt                time.Time           `json:"createdAt"`
+	WorkspaceURL             string              `json:"workspaceUrl"`
 }
 
 func (h *Handler) buildProfileView(user store.UserRecord) profileView {
 	piAvail := h.manager != nil && h.manager.PiAvailable()
+	nodeSharing := piAvail && h.manager.ConfigSnapshot().PiRoamSharingEnabled
 	defWS := store.NormalizeWorkspaceKindOrDefault(user.DefaultWorkspace)
 	wsURL := "/u/" + user.Username + "/"
 	if defWS != store.WorkspaceDSH && piAvail {
 		wsURL = "/w/" + string(defWS)
 	}
 	return profileView{
-		Username:           user.Username,
-		TenantID:           user.Username,
-		DisplayName:        user.DisplayName,
-		Email:              user.Email,
-		DefaultWorkspace:   defWS,
-		PiEnabled:          piAvail,
-		MustChangePassword: user.MustChangePassword,
-		LastLoginAt:        user.LastLoginAt,
-		CreatedAt:          user.CreatedAt,
-		WorkspaceURL:       wsURL,
+		Username:                 user.Username,
+		TenantID:                 user.Username,
+		DisplayName:              user.DisplayName,
+		Email:                    user.Email,
+		DefaultWorkspace:         defWS,
+		PiEnabled:                piAvail,
+		PiRoamSharingEnabled:     user.PiRoamSharingEnabled,
+		NodePiRoamSharingEnabled: nodeSharing,
+		MustChangePassword:       user.MustChangePassword,
+		LastLoginAt:              user.LastLoginAt,
+		CreatedAt:                user.CreatedAt,
+		WorkspaceURL:             wsURL,
 	}
 }
 
@@ -94,9 +99,10 @@ func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request, pr
 		return
 	}
 	var req struct {
-		DisplayName      string  `json:"displayName"`
-		Email            string  `json:"email"`
-		DefaultWorkspace *string `json:"defaultWorkspace,omitempty"`
+		DisplayName          string  `json:"displayName"`
+		Email                string  `json:"email"`
+		DefaultWorkspace     *string `json:"defaultWorkspace,omitempty"`
+		PiRoamSharingEnabled *bool   `json:"piRoamSharingEnabled,omitempty"`
 	}
 	if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
 		http.Error(w, "invalid json payload", http.StatusBadRequest)
@@ -125,6 +131,7 @@ func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request, pr
 		}
 		nextWS = &ws
 	}
+	prevUser, prevErr := st.GetUser(r.Context(), principal.TenantID)
 	updated, err := st.UpdateUserProfile(r.Context(), principal.TenantID, displayName, email)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -141,8 +148,22 @@ func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request, pr
 			return
 		}
 	}
+	if req.PiRoamSharingEnabled != nil {
+		updated, err = st.UpdateUserPiRoamSharing(r.Context(), principal.TenantID, *req.PiRoamSharingEnabled)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	piRestartRecommended := false
+	if prevErr == nil && prevUser.DisplayName != updated.DisplayName && h.manager != nil {
+		if _, running := h.manager.GetRunningForAgent(principal.TenantID, store.AgentPi); running {
+			piRestartRecommended = true
+		}
+	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
-		"profile": h.buildProfileView(updated),
+		"profile":              h.buildProfileView(updated),
+		"piRestartRecommended": piRestartRecommended,
 	})
 }
 

@@ -134,6 +134,7 @@ func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
 	fs.StringVar(&cfg.ContainerImage, "image", cfg.ContainerImage, "OCI container image running standard dsh --profile web")
 	fs.StringVar(&cfg.PiContainerImage, "pi-image", cfg.PiContainerImage, "OCI container image running Pi Agent (pi-web + Pi Roam)")
 	fs.BoolVar(&cfg.PiEnabled, "enable-pi", cfg.PiEnabled, "Enable Pi Agent workspaces (Pi Web & Pi Roam) when supported by the runtime driver")
+	fs.BoolVar(&cfg.PiRoamSharingEnabled, "pi-roam-sharing", cfg.PiRoamSharingEnabled, "Allow single-domain Pi Roam invite collaboration (/r/<tenant>/*) including external anonymous guests")
 	fs.StringVar(&cfg.DefaultWorkspace, "default-workspace", cfg.DefaultWorkspace, "Default workspace for new users: dsh, pi-web, or pi-roam")
 	fs.StringVar(&cfg.CubeSandboxAPIURL, "cube-api-url", cfg.CubeSandboxAPIURL, "CubeSandbox CubeAPI base URL (e.g. http://192.168.110.20:13000)")
 	fs.StringVar(&cfg.CubeSandboxProxyURL, "cube-proxy-url", cfg.CubeSandboxProxyURL, "CubeSandbox CubeProxy base URL (e.g. http://192.168.110.20:18080)")
@@ -285,7 +286,11 @@ func buildPublicMux(
 	portalHandler.Register(mux)
 	proxy.RegisterAssets(mux)
 	mux.HandleFunc("/u/", proxy.ServeTenant)
-	mux.HandleFunc("GET /w/{workspace}", proxy.ServeWorkspaceSwitch)
+	mux.HandleFunc("GET /r/{tenant}/_status", proxy.ServeRoamGuestStatus)
+	mux.HandleFunc("/r/", proxy.ServeRoamCollaborateEntry)
+	mux.HandleFunc("GET /w/dsh", proxy.ServeWorkspaceSwitch)
+	mux.HandleFunc("GET /w/pi-web", proxy.ServeWorkspaceSwitch)
+	mux.HandleFunc("GET /w/pi-roam", proxy.ServeWorkspaceSwitch)
 	mux.HandleFunc("GET /{$}", proxy.ServeRootOrPi)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isReservedPlatformPath(r.URL.Path) {
@@ -297,7 +302,7 @@ func buildPublicMux(
 }
 
 func isReservedPlatformPath(p string) bool {
-	if p == "/healthz" {
+	if p == "/healthz" || p == "/w/dsh" || p == "/w/pi-web" || p == "/w/pi-roam" {
 		return true
 	}
 	for _, prefix := range []string{
@@ -307,7 +312,7 @@ func isReservedPlatformPath(p string) bool {
 		"/cloud-api",
 		"/cloud-assets",
 		"/u",
-		"/w",
+		"/r",
 	} {
 		if p == prefix || strings.HasPrefix(p, prefix+"/") {
 			return true

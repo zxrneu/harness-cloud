@@ -520,4 +520,315 @@ func TestHTTPCryptoPolyfillInjectionForPiRoam(t *testing.T) {
 	}
 }
 
+func TestPiRoamSingleDomainMultiplayerAndAnonymousGuests(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	cfg.PiEnabled = true
+	cfg.PiRoamSharingEnabled = true
+	cfg.MasterDeepSeekAPIKey = "sk-master"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "collab.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	hash, err := auth.HashPassword("password123")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	for _, u := range []store.UserRecord{
+		{Username: "alice", DisplayName: "Alice Chen", PasswordHash: hash, Status: store.UserActive, DefaultWorkspace: "pi-roam"},
+		{Username: "bob", DisplayName: "Bob Li", PasswordHash: hash, Status: store.UserActive, DefaultWorkspace: "pi-roam"},
+	} {
+		if _, err := st.CreateUserWithTenant(ctx, u, store.TenantRecord{TenantID: u.Username, NodeID: cfg.NodeID, Driver: "podman"}, true); err != nil {
+			t.Fatalf("CreateUserWithTenant %s: %v", u.Username, err)
+		}
+	}
+
+	drv := &piGatewayDriver{dataDir: dir}
+	llm, err := llmproxy.New(cfg.UpstreamLLMBaseURL, cfg.MasterDeepSeekAPIKey, st)
+	if err != nil {
+		t.Fatalf("llmproxy.New: %v", err)
+	}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	defer mgr.Shutdown(ctx)
+
+	authenticator := auth.New(auth.Options{
+		SigningSecret: cfg.AuthSigningSecret,
+		Store:         st,
+		PiEnabled:     true,
+		SessionTTL:    time.Hour,
+	})
+	proxy := NewProxy(authenticator, mgr, true, 5*time.Second)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /r/{tenant}/_status", proxy.ServeRoamGuestStatus)
+	mux.HandleFunc("/r/", proxy.ServeRoamCollaborateEntry)
+	mux.HandleFunc("GET /w/dsh", proxy.ServeWorkspaceSwitch)
+	mux.HandleFunc("GET /w/pi-web", proxy.ServeWorkspaceSwitch)
+	mux.HandleFunc("GET /w/pi-roam", proxy.ServeWorkspaceSwitch)
+	mux.HandleFunc("/", proxy.ServeRootOrPi)
+
+	// 1. Stopped & uninitialized alice cannot be cold-started by an external anonymous guest (404).
+	rec404 := httptest.NewRecorder()
+	req404 := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
+	req404.Header.Set("Accept", "text/html")
+	mux.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for uninitialized alice guest wake, got %d body=%s", rec404.Code, rec404.Body.String())
+	}
+
+	// Start alice's Pi container (simulating alice has already opened Pi Roam).
+	if _, err := mgr.EnsureRunningForAgent(ctx, "alice", store.AgentPi); err != nil {
+		t.Fatalf("EnsureRunning alice pi: %v", err)
+	}
+
+	// 2. External anonymous guest opens /r/alice/_pi-roam/invite/tok123 -> sets dsh_cloud_roam_target=alice
+	//    + dsh_cloud_workspace=pi-roam and renders token handoff page pointing to /_pi-roam/invite/tok123.
+	recEntry := httptest.NewRecorder()
+	reqEntry := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
+	reqEntry.Header.Set("Accept", "text/html")
+	mux.ServeHTTP(recEntry, reqEntry)
+	if recEntry.Code != http.StatusOK {
+		t.Fatalf("GET /r/alice/_pi-roam/invite/tok123: got %d body=%s", recEntry.Code, recEntry.Body.String())
+	}
+	if !strings.Contains(recEntry.Body.String(), `"/_pi-roam/invite/tok123"`) || !strings.Contains(recEntry.Body.String(), `dsh_cloud_roam_active_target`) {
+		t.Fatalf("expected handoff HTML targeting /_pi-roam/invite/tok123, got:\n%s", recEntry.Body.String())
+	}
+	guestCookies := recEntry.Result().Cookies()
+	var hasTarget, hasWS bool
+	for _, c := range guestCookies {
+		if c.Name == RoamTargetCookieName && c.Value == "alice" {
+			hasTarget = true
+		}
+		if c.Name == WorkspaceCookieName && c.Value == "pi-roam" {
+			hasWS = true
+		}
+	}
+	if !hasTarget || !hasWS {
+		t.Fatalf("expected dsh_cloud_roam_target=alice and dsh_cloud_workspace=pi-roam cookies, got %+v", guestCookies)
+	}
+
+	// 3. Anonymous guest fetches / with guest cookies -> proxied to alice's Pi Roam with PURE UI (no workspace-shell!).
+	recGuestRoot := httptest.NewRecorder()
+	reqGuestRoot := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/", nil)
+	reqGuestRoot.Header.Set("Accept", "text/html")
+	for _, c := range guestCookies {
+		reqGuestRoot.AddCookie(c)
+	}
+	mux.ServeHTTP(recGuestRoot, reqGuestRoot)
+	if recGuestRoot.Code != http.StatusOK {
+		t.Fatalf("anonymous guest GET /: got %d body=%s", recGuestRoot.Code, recGuestRoot.Body.String())
+	}
+	if !strings.Contains(recGuestRoot.Body.String(), "UI=pi-roam") {
+		t.Fatalf("expected pi-roam response, got: %s", recGuestRoot.Body.String())
+	}
+	if strings.Contains(recGuestRoot.Body.String(), workspaceShellScriptID) {
+		t.Fatalf("anonymous external guest must NOT receive workspace-shell injection: %s", recGuestRoot.Body.String())
+	}
+
+	// 4. Anonymous guest sends Pi Roam API call with Bearer token -> forwarded, cloud cookies stripped.
+	recGuestAPI := httptest.NewRecorder()
+	reqGuestAPI := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/v1/me", nil)
+	reqGuestAPI.Header.Set("Authorization", "Bearer guest-roam-tok")
+	for _, c := range guestCookies {
+		reqGuestAPI.AddCookie(c)
+	}
+	mux.ServeHTTP(recGuestAPI, reqGuestAPI)
+	if recGuestAPI.Code != http.StatusOK {
+		t.Fatalf("anonymous guest GET /v1/me: got %d body=%s", recGuestAPI.Code, recGuestAPI.Body.String())
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(recGuestAPI.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode guest /v1/me: %v", err)
+	}
+	if payload["ui"] != "pi-roam" || payload["auth"] != "Bearer guest-roam-tok" || strings.Contains(payload["cookie"], RoamTargetCookieName) {
+		t.Fatalf("unexpected guest /v1/me forwarded payload: %+v", payload)
+	}
+
+	// 4b. Post-invite redirect to Pi Roam workspace URL (/w/<uuid> and /w/<uuid>/t/<thing>) AND deep link /r/alice/w/<uuid> must NOT 404!
+	for _, roamWSPath := range []string{"/w/01a2bb9d-064d-7425-9d24-d668610efe13", "/w/01a2bb9d/t/01a2bc15"} {
+		recWS := httptest.NewRecorder()
+		reqWS := httptest.NewRequest(http.MethodGet, "https://cloud.example.com"+roamWSPath, nil)
+		reqWS.Header.Set("Accept", "text/html")
+		for _, c := range guestCookies {
+			reqWS.AddCookie(c)
+		}
+		mux.ServeHTTP(recWS, reqWS)
+		if recWS.Code != http.StatusOK {
+			t.Fatalf("anonymous guest GET %s must route to Pi Roam (200), got %d body=%s", roamWSPath, recWS.Code, recWS.Body.String())
+		}
+	}
+	recDeepLink := httptest.NewRecorder()
+	reqDeepLink := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/w/01a2bb9d/t/01a2bc15", nil)
+	reqDeepLink.Header.Set("Accept", "text/html")
+	mux.ServeHTTP(recDeepLink, reqDeepLink)
+	if recDeepLink.Code != http.StatusOK || !strings.Contains(recDeepLink.Body.String(), `"/w/01a2bb9d/t/01a2bc15"`) {
+		t.Fatalf("GET /r/alice/w/01a2bb9d/t/01a2bc15 expected handoff to /w/..., got %d body=%s", recDeepLink.Code, recDeepLink.Body.String())
+	}
+
+	// 5. Security boundary: anonymous guest CANNOT access pi-web (/api/sessions) or owner sign-in on alice's container!
+	recPiWeb := httptest.NewRecorder()
+	reqPiWeb := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/api/sessions", nil)
+	for _, c := range guestCookies {
+		reqPiWeb.AddCookie(c)
+	}
+	mux.ServeHTTP(recPiWeb, reqPiWeb)
+	if recPiWeb.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous guest MUST be rejected on pi-web /api/sessions, got %d body=%s", recPiWeb.Code, recPiWeb.Body.String())
+	}
+	recOwnerSignIn := httptest.NewRecorder()
+	reqOwnerSignIn := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/_pi-roam/sign-in/owner/", nil)
+	for _, c := range guestCookies {
+		reqOwnerSignIn.AddCookie(c)
+	}
+	mux.ServeHTTP(recOwnerSignIn, reqOwnerSignIn)
+	if recOwnerSignIn.Code != http.StatusForbidden {
+		t.Fatalf("anonymous guest MUST be forbidden from /_pi-roam/sign-in/owner/, got %d body=%s", recOwnerSignIn.Code, recOwnerSignIn.Body.String())
+	}
+
+	// Clearing session cookie on logout must also expire dsh_cloud_roam_target.
+	recLogout := httptest.NewRecorder()
+	authenticator.ClearSessionCookie(recLogout)
+	clearedOnLogout := false
+	for _, c := range recLogout.Result().Cookies() {
+		if c.Name == RoamTargetCookieName && c.MaxAge < 0 {
+			clearedOnLogout = true
+		}
+	}
+	if !clearedOnLogout {
+		t.Fatal("ClearSessionCookie must also clear dsh_cloud_roam_target")
+	}
+
+	// Guest waking page must JSON-escape special characters in targetURL safely inside <script>.
+	recWakeXSS := httptest.NewRecorder()
+	serveGuestWakingPage(recWakeXSS, "alice", `/r/alice/?q='</script>\x`)
+	if strings.Contains(recWakeXSS.Body.String(), `'</script>`) || !strings.Contains(recWakeXSS.Body.String(), `\u003c/script\u003e`) {
+		t.Fatalf("guest waking page did not safely JSON-encode targetURL: %s", recWakeXSS.Body.String())
+	}
+
+	// 6. Logged-in user bob joins alice via /r/alice/ -> receives collaboration workspace-shell pill
+	//    with data-tenant="bob" and data-collab-target="alice".
+	bobToken, _, err := authenticator.CreateUserSession(ctx, "bob", "test-ua", "127.0.0.1", false)
+	if err != nil {
+		t.Fatalf("CreateUserSession bob: %v", err)
+	}
+	bobCookie := &http.Cookie{Name: auth.SessionCookieName, Value: bobToken}
+
+	recBobCollab := httptest.NewRecorder()
+	reqBobCollab := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/", nil)
+	reqBobCollab.Header.Set("Accept", "text/html")
+	reqBobCollab.AddCookie(bobCookie)
+	for _, c := range guestCookies {
+		reqBobCollab.AddCookie(c)
+	}
+	mux.ServeHTTP(recBobCollab, reqBobCollab)
+	if recBobCollab.Code != http.StatusOK {
+		t.Fatalf("bob collab GET /: got %d body=%s", recBobCollab.Code, recBobCollab.Body.String())
+	}
+	if !strings.Contains(recBobCollab.Body.String(), `data-tenant="bob"`) ||
+		!strings.Contains(recBobCollab.Body.String(), `data-collab-target="alice"`) {
+		t.Fatalf("expected collab shell attributes for bob->alice, got: %s", recBobCollab.Body.String())
+	}
+
+	// 7. Bob clicks /w/pi-roam to return to own Pi Roam -> clears dsh_cloud_roam_target and serves
+	//    token-stashing handoff HTML to Bob's Owner SSO URL (preserving alice's guest token in localStorage!).
+	if _, err := mgr.EnsureRunningForAgent(ctx, "bob", store.AgentPi); err != nil {
+		t.Fatalf("EnsureRunning bob pi: %v", err)
+	}
+	recBobReturn := httptest.NewRecorder()
+	reqBobReturn := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/w/pi-roam", nil)
+	reqBobReturn.Header.Set("Accept", "text/html")
+	reqBobReturn.AddCookie(bobCookie)
+	for _, c := range guestCookies {
+		reqBobReturn.AddCookie(c)
+	}
+	mux.ServeHTTP(recBobReturn, reqBobReturn)
+	if recBobReturn.Code != http.StatusOK {
+		t.Fatalf("bob return /w/pi-roam from collab: got %d body=%s", recBobReturn.Code, recBobReturn.Body.String())
+	}
+	if !strings.Contains(recBobReturn.Body.String(), `"/_pi-roam/sign-in/owner/#token=roam-owner-xyz"`) {
+		t.Fatalf("expected handoff HTML to bob owner SSO, got: %s", recBobReturn.Body.String())
+	}
+	clearedTarget := false
+	for _, c := range recBobReturn.Result().Cookies() {
+		if c.Name == RoamTargetCookieName && c.MaxAge < 0 {
+			clearedTarget = true
+		}
+	}
+	if !clearedTarget {
+		t.Fatalf("expected /w/pi-roam to clear dsh_cloud_roam_target cookie")
+	}
+
+	// 8. Guest status endpoint /r/alice/_status returns minimal {"state":"running"} only.
+	recStatus := httptest.NewRecorder()
+	reqStatus := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/_status", nil)
+	mux.ServeHTTP(recStatus, reqStatus)
+	if recStatus.Code != http.StatusOK || strings.TrimSpace(recStatus.Body.String()) != `{"state":"running"}` {
+		t.Fatalf("GET /r/alice/_status: got %d body=%s", recStatus.Code, recStatus.Body.String())
+	}
+
+	// 9. Alice disables collaboration -> guest immediately blocked with 403 and /_status returns 404.
+	if _, err := st.UpdateUserPiRoamSharing(ctx, "alice", false); err != nil {
+		t.Fatalf("disable alice sharing: %v", err)
+	}
+	recBlocked := httptest.NewRecorder()
+	reqBlocked := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/v1/me", nil)
+	for _, c := range guestCookies {
+		reqBlocked.AddCookie(c)
+	}
+	mux.ServeHTTP(recBlocked, reqBlocked)
+	if recBlocked.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 after alice disables sharing, got %d body=%s", recBlocked.Code, recBlocked.Body.String())
+	}
+	recStOff := httptest.NewRecorder()
+	mux.ServeHTTP(recStOff, httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/_status", nil))
+	if recStOff.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on /r/alice/_status when disabled, got %d", recStOff.Code)
+	}
+
+	// 10. Re-enable sharing, seed store.sqlite, stop alice, and verify anonymous guest wake + IP rate limit (429).
+	if _, err := st.UpdateUserPiRoamSharing(ctx, "alice", true); err != nil {
+		t.Fatalf("re-enable alice sharing: %v", err)
+	}
+	storeFile := filepath.Join(dir, "tenants", "alice", "pi-home", ".local", "share", "pi", "pis", "default", "server", "store.sqlite")
+	if err := os.MkdirAll(filepath.Dir(storeFile), 0o700); err != nil {
+		t.Fatalf("mkdir store dir: %v", err)
+	}
+	if err := os.WriteFile(storeFile, []byte("sqlite"), 0o600); err != nil {
+		t.Fatalf("write store.sqlite: %v", err)
+	}
+	if err := mgr.StopInstanceForAgent(ctx, "alice", store.AgentPi, true); err != nil {
+		t.Fatalf("stop alice pi: %v", err)
+	}
+
+	proxy.guestWakeLimiter = newGuestWakeLimiter(time.Minute, 1)
+	recWake1 := httptest.NewRecorder()
+	reqWake1 := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
+	reqWake1.RemoteAddr = "203.0.113.9:12345"
+	reqWake1.Header.Set("Accept", "text/html")
+	mux.ServeHTTP(recWake1, reqWake1)
+	if recWake1.Code != http.StatusOK || !strings.Contains(recWake1.Body.String(), "/r/alice/_status") {
+		t.Fatalf("expected guest waking page on first wake, got %d body=%s", recWake1.Code, recWake1.Body.String())
+	}
+	if err := mgr.StopInstanceForAgent(ctx, "alice", store.AgentPi, true); err != nil {
+		t.Fatalf("stop alice pi again: %v", err)
+	}
+	recWake2 := httptest.NewRecorder()
+	reqWake2 := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
+	reqWake2.RemoteAddr = "203.0.113.9:12346"
+	reqWake2.Header.Set("Accept", "text/html")
+	mux.ServeHTTP(recWake2, reqWake2)
+	if recWake2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on second anonymous wake from same IP, got %d body=%s", recWake2.Code, recWake2.Body.String())
+	}
+}
+
 

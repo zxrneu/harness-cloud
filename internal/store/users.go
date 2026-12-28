@@ -26,9 +26,10 @@ type UserRecord struct {
 	Email              string
 	PasswordHash       string
 	Status             UserStatus
-	MustChangePassword bool
-	DefaultWorkspace   string
-	LastLoginAt        *time.Time
+	MustChangePassword   bool
+	DefaultWorkspace     string
+	PiRoamSharingEnabled bool
+	LastLoginAt          *time.Time
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 }
@@ -179,7 +180,7 @@ func (s *Store) GetUser(ctx context.Context, username string) (UserRecord, error
 
 func getUserQuery(ctx context.Context, q queryRower, username string) (UserRecord, error) {
 	row := q.QueryRowContext(ctx, `
-SELECT username, display_name, email, password_hash, status, must_change_password, default_workspace, last_login_at, created_at, updated_at
+SELECT username, display_name, email, password_hash, status, must_change_password, default_workspace, pi_roam_sharing_enabled, last_login_at, created_at, updated_at
 FROM users WHERE username = ?
 `, username)
 	return scanUser(row)
@@ -188,17 +189,18 @@ FROM users WHERE username = ?
 func scanUser(row scanner) (UserRecord, error) {
 	var rec UserRecord
 	var statusStr, defaultWS, createdStr, updatedStr string
-	var mustChangeInt int
+	var mustChangeInt, piRoamSharingInt int
 	var lastLoginStr sql.NullString
 	if err := row.Scan(
 		&rec.Username, &rec.DisplayName, &rec.Email, &rec.PasswordHash,
-		&statusStr, &mustChangeInt, &defaultWS, &lastLoginStr, &createdStr, &updatedStr,
+		&statusStr, &mustChangeInt, &defaultWS, &piRoamSharingInt, &lastLoginStr, &createdStr, &updatedStr,
 	); err != nil {
 		return UserRecord{}, err
 	}
 	rec.Status = UserStatus(statusStr)
 	rec.MustChangePassword = mustChangeInt != 0
 	rec.DefaultWorkspace = string(NormalizeWorkspaceKindOrDefault(defaultWS))
+	rec.PiRoamSharingEnabled = piRoamSharingInt != 0
 	rec.CreatedAt = parseTime(createdStr)
 	rec.UpdatedAt = parseTime(updatedStr)
 	rec.LastLoginAt = parseNullTime(lastLoginStr)
@@ -210,7 +212,7 @@ func (s *Store) ListAdminUsers(ctx context.Context, now time.Time) ([]AdminUserR
 	nowStr := formatTime(now)
 	rows, err := s.db.QueryContext(ctx, `
 SELECT
-	u.username, u.display_name, u.email, u.password_hash, u.status, u.must_change_password, u.default_workspace,
+	u.username, u.display_name, u.email, u.password_hash, u.status, u.must_change_password, u.default_workspace, u.pi_roam_sharing_enabled,
 	u.last_login_at, u.created_at, u.updated_at,
 	(SELECT COUNT(1) FROM user_sessions s WHERE s.username = u.username AND s.expires_at > ?),
 	CASE WHEN t.tenant_id IS NOT NULL THEN 1 ELSE 0 END,
@@ -236,11 +238,11 @@ ORDER BY u.created_at DESC, u.username ASC
 	for rows.Next() {
 		var rec AdminUserRecord
 		var statusStr, defaultWS, createdStr, updatedStr, stateStr string
-		var mustChangeInt, hasTenantInt int
+		var mustChangeInt, piRoamSharingInt, hasTenantInt int
 		var lastLoginStr sql.NullString
 		if err := rows.Scan(
 			&rec.User.Username, &rec.User.DisplayName, &rec.User.Email, &rec.User.PasswordHash,
-			&statusStr, &mustChangeInt, &defaultWS, &lastLoginStr, &createdStr, &updatedStr,
+			&statusStr, &mustChangeInt, &defaultWS, &piRoamSharingInt, &lastLoginStr, &createdStr, &updatedStr,
 			&rec.ActiveSessionCount, &hasTenantInt, &stateStr,
 			&rec.LLMTokenQuota, &rec.LLMTokensUsed, &rec.DiskQuotaBytes,
 		); err != nil {
@@ -249,6 +251,7 @@ ORDER BY u.created_at DESC, u.username ASC
 		rec.User.Status = UserStatus(statusStr)
 		rec.User.MustChangePassword = mustChangeInt != 0
 		rec.User.DefaultWorkspace = string(NormalizeWorkspaceKindOrDefault(defaultWS))
+		rec.User.PiRoamSharingEnabled = piRoamSharingInt != 0
 		rec.User.CreatedAt = parseTime(createdStr)
 		rec.User.UpdatedAt = parseTime(updatedStr)
 		rec.User.LastLoginAt = parseNullTime(lastLoginStr)
@@ -317,6 +320,23 @@ func (s *Store) UpdateUserDefaultWorkspace(ctx context.Context, username, defaul
 UPDATE users SET default_workspace = ?, updated_at = ?
 WHERE username = ?
 `, string(ws), now, username)
+	if err != nil {
+		return UserRecord{}, err
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return UserRecord{}, sql.ErrNoRows
+	}
+	return s.GetUser(ctx, username)
+}
+
+// UpdateUserPiRoamSharing updates whether a user allows external/cross-tenant Pi Roam collaboration via /r/<username>/*.
+func (s *Store) UpdateUserPiRoamSharing(ctx context.Context, username string, enabled bool) (UserRecord, error) {
+	now := formatTime(time.Now())
+	res, err := s.db.ExecContext(ctx, `
+UPDATE users SET pi_roam_sharing_enabled = ?, updated_at = ?
+WHERE username = ?
+`, boolToInt(enabled), now, username)
 	if err != nil {
 		return UserRecord{}, err
 	}
@@ -445,7 +465,7 @@ func (s *Store) LookupSessionByTokenHash(ctx context.Context, tokenHash string) 
 SELECT
 	s.session_id, s.token_hash, s.username, s.user_agent, s.ip_addr, s.remember_me,
 	s.created_at, s.last_seen_at, s.expires_at,
-	u.username, u.display_name, u.email, u.password_hash, u.status, u.must_change_password, u.default_workspace,
+	u.username, u.display_name, u.email, u.password_hash, u.status, u.must_change_password, u.default_workspace, u.pi_roam_sharing_enabled,
 	u.last_login_at, u.created_at, u.updated_at
 FROM user_sessions s
 JOIN users u ON u.username = s.username
@@ -453,7 +473,7 @@ WHERE s.token_hash = ?
 `, tokenHash)
 
 	var out SessionAuthView
-	var rememberInt, mustChangeInt int
+	var rememberInt, mustChangeInt, piRoamSharingInt int
 	var sCreated, sLastSeen, sExpires string
 	var statusStr, defaultWS, uCreated, uUpdated string
 	var uLastLogin sql.NullString
@@ -462,7 +482,7 @@ WHERE s.token_hash = ?
 		&out.Session.UserAgent, &out.Session.IPAddr, &rememberInt,
 		&sCreated, &sLastSeen, &sExpires,
 		&out.User.Username, &out.User.DisplayName, &out.User.Email, &out.User.PasswordHash,
-		&statusStr, &mustChangeInt, &defaultWS, &uLastLogin, &uCreated, &uUpdated,
+		&statusStr, &mustChangeInt, &defaultWS, &piRoamSharingInt, &uLastLogin, &uCreated, &uUpdated,
 	); err != nil {
 		return SessionAuthView{}, err
 	}
@@ -473,6 +493,7 @@ WHERE s.token_hash = ?
 	out.User.Status = UserStatus(statusStr)
 	out.User.MustChangePassword = mustChangeInt != 0
 	out.User.DefaultWorkspace = string(NormalizeWorkspaceKindOrDefault(defaultWS))
+	out.User.PiRoamSharingEnabled = piRoamSharingInt != 0
 	out.User.CreatedAt = parseTime(uCreated)
 	out.User.UpdatedAt = parseTime(uUpdated)
 	out.User.LastLoginAt = parseNullTime(uLastLogin)

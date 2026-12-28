@@ -39,6 +39,7 @@ type DynamicOverrides struct {
 	OutboundHTTPProxy      *string `json:"outboundHttpProxy,omitempty"`
 	ContainerImage         *string `json:"containerImage,omitempty"`
 	PiEnabled              *bool   `json:"piEnabled,omitempty"`
+	PiRoamSharingEnabled   *bool   `json:"piRoamSharingEnabled,omitempty"`
 	PiContainerImage       *string `json:"piContainerImage,omitempty"`
 	DefaultWorkspace       *string `json:"defaultWorkspace,omitempty"`
 	CubeSandboxTemplateID  *string `json:"cubeSandboxTemplateId,omitempty"`
@@ -444,6 +445,7 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		merged.ContainerImage = v
 	}
 	applyBool(norm.PiEnabled, &merged.PiEnabled)
+	applyBool(norm.PiRoamSharingEnabled, &merged.PiRoamSharingEnabled)
 	if norm.PiContainerImage != nil {
 		v := strings.TrimSpace(*norm.PiContainerImage)
 		if v == "" || strings.HasPrefix(v, "-") || strings.ContainsAny(v, " \t\r\n") {

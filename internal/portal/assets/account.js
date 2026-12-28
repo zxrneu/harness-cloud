@@ -80,10 +80,12 @@
     const piRoam = byId('btn-open-pi-roam');
     const tabs = byId('agent-tabs');
     const wsField = byId('default-workspace-field');
+    const shareField = byId('pi-roam-sharing-field');
     if (piWeb) piWeb.hidden = !piEnabled;
     if (piRoam) piRoam.hidden = !piEnabled;
     if (tabs) tabs.hidden = !piEnabled;
     if (wsField) wsField.hidden = !piEnabled;
+    if (shareField) shareField.hidden = !piEnabled;
     if (!piEnabled && currentAgent !== 'dsh') {
       setActiveAgent('dsh', false);
     }
@@ -134,6 +136,18 @@
     const wsSel = byId('default-workspace');
     if (wsSel && p.defaultWorkspace) {
       wsSel.value = p.defaultWorkspace;
+    }
+    const shareCb = byId('pi-roam-sharing');
+    const shareHint = byId('pi-roam-sharing-hint');
+    if (shareCb) {
+      shareCb.checked = p.piRoamSharingEnabled !== false;
+      const nodeAllowed = p.nodePiRoamSharingEnabled !== false;
+      shareCb.disabled = !nodeAllowed;
+      if (shareHint) {
+        shareHint.textContent = nodeAllowed
+          ? '关闭后将立即阻断外部与跨租户访问你的 Pi Roam 实例；修改昵称后重启 Pi 实例将同步到 Pi Roam。'
+          : '管理员已全局关闭本节点的 Pi Roam 外部邀请协作功能。';
+      }
     }
     const wsBtn = byId('btn-open-workspace');
     if (wsBtn && p.workspaceUrl) {
@@ -489,6 +503,10 @@
       if (piEnabled && wsSel && wsSel.value) {
         payload.defaultWorkspace = wsSel.value;
       }
+      const shareCb = byId('pi-roam-sharing');
+      if (piEnabled && shareCb && !shareCb.disabled) {
+        payload.piRoamSharingEnabled = Boolean(shareCb.checked);
+      }
       const r = await fetch('/cloud-api/v1/me/profile', {
         method: 'PATCH',
         credentials: 'same-origin',
@@ -500,7 +518,10 @@
         if (updated && updated.profile && updated.profile.workspaceUrl) {
           byId('btn-open-workspace').href = updated.profile.workspaceUrl;
         }
-        showMsg(byId('profile-msg'), 'ok', '个人资料已保存');
+        const okMsg = updated && updated.piRestartRecommended
+          ? '个人资料已保存；Pi 实例正在运行，重启 Pi 实例后将同步新昵称到 Pi Roam'
+          : '个人资料已保存';
+        showMsg(byId('profile-msg'), 'ok', okMsg);
       } else {
         showMsg(byId('profile-msg'), 'err', (await r.text()).trim() || '保存失败');
       }

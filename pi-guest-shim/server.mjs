@@ -22,6 +22,16 @@ import http from 'node:http';
 import net from 'node:net';
 import { pathToFileURL } from 'node:url';
 
+import {
+  hasRoamOwnerRow,
+  normalizeOwnerName,
+  resolveRoamConfigDir,
+  resolveRoamOwnerSyncStatePath,
+  resolveRoamStorePath,
+  syncRoamOwnerName,
+  syncRoamPublicBasePlugin,
+} from './sync-roam-owner.mjs';
+
 const SECRET_HEADER = 'x-dsh-cloud-gateway-secret';
 const PI_UI_HEADER = 'x-dsh-cloud-pi-ui';
 const STATUS_PATH = '/_dsh_cloud/status';
@@ -227,26 +237,93 @@ function createManagedBackend(name, opts) {
   let child = null;
   let readyPromise = null;
   let ready = false;
+  let restarting = false;
 
   const isAlive = () => Boolean(child && child.exitCode === null && !child.killed);
+
+  async function spawnAndWaitReady() {
+    const spawned = opts.spawnFn();
+    child = spawned;
+    ready = false;
+    spawned.once('exit', (code, signal) => {
+      console.error(`[pi-cloud-shim] ${name} exited (code=${code} signal=${signal})`);
+      if (child === spawned) {
+        child = null;
+        ready = false;
+        if (!restarting) {
+          readyPromise = null;
+        }
+      }
+    });
+    await waitForTCPPort('127.0.0.1', opts.port, opts.bootTimeoutMs || 35000, isAlive);
+  }
+
+  function stopAndWait(timeoutMs = 8000) {
+    const current = child;
+    if (!current || current.exitCode !== null) {
+      child = null;
+      ready = false;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        if (child === current) {
+          child = null;
+          ready = false;
+        }
+        resolve();
+      };
+      current.once('exit', finish);
+      const pid = current.pid;
+      const sendSig = (sig) => {
+        try {
+          process.kill(-pid, sig);
+        } catch {
+          try {
+            current.kill(sig);
+          } catch {
+            // ignore
+          }
+        }
+      };
+      const killTimer = setTimeout(() => {
+        sendSig('SIGKILL');
+        setTimeout(finish, 1000).unref();
+      }, timeoutMs);
+      killTimer.unref();
+      sendSig('SIGTERM');
+    });
+  }
 
   async function ensureStarted() {
     if (ready && isAlive()) return;
     if (readyPromise) return readyPromise;
 
     readyPromise = (async () => {
-      const spawned = opts.spawnFn();
-      child = spawned;
-      ready = false;
-      spawned.once('exit', (code, signal) => {
-        console.error(`[pi-cloud-shim] ${name} exited (code=${code} signal=${signal})`);
-        if (child === spawned) {
-          child = null;
-          ready = false;
-          readyPromise = null;
+      let ctx = undefined;
+      if (typeof opts.beforeStart === 'function') {
+        ctx = await opts.beforeStart();
+      }
+      await spawnAndWaitReady();
+      if (typeof opts.afterFirstReady === 'function') {
+        const shouldRestart = await opts.afterFirstReady(ctx);
+        if (shouldRestart) {
+          restarting = true;
+          try {
+            await stopAndWait(8000);
+            if (typeof opts.beforeRestart === 'function') {
+              await opts.beforeRestart(ctx);
+            }
+            await spawnAndWaitReady();
+          } finally {
+            restarting = false;
+          }
         }
-      });
-      await waitForTCPPort('127.0.0.1', opts.port, opts.bootTimeoutMs || 35000, isAlive);
+      }
       ready = true;
     })().catch((err) => {
       ready = false;
@@ -276,7 +353,25 @@ function createManagedBackend(name, opts) {
     isRunning: () => ready && isAlive(),
     ensureStarted,
     stop,
+    stopAndWait,
   };
+}
+
+async function waitForCondition(checkFn, timeoutMs = 3000, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      if (await checkFn()) return true;
+    } catch {
+      // retry until deadline
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  try {
+    return Boolean(await checkFn());
+  } catch {
+    return false;
+  }
 }
 
 export function extractHostname(authority) {
@@ -412,6 +507,18 @@ export function createShimServer(options = {}) {
   const workspaceDir = options.workspaceDir || process.env.PI_CLOUD_WORKSPACE_DIR || '/workspace/default';
   const piWebBin = options.piWebBin || process.env.PI_WEB_BIN || 'pi-web';
   const piRoamBin = options.piRoamBin || process.env.PI_ROAM_BIN || 'pi-roam';
+  const roamOwnerName = normalizeOwnerName(options.roamOwnerName ?? process.env.DSH_CLOUD_OWNER_NAME ?? '');
+  const roamPublicBase = String(options.roamPublicBase ?? process.env.DSH_CLOUD_ROAM_PUBLIC_BASE ?? '').trim();
+  const roamStorePath = options.roamStorePath || resolveRoamStorePath(process.env);
+  const roamConfigDir = options.roamConfigDir || resolveRoamConfigDir(process.env);
+  const roamSyncStatePath = options.roamSyncStatePath || resolveRoamOwnerSyncStatePath(process.env);
+  const runSyncRoamOwner =
+    options.syncRoamOwner ||
+    (() => syncRoamOwnerName({ storePath: roamStorePath, statePath: roamSyncStatePath, desiredName: roamOwnerName }));
+  const checkRoamOwnerRow = options.hasRoamOwnerRow || (() => hasRoamOwnerRow(roamStorePath));
+  const runSyncRoamPublicBase =
+    options.syncRoamPublicBase ||
+    (() => syncRoamPublicBasePlugin({ configDir: roamConfigDir, publicBase: roamPublicBase }));
 
   const piWebBackend = options.piWebBackend || createManagedBackend('pi-web', {
     port: piWebPort,
@@ -439,7 +546,51 @@ export function createShimServer(options = {}) {
   const piRoamBackend = options.piRoamBackend || createManagedBackend('pi-roam', {
     port: piRoamPort,
     bootTimeoutMs: 45000,
-    spawnFn: () => {
+    beforeStart: async () => {
+      try {
+        const pubRes = await runSyncRoamPublicBase();
+        if (pubRes && pubRes.status === 'synced') {
+          console.error(`[pi-cloud-shim] pi-roam public base synced: ${pubRes.base}`);
+        }
+      } catch (err) {
+        console.error(`[pi-cloud-shim] pi-roam public base plugin sync warning: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!roamOwnerName) {
+        return { needsFirstBootSync: false };
+      }
+      try {
+        const syncRes = await runSyncRoamOwner();
+        if (syncRes && syncRes.status === 'updated') {
+          console.error(`[pi-cloud-shim] pi-roam owner synced: "${syncRes.previousName}" -> "${syncRes.name}"`);
+        } else if (syncRes && syncRes.status === 'missing-db' && roamOwnerName !== 'Harness') {
+          return { needsFirstBootSync: true };
+        }
+      } catch (err) {
+        console.error(`[pi-cloud-shim] pi-roam owner pre-start sync warning: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { needsFirstBootSync: false };
+    },
+    afterFirstReady: async (ctx) => {
+      if (!ctx || !ctx.needsFirstBootSync) return false;
+      const ownerSeeded = await waitForCondition(checkRoamOwnerRow, 3000, 100);
+      if (!ownerSeeded) {
+        console.error('[pi-cloud-shim] pi-roam owner row not detected after first boot; skipping bootstrap restart');
+        return false;
+      }
+      console.error('[pi-cloud-shim] pi-roam first-boot store initialized; restarting once to apply tenant owner name');
+      return true;
+    },
+    beforeRestart: async () => {
+      try {
+        const syncRes = await runSyncRoamOwner();
+        if (syncRes && syncRes.status === 'updated') {
+          console.error(`[pi-cloud-shim] pi-roam first-boot owner synced: "${syncRes.previousName}" -> "${syncRes.name}"`);
+        }
+      } catch (err) {
+        console.error(`[pi-cloud-shim] pi-roam first-boot owner sync warning: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    spawnFn: options.piRoamSpawnFn || (() => {
       const env = buildRoamEnv();
       const args = ['server', '--host', '127.0.0.1', '--port', String(piRoamPort)];
       if (publicHostForRoam) {
@@ -452,7 +603,7 @@ export function createShimServer(options = {}) {
         detached: true,
         stdio: 'inherit',
       });
-    },
+    }),
   });
 
   const getPiWebActivity = options.getPiWebActivity || (async () => {

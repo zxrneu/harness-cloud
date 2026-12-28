@@ -335,10 +335,20 @@ func (a *Authenticator) SetSessionCookie(w http.ResponseWriter, token string, ex
 	})
 }
 
-// ClearSessionCookie expires the gateway session cookie.
+// ClearSessionCookie expires the gateway session cookie and any active single-domain Pi Roam
+// collaboration target cookie so logging out never leaves a browser pinned to another tenant.
 func (a *Authenticator) ClearSessionCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   a.secureCookie,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     "dsh_cloud_roam_target",
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,

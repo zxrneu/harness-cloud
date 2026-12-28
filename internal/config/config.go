@@ -28,6 +28,7 @@ type Config struct {
 	PodmanBinary           string
 	ContainerImage         string
 	PiEnabled              bool
+	PiRoamSharingEnabled   bool
 	PiContainerImage       string
 	DefaultWorkspace       string // "dsh", "pi-web", or "pi-roam"
 	HostDataDir            string // optional host path mapped to DataDir when dsh-cloud runs inside a container
@@ -89,6 +90,7 @@ func Default() Config {
 		PodmanBinary:           cloudEnvOr("PODMAN_BIN", "podman"),
 		ContainerImage:         cloudEnvOr("IMAGE", "localhost/harness-cloud-dsh:latest"),
 		PiEnabled:              cloudEnvBool("PI_ENABLED", true),
+		PiRoamSharingEnabled:   cloudEnvBool("PI_ROAM_SHARING_ENABLED", true),
 		PiContainerImage:       cloudEnvOr("PI_IMAGE", "localhost/harness-cloud-pi:latest"),
 		DefaultWorkspace:       cloudEnvOr("DEFAULT_WORKSPACE", "dsh"),
 		HostDataDir:            strings.TrimSpace(cloudEnv("HOST_DATA_DIR")),

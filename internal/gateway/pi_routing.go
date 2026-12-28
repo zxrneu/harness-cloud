@@ -102,7 +102,10 @@ func (p *Proxy) ServeWorkspaceSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	prevRoamTarget := p.readRoamTargetCookie(r)
+
 	if ws == store.WorkspaceDSH {
+		p.clearRoamTargetCookie(w)
 		p.setWorkspaceCookie(w, store.WorkspaceDSH)
 		http.Redirect(w, r, "/u/"+principal.TenantID+"/", http.StatusFound)
 		return
@@ -117,6 +120,7 @@ func (p *Proxy) ServeWorkspaceSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	p.clearRoamTargetCookie(w)
 	p.setWorkspaceCookie(w, ws)
 
 	inst, running := p.manager.GetRunningForAgent(principal.TenantID, store.AgentPi)
@@ -139,10 +143,11 @@ func (p *Proxy) ServeWorkspaceSwitch(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	p.servePiRoamSSO(w, r, principal.TenantID, inst)
+	stashPrevCollab := prevRoamTarget != "" && prevRoamTarget != principal.TenantID && r.Method == http.MethodGet
+	p.servePiRoamSSO(w, r, principal.TenantID, inst, stashPrevCollab)
 }
 
-func (p *Proxy) servePiRoamSSO(w http.ResponseWriter, r *http.Request, tenantID string, inst *orchestrator.ActiveInstance) {
+func (p *Proxy) servePiRoamSSO(w http.ResponseWriter, r *http.Request, tenantID string, inst *orchestrator.ActiveInstance, stashPrevCollab bool) {
 	targetURL, err := url.Parse(inst.Handle.Endpoint)
 	if err != nil {
 		http.Error(w, "invalid upstream endpoint", http.StatusBadGateway)
@@ -189,6 +194,10 @@ func (p *Proxy) servePiRoamSSO(w http.ResponseWriter, r *http.Request, tenantID 
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 			p.manager.TouchTrafficForAgent(tenantID, store.AgentPi)
 			w.Header().Set("Cache-Control", "no-store")
+			if stashPrevCollab {
+				serveRoamTargetHandoff(w, tenantID, loc, true)
+				return
+			}
 			http.Redirect(w, r, loc, http.StatusFound)
 			return
 		}
@@ -238,9 +247,11 @@ func (p *Proxy) ServeRootOrPi(w http.ResponseWriter, r *http.Request) {
 	}
 
 	wsUpgrade := isWebSocketUpgrade(r)
+	roamTarget := p.readRoamTargetCookie(r)
+	cookieWS := p.readWorkspaceCookie(r)
+
 	if r.URL.Path == "/" {
-		cookieWS := p.readWorkspaceCookie(r)
-		allowForeignBearer := cookieWS == store.WorkspacePiRoam
+		allowForeignBearer := cookieWS == store.WorkspacePiRoam || roamTarget != ""
 		var (
 			principal auth.Principal
 			err       error
@@ -258,6 +269,23 @@ func (p *Proxy) ServeRootOrPi(w http.ResponseWriter, r *http.Request) {
 				principal, err = p.auth.AuthenticateRequestAndRenew(w, r)
 			}
 		}
+
+		// External anonymous guest or logged-in collaborator targeting another tenant's Pi Roam.
+		if roamTarget != "" && cookieWS == store.WorkspacePiRoam && p.manager.PiAvailable() && (err != nil || roamTarget != principal.TenantID) {
+			allowed, allowErr := p.manager.PiRoamSharingAllowed(r.Context(), roamTarget)
+			if allowErr != nil {
+				http.Error(w, "failed to verify pi roam collaboration access", http.StatusInternalServerError)
+				return
+			}
+			if !allowed {
+				p.clearRoamTargetCookie(w)
+				http.Error(w, "pi roam collaboration is disabled for this workspace", http.StatusForbidden)
+				return
+			}
+			p.servePiGuestRequest(w, r, roamTarget, principal, err == nil, "/", "/")
+			return
+		}
+
 		if err != nil {
 			if !wsUpgrade && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 				http.Redirect(w, r, "/auth/login", http.StatusFound)
@@ -298,7 +326,7 @@ func (p *Proxy) ServeRootOrPi(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetWS, matched := resolvePiUIForSubpath(cleanPath, p.readWorkspaceCookie(r))
+	targetWS, matched := resolvePiUIForSubpath(cleanPath, cookieWS)
 	if !matched || !p.manager.PiAvailable() {
 		http.NotFound(w, r)
 		return
@@ -323,6 +351,23 @@ func (p *Proxy) ServeRootOrPi(w http.ResponseWriter, r *http.Request) {
 			principal, err = p.auth.AuthenticateRequestAndRenew(w, r)
 		}
 	}
+
+	// Strictly only Pi Roam paths may route to a collaborator/guest target; pi-web always requires owner auth.
+	if targetWS == store.WorkspacePiRoam && roamTarget != "" && (err != nil || roamTarget != principal.TenantID) {
+		allowed, allowErr := p.manager.PiRoamSharingAllowed(r.Context(), roamTarget)
+		if allowErr != nil {
+			http.Error(w, "failed to verify pi roam collaboration access", http.StatusInternalServerError)
+			return
+		}
+		if !allowed {
+			p.clearRoamTargetCookie(w)
+			http.Error(w, "pi roam collaboration is disabled for this workspace", http.StatusForbidden)
+			return
+		}
+		p.servePiGuestRequest(w, r, roamTarget, principal, err == nil, cleanPath, forwardPath)
+		return
+	}
+
 	if err != nil {
 		if wantsHTML(r) {
 			loginTarget := "/auth/login"
@@ -365,6 +410,14 @@ func resolvePiUIForSubpath(cleanPath string, cookieWS store.WorkspaceKind) (stor
 		cleanPath == "/x" || strings.HasPrefix(cleanPath, "/x/"),
 		cleanPath == "/v1" || strings.HasPrefix(cleanPath, "/v1/"):
 		return store.WorkspacePiRoam, true
+	case strings.HasPrefix(cleanPath, "/w/") &&
+		cleanPath != "/w/dsh" &&
+		cleanPath != "/w/pi-web" &&
+		cleanPath != "/w/pi-roam":
+		if cookieWS == store.WorkspacePiRoam {
+			return store.WorkspacePiRoam, true
+		}
+		return "", false
 	}
 	if cookieWS == store.WorkspacePiWeb || cookieWS == store.WorkspacePiRoam {
 		return cookieWS, true
@@ -420,7 +473,7 @@ func (p *Proxy) servePiRequest(w http.ResponseWriter, r *http.Request, principal
 			http.Error(w, "pi instance stopped; reload or open /w/pi-web to wake", http.StatusServiceUnavailable)
 			return
 		}
-		if r.Method == http.MethodGet && wantsHTML(r) && (cleanPath == "/" || cleanPath == "/index.html" || strings.HasPrefix(cleanPath, "/_pi-roam/")) {
+		if r.Method == http.MethodGet && wantsHTML(r) && (cleanPath == "/" || cleanPath == "/index.html" || strings.HasPrefix(cleanPath, "/_pi-roam/") || (targetWS == store.WorkspacePiRoam && strings.HasPrefix(cleanPath, "/w/"))) {
 			p.manager.StartWakeAsyncForAgent(principal.TenantID, store.AgentPi)
 			targetURL := "/"
 			if targetWS == store.WorkspacePiRoam {

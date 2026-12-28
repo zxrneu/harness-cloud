@@ -40,10 +40,12 @@ func DefaultNetworkPolicy(llmProxyPort int, outboundProxy string) NetworkPolicy 
 // StartSpec describes all inputs required by a RuntimeDriver to launch one tenant's DSH or Pi instance.
 type StartSpec struct {
 	TenantID           string
+	OwnerDisplayName   string // Resolved display name (DisplayName fallback TenantID) for guest identity sync (e.g. Pi Roam owner)
 	AgentType          string // "dsh" (default) or "pi"
 	VolumePath         string // Host path mounted as /home/harness (contains .dsh or .pi/.config)
 	WorkspacePath      string // Host path mounted as /workspace (shared across DSH and Pi for the tenant)
 	PublicBaseURL      string // e.g. https://cloud.example.com/u/alice/
+	PiRoamPublicBase   string // Optional single-domain share base URL (e.g. https://cloud.example.com/r/alice) for Pi Roam invite links
 	TrustedAuthority   string // e.g. cloud.example.com
 	GatewaySecret      string // Per-boot 256-bit base64url secret passed via ephemeral file
 	LLMVirtualToken    string // Per-boot dsh_vt_* token accepted only by the host LLM proxy
