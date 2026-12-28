@@ -84,39 +84,90 @@ func composeWorkspaceShell(commonJS, cssRaw, htmlRaw, shellJS []byte) ([]byte, e
 }
 
 const (
-	workspaceShellAssetPath = "/cloud-assets/workspace-shell.js"
-	workspaceShellScriptID  = "dsh-cloud-shell-script"
-	maxHTMLInjectBytes      = 2 << 20 // 2 MiB safety cap for HTML buffering
+	workspaceShellAssetPath  = "/cloud-assets/workspace-shell.js"
+	workspaceShellScriptID   = "dsh-cloud-shell-script"
+	cryptoPolyfillAssetPath  = "/cloud-assets/http-crypto-polyfill.js"
+	cryptoPolyfillScriptID   = "dsh-cloud-crypto-polyfill"
+	maxHTMLInjectBytes       = 2 << 20 // 2 MiB safety cap for HTML buffering
 )
+
+var (
+	cryptoPolyfillJS = []byte(`(function () {
+'use strict';
+if (typeof crypto === 'undefined' || typeof crypto.randomUUID === 'function' || typeof crypto.getRandomValues !== 'function') {
+  return;
+}
+var hex = [];
+for (var i = 0; i < 256; i++) {
+  hex.push((i + 256).toString(16).slice(1));
+}
+var randomUUID = function randomUUID() {
+  var b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  return (
+    hex[b[0]] + hex[b[1]] + hex[b[2]] + hex[b[3]] + '-' +
+    hex[b[4]] + hex[b[5]] + '-' +
+    hex[b[6]] + hex[b[7]] + '-' +
+    hex[b[8]] + hex[b[9]] + '-' +
+    hex[b[10]] + hex[b[11]] + hex[b[12]] + hex[b[13]] + hex[b[14]] + hex[b[15]]
+  );
+};
+try {
+  Object.defineProperty(crypto, 'randomUUID', { value: randomUUID, configurable: true, writable: true });
+} catch (_) {
+  crypto.randomUUID = randomUUID;
+}
+})();
+`)
+	cryptoPolyfillVersion string
+	cryptoPolyfillETag    string
+)
+
+func init() {
+	sum := sha256.Sum256(cryptoPolyfillJS)
+	cryptoPolyfillVersion = hex.EncodeToString(sum[:6])
+	cryptoPolyfillETag = `"` + cryptoPolyfillVersion + `"`
+}
 
 // RegisterAssets mounts the gateway's embedded static assets (such as the workspace shell script) on mux.
 func (p *Proxy) RegisterAssets(mux *http.ServeMux) {
 	mux.HandleFunc(workspaceShellAssetPath, handleWorkspaceShellAsset)
+	mux.HandleFunc(cryptoPolyfillAssetPath, handleCryptoPolyfillAsset)
 }
 
-func handleWorkspaceShellAsset(w http.ResponseWriter, r *http.Request) {
+func serveStaticJSAsset(w http.ResponseWriter, r *http.Request, body []byte, version, etag string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("ETag", workspaceShellETag)
-	if r.URL.Query().Get("v") == workspaceShellVersion {
+	w.Header().Set("ETag", etag)
+	if r.URL.Query().Get("v") == version {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 	} else {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
-	if matchesETag(r.Header.Get("If-None-Match"), workspaceShellETag) {
+	if matchesETag(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(workspaceShellJS)))
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
 	}
-	_, _ = w.Write(workspaceShellJS)
+	_, _ = w.Write(body)
+}
+
+func handleWorkspaceShellAsset(w http.ResponseWriter, r *http.Request) {
+	serveStaticJSAsset(w, r, workspaceShellJS, workspaceShellVersion, workspaceShellETag)
+}
+
+func handleCryptoPolyfillAsset(w http.ResponseWriter, r *http.Request) {
+	serveStaticJSAsset(w, r, cryptoPolyfillJS, cryptoPolyfillVersion, cryptoPolyfillETag)
 }
 
 func matchesETag(ifNoneMatch, etag string) bool {
@@ -194,7 +245,14 @@ func maybeInjectWorkspaceShell(resp *http.Response, tenantID string) error {
 // maybeInjectWorkspaceShellForWorkspace appends the deferred Shadow DOM workspace shell script to 200 OK HTML
 // documents with tenant, workspace, and agent metadata attributes.
 func maybeInjectWorkspaceShellForWorkspace(resp *http.Response, tenantID string, ws store.WorkspaceKind) error {
-	if resp == nil || resp.StatusCode != http.StatusOK || resp.Body == nil {
+	return maybeInjectWorkspaceHTML(resp, tenantID, ws, true, false)
+}
+
+// maybeInjectWorkspaceHTML injects optional same-origin gateway scripts into 200 OK HTML documents
+// in a single pass: the synchronous HTTP crypto.randomUUID polyfill in <head> (for non-HTTPS Pi Roam
+// origins where browsers omit crypto.randomUUID) and/or the deferred Shadow DOM workspace shell before </body>.
+func maybeInjectWorkspaceHTML(resp *http.Response, tenantID string, ws store.WorkspaceKind, injectShell, injectCryptoPolyfill bool) error {
+	if (!injectShell && !injectCryptoPolyfill) || resp == nil || resp.StatusCode != http.StatusOK || resp.Body == nil {
 		return nil
 	}
 	ct := strings.TrimSpace(resp.Header.Get("Content-Type"))
@@ -279,26 +337,39 @@ func maybeInjectWorkspaceShellForWorkspace(resp *http.Response, tenantID string,
 	ws = store.NormalizeWorkspaceKindOrDefault(string(ws))
 	agent := store.AgentForWorkspace(ws)
 
-	var out []byte
-	if bytes.Contains(buf, []byte(workspaceShellScriptID)) {
-		out = buf
-	} else {
+	needPolyfill := injectCryptoPolyfill && !bytes.Contains(buf, []byte(cryptoPolyfillScriptID))
+	needShell := injectShell && !bytes.Contains(buf, []byte(workspaceShellScriptID))
+
+	out := buf
+	if needPolyfill || needShell {
 		scriptNonce := relaxCSPForSameOriginScript(resp.Header)
 		nonceAttr := ""
 		if scriptNonce != "" {
 			nonceAttr = fmt.Sprintf(` nonce="%s"`, html.EscapeString(scriptNonce))
 		}
-		tag := []byte(fmt.Sprintf(
-			`<script id="%s"%s src="%s?v=%s" data-tenant="%s" data-workspace="%s" data-agent="%s" defer></script>`,
-			workspaceShellScriptID,
-			nonceAttr,
-			workspaceShellAssetPath,
-			workspaceShellVersion,
-			html.EscapeString(tenantID),
-			html.EscapeString(string(ws)),
-			html.EscapeString(string(agent)),
-		))
-		out = injectBeforeClosingTag(buf, tag)
+		if needPolyfill {
+			polyfillTag := []byte(fmt.Sprintf(
+				`<script id="%s"%s src="%s?v=%s"></script>`,
+				cryptoPolyfillScriptID,
+				nonceAttr,
+				cryptoPolyfillAssetPath,
+				cryptoPolyfillVersion,
+			))
+			out = injectAtHeadStart(out, polyfillTag)
+		}
+		if needShell {
+			shellTag := []byte(fmt.Sprintf(
+				`<script id="%s"%s src="%s?v=%s" data-tenant="%s" data-workspace="%s" data-agent="%s" defer></script>`,
+				workspaceShellScriptID,
+				nonceAttr,
+				workspaceShellAssetPath,
+				workspaceShellVersion,
+				html.EscapeString(tenantID),
+				html.EscapeString(string(ws)),
+				html.EscapeString(string(agent)),
+			))
+			out = injectBeforeClosingTag(out, shellTag)
+		}
 	}
 
 	resp.Body = io.NopCloser(bytes.NewReader(out))
@@ -351,6 +422,59 @@ func lastIndexFoldASCII(b []byte, lowerASCII string) int {
 		}
 	}
 	return -1
+}
+
+func indexFoldASCII(b []byte, lowerASCII string) int {
+	n := len(lowerASCII)
+	if n == 0 || len(b) < n {
+		return -1
+	}
+	for i := 0; i <= len(b)-n; i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			c := b[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerASCII[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
+// injectAtHeadStart inserts snippet right after <head...> (or before the first <script> / start of doc)
+// so synchronous polyfills execute before any inline or module scripts.
+func injectAtHeadStart(doc, snippet []byte) []byte {
+	if idx := indexFoldASCII(doc, "<head"); idx >= 0 {
+		if closeIdx := bytes.IndexByte(doc[idx:], '>'); closeIdx >= 0 {
+			insertAt := idx + closeIdx + 1
+			out := make([]byte, 0, len(doc)+len(snippet)+2)
+			out = append(out, doc[:insertAt]...)
+			out = append(out, '\n')
+			out = append(out, snippet...)
+			out = append(out, doc[insertAt:]...)
+			return out
+		}
+	}
+	if idx := indexFoldASCII(doc, "<script"); idx >= 0 {
+		out := make([]byte, 0, len(doc)+len(snippet)+1)
+		out = append(out, doc[:idx]...)
+		out = append(out, snippet...)
+		out = append(out, '\n')
+		out = append(out, doc[idx:]...)
+		return out
+	}
+	out := make([]byte, 0, len(doc)+len(snippet)+1)
+	out = append(out, snippet...)
+	out = append(out, '\n')
+	out = append(out, doc...)
+	return out
 }
 
 func injectBeforeClosingTag(doc, snippet []byte) []byte {

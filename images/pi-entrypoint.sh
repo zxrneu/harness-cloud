@@ -36,6 +36,24 @@ chmod 0700 \
   "${XDG_STATE_HOME}/pi" \
   "${XDG_CACHE_HOME}/pi" 2>/dev/null || true
 
+# Expose per-boot LLM egress proxy credentials to login shells so Pi Roam's shell-env
+# plugin (which spawns a minimal-env login shell) resolves $DEEPSEEK_API_KEY in models.json.
+# Kept strictly in ephemeral /run/dsh-cloud (0700, wiped on stop), never persisted in /home/dsh.
+if [[ -d /run/dsh-cloud ]]; then
+  (
+    umask 077
+    : > /run/dsh-cloud/llm-env
+    if [[ -n "${DEEPSEEK_API_KEY:-}" ]]; then
+      escaped_key="${DEEPSEEK_API_KEY//\'/\'\\\'\'}"
+      printf "export DEEPSEEK_API_KEY='%s'\n" "${escaped_key}" >> /run/dsh-cloud/llm-env
+    fi
+    if [[ -n "${DEEPSEEK_BASE_URL:-}" ]]; then
+      escaped_url="${DEEPSEEK_BASE_URL//\'/\'\\\'\'}"
+      printf "export DEEPSEEK_BASE_URL='%s'\n" "${escaped_url}" >> /run/dsh-cloud/llm-env
+    fi
+  )
+fi
+
 # Merge admin-managed LLM providers (with "$DEEPSEEK_API_KEY" env interpolation) while preserving user BYOK entries.
 if [[ -f "${SHIM_ROOT}/merge-models.mjs" ]]; then
   node "${SHIM_ROOT}/merge-models.mjs"

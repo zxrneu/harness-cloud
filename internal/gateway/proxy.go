@@ -232,7 +232,9 @@ func (p *Proxy) proxyHTTP(
 	if agentType == store.AgentDSH {
 		prefix = "/u/" + tenantID + "/"
 	}
-	injectShell := p.workspaceShellEnabled.Load() && shouldAttemptShellInjection(r, strippedPath)
+	eligibleHTML := shouldAttemptShellInjection(r, strippedPath)
+	injectShell := p.workspaceShellEnabled.Load() && eligibleHTML
+	injectCryptoPolyfill := !p.isPublicHTTPS && workspaceKind == store.WorkspacePiRoam && eligibleHTML
 	rp := &httputil.ReverseProxy{
 		Transport:     inst.Handle.Transport,
 		FlushInterval: -1,
@@ -264,7 +266,7 @@ func (p *Proxy) proxyHTTP(
 					out.Header.Set("X-Forwarded-Proto", "http")
 				}
 			}
-			if injectShell {
+			if injectShell || injectCryptoPolyfill {
 				out.Header.Set("Accept-Encoding", "identity")
 			}
 		},
@@ -276,8 +278,8 @@ func (p *Proxy) proxyHTTP(
 			if agentType == store.AgentDSH {
 				rewriteLocationHeader(resp.Header, prefix)
 			}
-			if injectShell {
-				if err := maybeInjectWorkspaceShellForWorkspace(resp, tenantID, workspaceKind); err != nil {
+			if injectShell || injectCryptoPolyfill {
+				if err := maybeInjectWorkspaceHTML(resp, tenantID, workspaceKind, injectShell, injectCryptoPolyfill); err != nil {
 					return err
 				}
 			}

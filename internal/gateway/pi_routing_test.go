@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -468,4 +469,55 @@ func TestGatewayCSRFPassiveProbesAndRoamP4SSORedirect(t *testing.T) {
 		t.Fatalf("Bearer POST /api/chat: got %d, want 200 (body=%s)", recBearerPost.Code, recBearerPost.Body.String())
 	}
 }
+
+func TestHTTPCryptoPolyfillInjectionForPiRoam(t *testing.T) {
+	// 1. Asset endpoint serves JS polyfill with ETag and randomUUID implementation.
+	mux := http.NewServeMux()
+	(&Proxy{}).RegisterAssets(mux)
+	assetRec := httptest.NewRecorder()
+	assetReq := httptest.NewRequest(http.MethodGet, cryptoPolyfillAssetPath+"?v="+cryptoPolyfillVersion, nil)
+	mux.ServeHTTP(assetRec, assetReq)
+	if assetRec.Code != http.StatusOK {
+		t.Fatalf("GET %s: got %d, want 200", cryptoPolyfillAssetPath, assetRec.Code)
+	}
+	if !strings.Contains(assetRec.Body.String(), "randomUUID") || !strings.Contains(assetRec.Body.String(), "getRandomValues") {
+		t.Fatalf("unexpected polyfill asset body: %s", assetRec.Body.String())
+	}
+
+	// 2. Non-HTTPS Pi Roam HTML gets synchronous polyfill right after <head> and relaxes CSP.
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":            []string{"text/html; charset=utf-8"},
+			"Content-Security-Policy": []string{"default-src 'none'; script-src http://192.168.110.40:8090/_chord/web/ 'nonce-abc' 'wasm-unsafe-eval'"},
+		},
+		Body: io.NopCloser(strings.NewReader(`<!doctype html><html><head><title>Pi Roam</title><script type="module" src="/_chord/web/base.js"></script></head><body><div id="root"></div></body></html>`)),
+	}
+	if err := maybeInjectWorkspaceHTML(resp, "alice", store.WorkspacePiRoam, true, true); err != nil {
+		t.Fatalf("maybeInjectWorkspaceHTML: %v", err)
+	}
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	body := string(bodyBytes)
+	polyIdx := strings.Index(body, cryptoPolyfillScriptID)
+	baseIdx := strings.Index(body, "/_chord/web/base.js")
+	shellIdx := strings.Index(body, workspaceShellScriptID)
+	if polyIdx < 0 || baseIdx < 0 || shellIdx < 0 || !(polyIdx < baseIdx && baseIdx < shellIdx) {
+		t.Fatalf("expected polyfill < base.js < shell order, got body=%s", body)
+	}
+	if !strings.Contains(resp.Header.Get("Content-Security-Policy"), "'self'") {
+		t.Fatalf("expected relaxed CSP to allow 'self', got %q", resp.Header.Get("Content-Security-Policy"))
+	}
+
+	// 3. /manifest.webmanifest follows active workspace cookie instead of waking pi-web for Pi Roam users.
+	if ws, ok := resolvePiUIForSubpath("/manifest.webmanifest", store.WorkspacePiRoam); !ok || ws != store.WorkspacePiRoam {
+		t.Fatalf("resolvePiUIForSubpath(/manifest.webmanifest, pi-roam) = (%q, %v), want (pi-roam, true)", ws, ok)
+	}
+	if ws, ok := resolvePiUIForSubpath("/manifest.webmanifest", store.WorkspacePiWeb); !ok || ws != store.WorkspacePiWeb {
+		t.Fatalf("resolvePiUIForSubpath(/manifest.webmanifest, pi-web) = (%q, %v), want (pi-web, true)", ws, ok)
+	}
+}
+
 
