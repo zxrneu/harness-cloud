@@ -315,10 +315,11 @@ func TestPiOwnerIdentityAndSharingGuards(t *testing.T) {
 	ctx := context.Background()
 
 	if _, err := st.CreateUser(ctx, store.UserRecord{
-		Username:     "alice",
-		DisplayName:  "  Alice\nChen  ",
-		PasswordHash: "hash",
-		Status:       store.UserActive,
+		Username:             "alice",
+		DisplayName:          "  Alice\nChen  ",
+		PasswordHash:         "hash",
+		Status:               store.UserActive,
+		PiRoamSharingEnabled: true,
 	}); err != nil {
 		t.Fatalf("CreateUser alice: %v", err)
 	}
@@ -371,9 +372,12 @@ func TestPiOwnerIdentityAndSharingGuards(t *testing.T) {
 		t.Fatalf("legacy fallback OwnerDisplayName = %q, want legacy", byTenant["legacy"].OwnerDisplayName)
 	}
 
-	// 2. Sharing guards: active user allowed, unbound denied, per-user toggle & global toggle respected.
+	// 2. Sharing guards: opted-in user allowed, default new user denied, unbound denied, per-user & global toggles respected.
 	if ok, err := mgr.PiRoamSharingAllowed(ctx, "alice"); err != nil || !ok {
-		t.Fatalf("expected alice sharing allowed, got ok=%v err=%v", ok, err)
+		t.Fatalf("expected opted-in alice sharing allowed, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := mgr.PiRoamSharingAllowed(ctx, "bob"); err != nil || ok {
+		t.Fatalf("expected default new user bob sharing denied, got ok=%v err=%v", ok, err)
 	}
 	if ok, err := mgr.PiRoamSharingAllowed(ctx, "legacy"); err != nil || ok {
 		t.Fatalf("expected unbound legacy tenant sharing denied, got ok=%v err=%v", ok, err)

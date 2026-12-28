@@ -189,12 +189,18 @@ func (p *Proxy) ServeRoamGuestStatus(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// ServeRoamCollaborateEntry handles GET /r/{tenant} and GET /r/{tenant}/{rest...}, binding a
-// single-domain browser session to tenant's Pi Roam container via dsh_cloud_roam_target without
-// requiring a harness-cloud account (external anonymous guests allowed) and without running Owner SSO.
+// ServeRoamCollaborateEntry handles GET/HEAD/POST /r/{tenant} and /r/{tenant}/{rest...}, binding a
+// single-domain browser session to tenant's Pi Roam container via dsh_cloud_roam_target.
+// Switching dsh_cloud_roam_target to another tenant requires an explicit same-origin POST confirmation
+// (preventing drive-by cross-tenant context switching via GET links); repeat visits to the already-active
+// target tenant proceed immediately without friction.
 func (p *Proxy) ServeRoamCollaborateEntry(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.Method == http.MethodPost && p.auth.IsCrossSiteRequest(r) {
+		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
 	if !p.manager.PiAvailable() {
@@ -207,6 +213,10 @@ func (p *Proxy) ServeRoamCollaborateEntry(w http.ResponseWriter, r *http.Request
 		http.NotFound(w, r)
 		return
 	}
+	if strings.ContainsAny(rawRest, "\\\r\n\x00") || strings.ContainsAny(r.URL.RawQuery, "\r\n\x00") {
+		http.NotFound(w, r)
+		return
+	}
 	cleanRest := path.Clean("/" + rawRest)
 	if isForbiddenRoamCollabPath(cleanRest) {
 		http.NotFound(w, r)
@@ -216,7 +226,7 @@ func (p *Proxy) ServeRoamCollaborateEntry(w http.ResponseWriter, r *http.Request
 	if destPath != "/" && strings.HasSuffix(rawRest, "/") {
 		destPath += "/"
 	}
-	if !strings.HasPrefix(destPath, "/") || strings.HasPrefix(destPath, "//") {
+	if !isSafeRelativeRedirect(destPath) {
 		http.NotFound(w, r)
 		return
 	}
@@ -275,6 +285,21 @@ func (p *Proxy) ServeRoamCollaborateEntry(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Single-domain safety: require an explicit same-origin POST confirmation before switching
+	// dsh_cloud_roam_target to another tenant. Already-confirmed sessions targeting this tenant
+	// pass through immediately.
+	currentTarget := p.readRoamTargetCookie(r)
+	if r.Method == http.MethodGet && currentTarget != tenant {
+		if _, running := p.manager.GetRunningForAgent(tenant, store.AgentPi); !running {
+			if !p.manager.HasInitializedPiRoam(r.Context(), tenant) {
+				http.NotFound(w, r)
+				return
+			}
+		}
+		serveRoamCollabConfirmPage(w, tenant, entryReturnURL, isAuthed)
+		return
+	}
+
 	_, running := p.manager.GetRunningForAgent(tenant, store.AgentPi)
 	if !running {
 		if r.Method == http.MethodHead {
@@ -286,7 +311,7 @@ func (p *Proxy) ServeRoamCollaborateEntry(w http.ResponseWriter, r *http.Request
 			http.NotFound(w, r)
 			return
 		}
-		if !isAuthed && !p.guestWakeLimiter.Allow(auth.ClientIP(r)) {
+		if !p.allowCrossTenantWake(r, isAuthed, principal.TenantID, tenant) {
 			w.Header().Set("Retry-After", "60")
 			http.Error(w, "too many wake requests; please retry shortly", http.StatusTooManyRequests)
 			return
@@ -306,6 +331,75 @@ func (p *Proxy) ServeRoamCollaborateEntry(w http.ResponseWriter, r *http.Request
 		return
 	}
 	serveRoamTargetHandoff(w, tenant, destURL, false)
+}
+
+func (p *Proxy) allowCrossTenantWake(r *http.Request, isAuthed bool, callerTenant, targetTenant string) bool {
+	if isAuthed && callerTenant == targetTenant {
+		return true
+	}
+	ipKey := "ip:" + p.auth.ClientIP(r)
+	if !p.guestWakeLimiter.Allow(ipKey) {
+		return false
+	}
+	if isAuthed && callerTenant != "" {
+		if !p.guestWakeLimiter.Allow("user:" + callerTenant) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeRelativeRedirect(p string) bool {
+	if p == "" || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return false
+	}
+	if strings.ContainsAny(p, "\r\n\x00") {
+		return false
+	}
+	pathOnly, _, _ := strings.Cut(p, "?")
+	return !strings.Contains(pathOnly, "\\")
+}
+
+func serveRoamCollabConfirmPage(w http.ResponseWriter, targetTenant, postActionURL string, isAuthed bool) {
+	if !isSafeRelativeRedirect(postActionURL) {
+		postActionURL = "/r/" + targetTenant + "/"
+	}
+	authHint := "确认后当前浏览器将临时接入对方的 Pi Roam 协作实例。"
+	if isAuthed {
+		authHint = "你当前已登录 Harness Cloud。单域名部署下接入对方协作实例将与当前站点同源运行，仅在信任对方工作区时确认继续。"
+	}
+	page := `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>确认加入 Pi Roam 协作</title>
+  <link rel="stylesheet" href="/auth/assets/auth.css" />
+</head>
+<body class="auth-body">
+  <main class="auth-shell">
+    <section class="auth-card" aria-labelledby="collab-confirm-heading">
+      <div class="auth-brand">
+        <div>
+          <h1 id="collab-confirm-heading">加入协作工作区</h1>
+          <p class="muted-text">即将切换到租户 <strong>` + html.EscapeString(targetTenant) + `</strong> 的 Pi Roam 协作会话。</p>
+        </div>
+      </div>
+      <div class="alert alert-warn" role="note">` + html.EscapeString(authHint) + `</div>
+      <form method="POST" action="` + html.EscapeString(postActionURL) + `" style="display:flex;gap:0.75rem;">
+        <a href="/account" class="btn btn-secondary" style="flex:1;">取消</a>
+        <button type="submit" class="btn btn-primary" style="flex:1;">确认进入协作</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>`
+	auth.SetHTMLSecurityHeaders(w)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, page)
 }
 
 func parseRoamEntryPath(rawPath string) (tenantID, rest string, ok bool) {
@@ -351,7 +445,7 @@ func (p *Proxy) servePiGuestRequest(
 			http.Error(w, "websocket upgrade requires GET", http.StatusMethodNotAllowed)
 			return
 		}
-		if auth.IsCrossSiteRequest(r) {
+		if p.auth.IsCrossSiteRequest(r) {
 			http.Error(w, "cross-origin websocket rejected", http.StatusForbidden)
 			return
 		}
@@ -376,7 +470,7 @@ func (p *Proxy) servePiGuestRequest(
 			http.NotFound(w, r)
 			return
 		}
-		if !isAuthed && !p.guestWakeLimiter.Allow(auth.ClientIP(r)) {
+		if !p.allowCrossTenantWake(r, isAuthed, principal.TenantID, targetTenant) {
 			w.Header().Set("Retry-After", "60")
 			http.Error(w, "too many wake requests; please retry shortly", http.StatusTooManyRequests)
 			return
@@ -392,13 +486,15 @@ func (p *Proxy) servePiGuestRequest(
 		inst, bootErr = p.manager.EnsureRunningForAgent(holdCtx, targetTenant, store.AgentPi)
 		if bootErr != nil {
 			w.Header().Set("Retry-After", "3")
-			http.Error(w, "pi roam instance waking; retry shortly: "+bootErr.Error(), http.StatusServiceUnavailable)
+			http.Error(w, "pi roam instance waking; retry shortly", http.StatusServiceUnavailable)
 			return
 		}
 	}
 
+	// Never forward a valid platform Bearer JWT to another tenant's container.
+	preserveAuth := !isAuthed || principal.AuthViaCookie
 	if wsUpgrade {
-		p.proxyWebSocket(w, r, targetTenant, store.AgentPi, store.WorkspacePiRoam, forwardPath, inst, true)
+		p.proxyWebSocket(w, r, targetTenant, store.AgentPi, store.WorkspacePiRoam, forwardPath, inst, preserveAuth)
 		return
 	}
 	shellTenant := ""
@@ -407,7 +503,7 @@ func (p *Proxy) servePiGuestRequest(
 		shellTenant = principal.TenantID
 		collabTarget = targetTenant
 	}
-	p.proxyHTTPWithShell(w, r, targetTenant, store.AgentPi, store.WorkspacePiRoam, forwardPath, inst, !passivePoll, true, shellTenant, collabTarget)
+	p.proxyHTTPWithShell(w, r, targetTenant, store.AgentPi, store.WorkspacePiRoam, forwardPath, inst, !passivePoll, preserveAuth, shellTenant, collabTarget)
 }
 
 // serveRoamTargetHandoff emits a lightweight, no-store HTML page that stashes the previous

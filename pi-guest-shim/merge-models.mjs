@@ -5,7 +5,7 @@
  * while preserving user-defined BYOK providers and cleaning up removed managed providers.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -22,8 +22,17 @@ function readJsonOrDefault(filePath, fallback) {
 function writeJsonAtomic(filePath, data, mode = 0o600) {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', { mode });
-  renameSync(tmpPath, filePath);
+  try {
+    writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', { mode });
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 }
 
 /**

@@ -248,13 +248,14 @@ func TestSameOriginURL(t *testing.T) {
 		{"different path query trailing slash", "https://api.deepseek.com/v1?a=1", "https://api.deepseek.com/v2/#frag", true},
 		{"case insensitive scheme and host", "HTTPS://API.DeepSeek.COM/v1", "https://api.deepseek.com/v2", true},
 		{"leading and trailing whitespace", "  https://api.deepseek.com/v1  ", "\thttps://api.deepseek.com\n", true},
-		{"userinfo ignored", "https://user:pass@api.deepseek.com/v1", "https://api.deepseek.com/v1", true},
+		{"userinfo rejected", "https://user:pass@api.deepseek.com/v1", "https://api.deepseek.com/v1", false},
+		{"non-http scheme rejected", "ftp://api.deepseek.com/v1", "ftp://api.deepseek.com/v2", false},
 		{"ipv6 brackets and hex case", "http://[2001:DB8::1]:8080/a", "http://[2001:db8::1]:8080/b", true},
 		{"different scheme", "http://api.deepseek.com/v1", "https://api.deepseek.com/v1", false},
 		{"different host", "https://api.deepseek.com/v1", "https://evil.example.com/v1", false},
 		{"different port", "http://127.0.0.1:8080/v1", "http://127.0.0.1:8081/v1", false},
-		{"explicit default https port vs implicit", "https://api.deepseek.com:443/v1", "https://api.deepseek.com/v1", false},
-		{"explicit default http port vs implicit", "http://api.deepseek.com:80/v1", "http://api.deepseek.com/v1", false},
+		{"explicit default https port vs implicit", "https://api.deepseek.com:443/v1", "https://api.deepseek.com/v1", true},
+		{"explicit default http port vs implicit", "http://api.deepseek.com:80/v1", "http://api.deepseek.com/v1", true},
 		{"both empty", "", "", false},
 		{"relative paths", "/v1", "/v2", false},
 		{"scheme only without host", "https://", "https://", false},
@@ -270,14 +271,39 @@ func TestSameOriginURL(t *testing.T) {
 	}
 }
 
+func TestWriteAPIError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	WriteAPIError(rec, http.StatusConflict, ErrCodeMaintenanceInProgress, "maintenance active")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	var got APIError
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Code != ErrCodeMaintenanceInProgress || got.Error != "maintenance active" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
 func TestSanitizeLogs(t *testing.T) {
 	raw := strings.Join([]string{
 		"boot ok path=/srv/secret-data/tenants/alice",
 		"key=sk-demo-redaction-test-1234567890",
 		"tok=dsh_vt_abc123XYZ",
 		"Authorization: Bearer superSecretBearerToken12345",
+		"Authorization: Basic dXNlcjpwYXNzMTIzNDU=",
 		"x-dsh-cloud-gateway-secret: gwsec_12345",
+		`{"x-api-key": "jsonHeaderSecret99", "x-dsh-cloud-gateway-secret": "jsonGwSecret88"}`,
 		"DEEPSEEK_API_KEY=plain_env_secret",
+		"HARNESS_CLOUD_AUTH_SECRET=hc_auth_secret_99",
+		"HARNESS_CLOUD_ADMIN_PASSWORD=hc_admin_pass_99",
+		"OPENAI_API_KEY=openai_env_secret_99",
+		"GET /v1/models?key=querySecretKey123&foo=bar",
+		"proxy=http://proxyuser:proxypass@10.0.0.5:3128",
 	}, "\n")
 
 	// Without hostDirs (admin logs): secrets redacted, host path preserved.
@@ -286,8 +312,16 @@ func TestSanitizeLogs(t *testing.T) {
 		"sk-demo-redaction-test-1234567890",
 		"dsh_vt_abc123XYZ",
 		"superSecretBearerToken12345",
+		"dXNlcjpwYXNzMTIzNDU=",
 		"gwsec_12345",
+		"jsonHeaderSecret99",
+		"jsonGwSecret88",
 		"plain_env_secret",
+		"hc_auth_secret_99",
+		"hc_admin_pass_99",
+		"openai_env_secret_99",
+		"querySecretKey123",
+		"proxyuser:proxypass",
 	} {
 		if strings.Contains(adminClean, secret) {
 			t.Fatalf("SanitizeLogs leaked secret %q in:\n%s", secret, adminClean)

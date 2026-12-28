@@ -27,7 +27,7 @@ export interface ConfigUpdatePayload {
 
 export const CONFIG_GROUPS: readonly ConfigGroupId[] = ['lifecycle', 'quotas', 'network', 'auth'];
 
-// Dynamic configuration field catalog (all 27 hot-reloadable fields)
+// Dynamic configuration field catalog (all 33 hot-reloadable fields)
 export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
   // Group 1: Lifecycle
   {
@@ -142,7 +142,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     label: '默认磁盘配额',
     env: 'HARNESS_CLOUD_DISK_QUOTA_BYTES',
     effect: 'newtenant',
-    desc: '新租户的初始磁盘配额（0 表示不限制）',
+    desc: '新租户初始磁盘配额（归档导入硬拦截，容器运行期软监控提示；0 表示不限制）',
     minBytes: 0,
     defaultUnit: 'GiB',
   },
@@ -217,7 +217,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     label: '允许 Pi Roam 邀请协作',
     env: 'HARNESS_CLOUD_PI_ROAM_SHARING_ENABLED',
     effect: 'immediate',
-    desc: '允许租户通过单域名 /r/<tenant>/_pi-roam/invite/... 邀请外部匿名访客或平台用户协作访问 Pi Roam',
+    desc: '允许租户通过单域名 /r/<tenant>/_pi-roam/invite/... 邀请外部匿名访客或平台用户协作访问 Pi Roam（默认关闭）',
   },
   {
     key: 'piContainerImage',
@@ -248,6 +248,15 @@ export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     effect: 'nextboot',
     desc: '容器访问宿主机 LLM 代理的主机名',
     placeholder: 'host.containers.internal',
+  },
+  {
+    key: 'llmProxyAllowAllPaths',
+    group: 'network',
+    type: 'bool',
+    label: 'LLM 代理允许全路径透传',
+    env: 'HARNESS_CLOUD_LLM_PROXY_ALLOW_ALL_PATHS',
+    effect: 'immediate',
+    desc: '默认仅放行标准推理接口（/chat/completions、/messages 等）；开启后放行上游任意路径（谨慎开启）',
   },
 
   // Group 4: Auth & Fallback LLM
@@ -335,6 +344,16 @@ export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     effect: 'immediate',
     desc: '验签 OIDC JWT 的公钥地址，变更清空缓存',
     placeholder: 'https://accounts.example.com/.well-known/jwks.json',
+  },
+  {
+    key: 'oidcAudience',
+    group: 'auth',
+    type: 'text_optional',
+    label: 'OIDC Audience',
+    env: 'HARNESS_CLOUD_OIDC_AUDIENCE',
+    effect: 'immediate',
+    desc: '可选校验 OIDC JWT 的 aud 声明（留空不校验）',
+    placeholder: 'harness-cloud',
   },
   {
     key: 'upstreamLlmBaseUrl',
@@ -566,7 +585,11 @@ export function isConfigGroupVisible(
 
 export function isDriverIgnoredField(key: DynamicFieldKey, driver: string): boolean {
   return (
-    ((key === 'containerImage' || key === 'piContainerImage' || key === 'piEnabled') && driver !== 'podman') ||
+    ((key === 'containerImage' ||
+      key === 'piContainerImage' ||
+      key === 'piEnabled' ||
+      key === 'piRoamSharingEnabled') &&
+      driver !== 'podman') ||
     (key === 'cubeSandboxTemplateId' && driver !== 'cubesandbox') ||
     ((key === 'defaultCpuMilli' || key === 'defaultMemoryBytes' || key === 'outboundHttpProxy') && driver === 'local')
   );

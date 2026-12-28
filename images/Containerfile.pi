@@ -10,12 +10,21 @@
 
 FROM node:24-bookworm-slim AS base
 
-ARG APT_MIRROR=mirrors.aliyun.com
-ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
-ARG NPM_REGISTRY=https://registry.npmmirror.com
+# Optional mirror overrides (empty defaults to official upstream registries).
+# Example (CN mirrors):
+#   --build-arg APT_MIRROR=mirrors.aliyun.com \
+#   --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+#   --build-arg NPM_REGISTRY=https://registry.npmmirror.com
+ARG APT_MIRROR=
+ARG PIP_INDEX_URL=
+ARG NPM_REGISTRY=https://registry.npmjs.org
+# Pin versions explicitly for reproducible production builds, e.g. --build-arg PI_CODING_AGENT_VERSION=0.x.y
 ARG PI_CODING_AGENT_VERSION=latest
 ARG PI_WEB_VERSION=latest
 ARG INSTALL_PI_ROAM=1
+ARG PI_ROAM_INSTALL_URL=https://pi.dev/roam/install.sh
+# Optional SHA-256 checksum for PI_ROAM_INSTALL_URL (recommended in production pipelines).
+ARG PI_ROAM_INSTALL_SHA256=
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
@@ -79,8 +88,9 @@ RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; 
 
 # Python environment aligned with dsh-cloud-guest.
 RUN python3 -m venv /opt/dsh-python \
-    && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/dsh-python/bin/pip install --no-cache-dir --upgrade pip \
-    && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/dsh-python/bin/pip install --no-cache-dir \
+    && if [ -n "${PIP_INDEX_URL}" ]; then export PIP_INDEX_URL="${PIP_INDEX_URL}"; fi \
+    && /opt/dsh-python/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/dsh-python/bin/pip install --no-cache-dir \
       numpy \
       pandas \
       uv \
@@ -108,13 +118,17 @@ RUN userdel -r node 2>/dev/null || true \
 # Preinstall official Pi Roam standalone bundle (includes pinned Node 26, esbuild, and pi-env)
 # into /opt/pi-roam owned by 1000:1000 with non-group-writable permissions.
 RUN if [ "${INSTALL_PI_ROAM}" = "1" ]; then \
+      PI_ROAM_INSTALL_URL="${PI_ROAM_INSTALL_URL}" PI_ROAM_INSTALL_SHA256="${PI_ROAM_INSTALL_SHA256}" \
       su -s /bin/bash harness -c ' \
         set -euo pipefail; \
         export HOME=/opt/pi-roam; \
         export XDG_DATA_HOME=/opt/pi-roam/share; \
         export XDG_CONFIG_HOME=/opt/pi-roam/config; \
         mkdir -p /opt/pi-roam/.local/bin /opt/pi-roam/share /opt/pi-roam/config; \
-        curl -fsSL https://pi.dev/roam/install.sh -o /tmp/pi-roam-install.sh; \
+        curl -fsSL "${PI_ROAM_INSTALL_URL}" -o /tmp/pi-roam-install.sh; \
+        if [ -n "${PI_ROAM_INSTALL_SHA256}" ]; then \
+          echo "${PI_ROAM_INSTALL_SHA256}  /tmp/pi-roam-install.sh" | sha256sum -c -; \
+        fi; \
         sh /tmp/pi-roam-install.sh --yes </dev/null; \
         rm -f /tmp/pi-roam-install.sh; \
       ' \

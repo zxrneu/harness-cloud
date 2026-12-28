@@ -29,17 +29,57 @@ import (
 )
 
 func main() {
+	if err := run(os.Args[0], os.Args[1:]); err != nil {
+		var exitErr exitCodeError
+		if errors.As(err, &exitErr) {
+			os.Exit(exitErr.code)
+		}
+		os.Exit(1)
+	}
+}
+
+type exitCodeError struct {
+	code int
+	err  error
+}
+
+func (e exitCodeError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return fmt.Sprintf("exit status %d", e.code)
+}
+
+func (e exitCodeError) Unwrap() error { return e.err }
+
+func parseSlogLevel(raw string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func run(progName string, args []string) error {
 	cfg := config.Default()
-	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
-	if err := parseFlags(fs, &cfg, os.Args[1:]); err != nil {
-		os.Exit(2)
+	fs := flag.NewFlagSet(progName, flag.ContinueOnError)
+	if err := parseFlags(fs, &cfg, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return exitCodeError{code: 2, err: err}
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: parseSlogLevel(cfg.LogLevel)}))
 	ephemeralAuthSecret := cfg.AuthSigningSecret == ""
 	if err := cfg.Validate(); err != nil {
 		logger.Error("invalid configuration", "error", err)
-		os.Exit(1)
+		return err
 	}
 	if ephemeralAuthSecret {
 		logger.Warn("HARNESS_CLOUD_AUTH_SECRET is not set; using an ephemeral random signing secret (admin sessions will reset on restart)")
@@ -51,22 +91,23 @@ func main() {
 	runtimeCfg, err := config.NewRuntimeStore(cfg)
 	if err != nil {
 		logger.Error("failed to load runtime config overrides", "path", filepath.Join(cfg.DataDir, config.RuntimeConfigFilename), "error", err)
-		os.Exit(1)
+		return err
 	}
 	effective := runtimeCfg.Current()
 
 	st, err := store.Open(resolveSQLitePath(effective.DataDir))
 	if err != nil {
 		logger.Error("failed to open sqlite store", "error", err)
-		os.Exit(1)
+		return err
 	}
 	defer st.Close()
 
 	llmProxy, err := llmproxy.New(effective.UpstreamLLMBaseURL, effective.MasterDeepSeekAPIKey, st)
 	if err != nil {
 		logger.Error("failed to initialize LLM egress proxy", "error", err)
-		os.Exit(1)
+		return err
 	}
+	llmProxy.SetAllowAllPaths(effective.LLMProxyAllowAllPaths)
 
 	if err := llmProxy.ReloadProviders(context.Background()); err != nil {
 		logger.Warn("failed to preload managed LLM providers", "error", err)
@@ -75,7 +116,7 @@ func main() {
 	driver, cubeDriver, err := initDriver(effective)
 	if err != nil {
 		logger.Error("failed to initialize runtime driver", "driver", effective.Driver, "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	manager := orchestrator.NewManager(effective, st, driver, llmProxy, logger)
@@ -84,9 +125,8 @@ func main() {
 
 	if err := manager.ReconcileOnStartup(rootCtx); err != nil {
 		logger.Error("startup reconciliation failed", "error", err)
-		os.Exit(1)
+		return err
 	}
-	manager.StartBackgroundLoops(rootCtx)
 
 	authenticator := auth.New(auth.Options{
 		SigningSecret: effective.AuthSigningSecret,
@@ -99,6 +139,8 @@ func main() {
 		AdminToken:            effective.AdminToken,
 		OIDCIssuer:            effective.OIDCIssuer,
 		OIDCJWKSURL:           effective.OIDCJWKSURL,
+		OIDCAudience:          effective.OIDCAudience,
+		TrustedProxies:        effective.TrustedProxies,
 		SecureCookie:          effective.IsPublicHTTPS(),
 		AllowSelfRegistration: effective.AllowSelfRegistration,
 		PiEnabled:             manager.PiAvailable(),
@@ -106,7 +148,6 @@ func main() {
 		SessionTTL:            effective.SessionTTL,
 		RememberSessionTTL:    effective.RememberSessionTTL,
 	})
-	authenticator.StartSessionCleanupLoop(rootCtx)
 
 	proxy := gateway.NewProxy(authenticator, manager, effective.IsPublicHTTPS(), effective.WakeHoldTimeout)
 	proxy.SetWorkspaceShellEnabled(effective.WorkspaceShellEnabled)
@@ -118,9 +159,25 @@ func main() {
 	subscribeRuntimeConfig(runtimeCfg, manager, cubeDriver, proxy, portalHandler, authenticator, llmProxy, logger)
 
 	mux := buildPublicMux(authenticator, adminHandler, portalHandler, proxy)
-	if err := serveAndShutdown(rootCtx, stopSignals, effective, driver.Name(), mux, llmProxy, manager, logger); err != nil {
-		os.Exit(1)
+
+	// Pre-bind both HTTP listeners synchronously before starting background wake/reap loops so
+	// port conflicts fail immediately without leaking goroutines or attempting container wakes.
+	llmLn, err := net.Listen("tcp", effective.LLMProxyListenAddr)
+	if err != nil {
+		logger.Error("failed to bind LLM proxy listener", "addr", effective.LLMProxyListenAddr, "error", err)
+		return fmt.Errorf("bind llm proxy %s: %w", effective.LLMProxyListenAddr, err)
 	}
+	publicLn, err := net.Listen("tcp", effective.ListenAddr)
+	if err != nil {
+		_ = llmLn.Close()
+		logger.Error("failed to bind public gateway listener", "addr", effective.ListenAddr, "error", err)
+		return fmt.Errorf("bind public gateway %s: %w", effective.ListenAddr, err)
+	}
+
+	manager.StartBackgroundLoops(rootCtx)
+	authenticator.StartSessionCleanupLoop(rootCtx)
+
+	return serveListenersAndShutdown(rootCtx, stopSignals, effective, driver.Name(), publicLn, llmLn, mux, llmProxy, manager, logger)
 }
 
 func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
@@ -149,6 +206,19 @@ func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
 	fs.StringVar(&cfg.AdminUsername, "admin-username", cfg.AdminUsername, "Administrator username for /admin/login")
 	fs.StringVar(&cfg.AdminPassword, "admin-password", cfg.AdminPassword, "Administrator password for /admin/login")
 	fs.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "Optional bearer token for headless admin API automation")
+	fs.Func("trusted-proxies", "Comma-separated CIDR/IP list of trusted reverse proxies for client IP extraction", func(v string) error {
+		var out []string
+		for _, part := range strings.Split(v, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+		cfg.TrustedProxies = out
+		return nil
+	})
+	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "Log verbosity level: debug, info, warn, or error")
+	fs.StringVar(&cfg.OIDCAudience, "oidc-audience", cfg.OIDCAudience, "Optional expected OIDC JWT audience (aud) claim")
+	fs.BoolVar(&cfg.LLMProxyAllowAllPaths, "llm-proxy-allow-all-paths", cfg.LLMProxyAllowAllPaths, "Allow arbitrary upstream LLM paths instead of the strict inference endpoint allowlist")
 	return fs.Parse(args)
 }
 
@@ -159,6 +229,7 @@ func initDriver(cfg config.Config) (runtime.RuntimeDriver, *cubesandbox.Driver, 
 			Binary:           cfg.PodmanBinary,
 			Image:            cfg.ContainerImage,
 			PiImage:          cfg.PiContainerImage,
+			NodeID:           cfg.NodeID,
 			DataDir:          cfg.DataDir,
 			HostDataDir:      cfg.HostDataDir,
 			ContainerNetwork: cfg.ContainerNetwork,
@@ -260,7 +331,9 @@ func subscribeRuntimeConfig(
 		portalHandler.SetMaxImportBytes(newCfg.MaxImportArchiveBytes)
 		portalHandler.SetAllowUserLogs(newCfg.AllowUserLogs)
 		authenticator.UpdateDynamicAuth(newCfg.AllowSelfRegistration, newCfg.SessionTTL, newCfg.RememberSessionTTL, newCfg.OIDCIssuer, newCfg.OIDCJWKSURL)
+		authenticator.UpdateOIDCAudience(newCfg.OIDCAudience)
 		authenticator.UpdateWorkspaceSettings(manager.PiAvailable(), newCfg.DefaultWorkspace)
+		llmProxy.SetAllowAllPaths(newCfg.LLMProxyAllowAllPaths)
 		if oldCfg.UpstreamLLMBaseURL != newCfg.UpstreamLLMBaseURL || oldCfg.MasterDeepSeekAPIKey != newCfg.MasterDeepSeekAPIKey {
 			if err := llmProxy.UpdateLegacyUpstream(newCfg.UpstreamLLMBaseURL, newCfg.MasterDeepSeekAPIKey); err != nil {
 				logger.Warn("failed to hot-reload legacy LLM upstream", "error", err)
@@ -291,7 +364,6 @@ func buildPublicMux(
 	mux.HandleFunc("GET /w/dsh", proxy.ServeWorkspaceSwitch)
 	mux.HandleFunc("GET /w/pi-web", proxy.ServeWorkspaceSwitch)
 	mux.HandleFunc("GET /w/pi-roam", proxy.ServeWorkspaceSwitch)
-	mux.HandleFunc("GET /{$}", proxy.ServeRootOrPi)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isReservedPlatformPath(r.URL.Path) {
 			mux.ServeHTTP(w, r)
@@ -331,21 +403,52 @@ func serveAndShutdown(
 	manager *orchestrator.Manager,
 	logger *slog.Logger,
 ) error {
+	llmLn, err := net.Listen("tcp", cfg.LLMProxyListenAddr)
+	if err != nil {
+		logger.Error("LLM proxy listener bind failed", "addr", cfg.LLMProxyListenAddr, "error", err)
+		return fmt.Errorf("llm proxy listen: %w", err)
+	}
+	publicLn, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		_ = llmLn.Close()
+		logger.Error("public gateway listener bind failed", "addr", cfg.ListenAddr, "error", err)
+		return fmt.Errorf("public gateway listen: %w", err)
+	}
+	return serveListenersAndShutdown(rootCtx, stopSignals, cfg, driverName, publicLn, llmLn, mux, llmProxy, manager, logger)
+}
+
+func serveListenersAndShutdown(
+	rootCtx context.Context,
+	stopSignals context.CancelFunc,
+	cfg config.Config,
+	driverName string,
+	publicLn net.Listener,
+	llmLn net.Listener,
+	mux http.Handler,
+	llmProxy http.Handler,
+	manager *orchestrator.Manager,
+	logger *slog.Logger,
+) error {
+	baseCtx := func(net.Listener) context.Context { return rootCtx }
 	publicSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		BaseContext:       baseCtx,
 	}
 	llmSrv := &http.Server{
 		Addr:              cfg.LLMProxyListenAddr,
 		Handler:           llmProxy,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		BaseContext:       baseCtx,
 	}
 
 	errCh := make(chan error, 2)
 	go func() {
-		logger.Info("dsh-cloud LLM egress proxy listening", "addr", cfg.LLMProxyListenAddr, "upstream", cfg.UpstreamLLMBaseURL)
-		if err := llmSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Info("dsh-cloud LLM egress proxy listening", "addr", llmLn.Addr().String(), "upstream", cfg.UpstreamLLMBaseURL)
+		if err := llmSrv.Serve(llmLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("LLM proxy server failed", "error", err)
 			errCh <- fmt.Errorf("llm proxy server: %w", err)
 			stopSignals()
@@ -353,8 +456,8 @@ func serveAndShutdown(
 	}()
 
 	go func() {
-		logger.Info("dsh-cloud gateway listening", "addr", cfg.ListenAddr, "publicUrl", cfg.PublicBaseURL, "driver", driverName, "dataDir", cfg.DataDir)
-		if err := publicSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Info("dsh-cloud gateway listening", "addr", publicLn.Addr().String(), "publicUrl", cfg.PublicBaseURL, "driver", driverName, "dataDir", cfg.DataDir)
+		if err := publicSrv.Serve(publicLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("public gateway server failed", "error", err)
 			errCh <- fmt.Errorf("public gateway server: %w", err)
 			stopSignals()
@@ -362,12 +465,16 @@ func serveAndShutdown(
 	}()
 
 	<-rootCtx.Done()
+	// Release signal interception immediately so a second SIGINT/SIGTERM can force-exit if shutdown hangs.
+	stopSignals()
 	logger.Info("shutting down harness-cloud...")
 
 	// Stop accepting new public gateway requests first, then gracefully stop tenant instances
 	// with a dedicated budget, and finally shut down the internal LLM egress proxy.
 	pubCtx, pubCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = publicSrv.Shutdown(pubCtx)
+	if err := publicSrv.Shutdown(pubCtx); err != nil {
+		logger.Warn("public gateway shutdown error", "error", err)
+	}
 	pubCancel()
 
 	mgrCtx, mgrCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -375,7 +482,9 @@ func serveAndShutdown(
 	mgrCancel()
 
 	llmCtx, llmCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = llmSrv.Shutdown(llmCtx)
+	if err := llmSrv.Shutdown(llmCtx); err != nil {
+		logger.Warn("LLM proxy shutdown error", "error", err)
+	}
 	llmCancel()
 	logger.Info("harness-cloud shutdown complete")
 

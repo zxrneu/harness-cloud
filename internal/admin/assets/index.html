@@ -105,7 +105,9 @@
         <div class="admin-account">
           <div class="avatar" aria-hidden="true">A</div>
           <span class="admin-name">{{ADMIN_USER}}</span>
-          <a class="btn btn-ghost btn-xs" href="/admin/logout">退出</a>
+          <form method="POST" action="/admin/logout" style="margin:0;">
+            <button type="submit" class="btn btn-ghost btn-xs">退出</button>
+          </form>
         </div>
       </div>
     </aside>
@@ -355,7 +357,7 @@
               <button type="button" class="pill-btn" data-cat="lifecycle" role="tab" aria-selected="false">生命周期</button>
               <button type="button" class="pill-btn" data-cat="resources" role="tab" aria-selected="false">资源与网络</button>
               <button type="button" class="pill-btn" data-cat="auth" role="tab" aria-selected="false">鉴权与回退</button>
-              <button type="button" class="pill-btn" data-cat="all" role="tab" aria-selected="false">全部 <span class="tab-num">30</span></button>
+              <button type="button" class="pill-btn" data-cat="all" role="tab" aria-selected="false">全部 <span id="cfg-all-count" class="tab-num">33</span></button>
             </div>
 
             <search class="search-box">
@@ -363,7 +365,7 @@
               <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
               </svg>
-              <input id="cfg-search" type="search" placeholder="搜索全部 30 项配置…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+              <input id="cfg-search" type="search" placeholder="搜索全部配置…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
             </search>
           </div>
 
@@ -530,7 +532,7 @@
                 <div id="discover-box" class="discover-box" hidden>
                   <div class="discover-head">
                     <strong>选择要加入的模型</strong>
-                    <input id="discover-filter" type="search" placeholder="搜索模型 ID…" autocorrect="off" autocapitalize="none" spellcheck="false" />
+                    <input id="discover-filter" type="search" aria-label="筛选上游模型" placeholder="搜索模型 ID…" autocorrect="off" autocapitalize="none" spellcheck="false" />
                   </div>
                   <div id="discover-list" class="discover-list"></div>
                   <div class="inline-actions">
@@ -708,6 +710,13 @@
       <div class="field">
         <label for="ct-id">租户 ID（小写英文/数字/短横线/下划线）*</label>
         <input id="ct-id" type="text" placeholder="alice" pattern="[a-z0-9][a-z0-9_\-]{0,62}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required />
+      </div>
+      <div class="field" id="ct-agent-wrap" hidden>
+        <label for="ct-agent-type">工作区引擎</label>
+        <select id="ct-agent-type">
+          <option value="dsh" selected>DeepSeek Harness (DSH)</option>
+          <option value="pi">Pi Agent (Pi Web / Pi Roam)</option>
+        </select>
       </div>
       <div class="quota-form-grid">
         <div class="field">

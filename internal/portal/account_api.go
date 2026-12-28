@@ -75,16 +75,16 @@ func (h *Handler) handleAccountPage(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleGetProfile(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	st := h.auth.Store()
 	if st == nil {
-		http.Error(w, "user account store unavailable", http.StatusServiceUnavailable)
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, "user account store unavailable")
 		return
 	}
 	user, err := st.GetUser(r.Context(), principal.TenantID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "user profile not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "user profile not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
@@ -95,65 +95,62 @@ func (h *Handler) handleGetProfile(w http.ResponseWriter, r *http.Request, princ
 func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	st := h.auth.Store()
 	if st == nil {
-		http.Error(w, "user account store unavailable", http.StatusServiceUnavailable)
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, "user account store unavailable")
 		return
 	}
 	var req struct {
-		DisplayName          string  `json:"displayName"`
-		Email                string  `json:"email"`
+		DisplayName          *string `json:"displayName,omitempty"`
+		Email                *string `json:"email,omitempty"`
 		DefaultWorkspace     *string `json:"defaultWorkspace,omitempty"`
 		PiRoamSharingEnabled *bool   `json:"piRoamSharingEnabled,omitempty"`
 	}
 	if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
-		http.Error(w, "invalid json payload", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload")
 		return
 	}
-	displayName := strings.TrimSpace(req.DisplayName)
-	email := strings.TrimSpace(req.Email)
-	if err := auth.ValidateDisplayName(displayName); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+	var (
+		displayNamePtr *string
+		emailPtr       *string
+		wsPtr          *store.WorkspaceKind
+	)
+	if req.DisplayName != nil {
+		dn := strings.TrimSpace(*req.DisplayName)
+		if err := auth.ValidateDisplayName(dn); err != nil {
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
+			return
+		}
+		displayNamePtr = &dn
 	}
-	if err := auth.ValidateEmail(email); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+	if req.Email != nil {
+		em := strings.TrimSpace(*req.Email)
+		if err := auth.ValidateEmail(em); err != nil {
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
+			return
+		}
+		emailPtr = &em
 	}
-	var nextWS *store.WorkspaceKind
 	if req.DefaultWorkspace != nil && strings.TrimSpace(*req.DefaultWorkspace) != "" {
 		ws, err := store.NormalizeWorkspaceKind(*req.DefaultWorkspace)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 		if ws != store.WorkspaceDSH && (h.manager == nil || !h.manager.PiAvailable()) {
-			http.Error(w, "pi agent is unavailable on this node", http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
 			return
 		}
-		nextWS = &ws
+		wsPtr = &ws
 	}
+
 	prevUser, prevErr := st.GetUser(r.Context(), principal.TenantID)
-	updated, err := st.UpdateUserProfile(r.Context(), principal.TenantID, displayName, email)
+	updated, err := st.UpdateUserSettings(r.Context(), principal.TenantID, displayNamePtr, emailPtr, wsPtr, req.PiRoamSharingEnabled)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "user profile not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "user profile not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
-	}
-	if nextWS != nil {
-		updated, err = st.UpdateUserDefaultWorkspace(r.Context(), principal.TenantID, string(*nextWS))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-	}
-	if req.PiRoamSharingEnabled != nil {
-		updated, err = st.UpdateUserPiRoamSharing(r.Context(), principal.TenantID, *req.PiRoamSharingEnabled)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
 	}
 	piRestartRecommended := false
 	if prevErr == nil && prevUser.DisplayName != updated.DisplayName && h.manager != nil {
@@ -170,7 +167,7 @@ func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request, pr
 func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	st := h.auth.Store()
 	if st == nil {
-		http.Error(w, "user account store unavailable", http.StatusServiceUnavailable)
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, "user account store unavailable")
 		return
 	}
 
@@ -180,39 +177,39 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request, p
 		ConfirmPassword *string `json:"confirmPassword,omitempty"`
 	}
 	if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
-		http.Error(w, "invalid json payload", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload")
 		return
 	}
 	if req.CurrentPassword == "" {
-		http.Error(w, "请输入当前密码", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "请输入当前密码")
 		return
 	}
 	if err := auth.ValidatePassword(req.NewPassword); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 	if req.ConfirmPassword != nil && req.NewPassword != *req.ConfirmPassword {
-		http.Error(w, "两次输入的新密码不一致", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "两次输入的新密码不一致")
 		return
 	}
 
 	user, err := st.GetUser(r.Context(), principal.TenantID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "user account not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "user account not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	if !auth.VerifyPassword(req.CurrentPassword, user.PasswordHash) {
-		http.Error(w, "当前密码不正确", http.StatusUnauthorized)
+		httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "当前密码不正确")
 		return
 	}
 
 	newHash, err := auth.HashPassword(req.NewPassword)
 	if err != nil {
-		http.Error(w, "failed to hash password", http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, "failed to hash password")
 		return
 	}
 
@@ -228,21 +225,21 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request, p
 				}
 			}
 		}
-		rawTok, newSess, sessErr := h.auth.CreateUserSession(r.Context(), user.Username, r.UserAgent(), auth.ClientIP(r), rememberMe)
+		rawTok, newSess, sessErr := h.auth.CreateUserSession(r.Context(), user.Username, r.UserAgent(), h.auth.ClientIP(r), rememberMe)
 		if sessErr != nil {
-			http.Error(w, "failed to rotate session", http.StatusInternalServerError)
+			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, "failed to rotate session")
 			return
 		}
 		keepSessionID = newSess.SessionID
 		if _, err := st.UpdateUserPassword(r.Context(), user.Username, newHash, false, keepSessionID); err != nil {
 			_ = st.DeleteSessionByID(r.Context(), user.Username, keepSessionID)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 			return
 		}
 		h.auth.SetSessionCookie(w, rawTok, newSess.ExpiresAt)
 	} else {
 		if _, err := st.UpdateUserPassword(r.Context(), user.Username, newHash, false, ""); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 			return
 		}
 	}
@@ -250,19 +247,19 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request, p
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"updated":            true,
 		"mustChangePassword": false,
-		"workspaceUrl":       "/u/" + user.Username + "/",
+		"workspaceUrl":       h.buildProfileView(user).WorkspaceURL,
 	})
 }
 
 func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	st := h.auth.Store()
 	if st == nil {
-		http.Error(w, "user session store unavailable", http.StatusServiceUnavailable)
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, "user session store unavailable")
 		return
 	}
 	rows, err := st.ListUserSessions(r.Context(), principal.TenantID, time.Now().UTC())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	out := make([]sessionView, 0, len(rows))
@@ -284,12 +281,12 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request, pri
 func (h *Handler) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	st := h.auth.Store()
 	if st == nil {
-		http.Error(w, "user session store unavailable", http.StatusServiceUnavailable)
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, "user session store unavailable")
 		return
 	}
 	revoked, err := st.DeleteUserSessions(r.Context(), principal.TenantID, principal.SessionID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"revoked": revoked})
@@ -298,25 +295,25 @@ func (h *Handler) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Reque
 func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	st := h.auth.Store()
 	if st == nil {
-		http.Error(w, "user session store unavailable", http.StatusServiceUnavailable)
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, "user session store unavailable")
 		return
 	}
 	sessionID := r.PathValue("sessionId")
 	if sessionID == "" || strings.Contains(sessionID, "/") {
-		http.NotFound(w, r)
+		httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "session not found")
 		return
 	}
 	if sessionID == "revoke-others" {
 		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		httputil.WriteAPIError(w, http.StatusMethodNotAllowed, httputil.ErrCodeMethodNotAllowed, "method not allowed")
 		return
 	}
 	if err := st.DeleteSessionByID(r.Context(), principal.TenantID, sessionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "session not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "session not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	if sessionID == principal.SessionID {

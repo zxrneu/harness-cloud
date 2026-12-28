@@ -23,6 +23,7 @@ type PodmanConfig struct {
 	Binary           string
 	Image            string
 	PiImage          string
+	NodeID           string // optional node identifier labeled on managed containers
 	DataDir          string
 	HostDataDir      string // optional host path corresponding to DataDir when dsh-cloud runs inside a container
 	ContainerNetwork string // optional shared container network (dials <containerName>:3080 instead of loopback -p)
@@ -61,6 +62,7 @@ func NewPodmanDriver(cfg PodmanConfig) *PodmanDriver {
 		cfg.HostDataDir = filepath.Clean(cfg.HostDataDir)
 	}
 	cfg.ContainerNetwork = strings.TrimSpace(cfg.ContainerNetwork)
+	cfg.NodeID = strings.TrimSpace(cfg.NodeID)
 	return &PodmanDriver{cfg: cfg}
 }
 
@@ -90,12 +92,41 @@ func (d *PodmanDriver) EnsureAgentVolume(_ context.Context, tenantID string, age
 
 type podmanStartMounts struct {
 	secretDir             string // local path cleaned up on start failure
+	llmDir                string // local llm patch/models path cleaned up on start failure
 	volumeMountSrc        string
 	workspaceMountSrc     string
 	secretMountSrc        string
 	llmMountSrc           string
 	llmPatchContainerPath string
 	piModelsContainerPath string
+}
+
+func cleanupStartMounts(m podmanStartMounts) {
+	if m.secretDir != "" {
+		_ = os.RemoveAll(m.secretDir)
+	}
+	if m.llmDir != "" {
+		_ = os.RemoveAll(m.llmDir)
+	}
+}
+
+func isPortConflictError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "address already in use") ||
+		strings.Contains(lower, "port is already allocated") ||
+		strings.Contains(lower, "cannot assign requested address")
+}
+
+func isPastaMapLoopbackUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "map-host-loopback") &&
+		(strings.Contains(lower, "unrecognized") || strings.Contains(lower, "unknown") || strings.Contains(lower, "invalid") || strings.Contains(lower, "pasta"))
 }
 
 // Start launches an isolated Podman or Docker container for (spec.TenantID, spec.AgentType) and returns a reachable handle.
@@ -110,31 +141,72 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 		return nil, err
 	}
 
-	var addr string
-	var endpointLabel string
-	var hostPort int
 	useSharedNet := d.cfg.ContainerNetwork != ""
+	maxAttempts := 3
 	if useSharedNet {
-		addr = fmt.Sprintf("%s:3080", containerName)
-		endpointLabel = "http://" + addr
-	} else {
-		hostPort, err = d.allocatePort()
-		if err != nil {
-			_ = os.RemoveAll(mounts.secretDir)
-			return nil, fmt.Errorf("podman: allocate loopback port: %w", err)
-		}
-		addr = fmt.Sprintf("127.0.0.1:%d", hostPort)
-		endpointLabel = "http://" + addr
+		maxAttempts = 1
 	}
 
-	args := d.buildRunArgs(ctx, spec, agentType, containerName, mounts, endpointLabel, hostPort, useSharedNet)
-	out, err := d.runPodmanOutput(ctx, args...)
-	if err != nil {
-		_ = os.RemoveAll(mounts.secretDir)
-		return nil, fmt.Errorf("podman: run container %s: %w", containerName, err)
+	var lastErr error
+	pastaRetried := false
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var addr string
+		var endpointLabel string
+		var hostPort int
+		if useSharedNet {
+			addr = fmt.Sprintf("%s:3080", containerName)
+			endpointLabel = "http://" + addr
+		} else {
+			hostPort, err = d.allocatePort()
+			if err != nil {
+				cleanupStartMounts(mounts)
+				return nil, fmt.Errorf("podman: allocate loopback port: %w", err)
+			}
+			addr = fmt.Sprintf("127.0.0.1:%d", hostPort)
+			endpointLabel = "http://" + addr
+		}
+
+		args := d.buildRunArgs(ctx, spec, agentType, containerName, mounts, endpointLabel, hostPort, useSharedNet)
+		out, runErr := d.runPodmanOutput(ctx, args...)
+		if runErr == nil {
+			runtimeID := strings.TrimSpace(out)
+			return newTCPHandle(runtimeID, addr), nil
+		}
+		lastErr = runErr
+
+		// If the caller context timed out or canceled while podman run was in flight, ensure
+		// any container that finished starting on the daemon side is removed rather than leaked.
+		if ctx.Err() != nil {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = d.runPodman(cleanCtx, "rm", "-f", containerName)
+			cleanCancel()
+			break
+		}
+
+		// Remote Podman daemons running older passt/pasta reject --map-host-loopback; cache
+		// that capability result and retry immediately with plain --network=pasta.
+		if !pastaRetried && isPastaMapLoopbackUnsupportedError(runErr) {
+			pastaRetried = true
+			d.probeMu.Lock()
+			d.pastaMapLoopback = false
+			d.pastaMapLoopbackKnown = true
+			d.probeMu.Unlock()
+			_ = d.runPodman(ctx, "rm", "-f", containerName)
+			attempt--
+			continue
+		}
+
+		// Retry ephemeral loopback port allocation if another process grabbed the port between
+		// pickFreeLoopbackPort() and podman bind.
+		if !useSharedNet && attempt+1 < maxAttempts && isPortConflictError(runErr) {
+			_ = d.runPodman(ctx, "rm", "-f", containerName)
+			continue
+		}
+		break
 	}
-	runtimeID := strings.TrimSpace(out)
-	return newTCPHandle(runtimeID, addr), nil
+
+	cleanupStartMounts(mounts)
+	return nil, fmt.Errorf("podman: run container %s: %w", containerName, lastErr)
 }
 
 func (d *PodmanDriver) secretsRootFor(tenantID, agentType string) string {
@@ -264,6 +336,7 @@ func (d *PodmanDriver) prepareStartMounts(spec StartSpec, agentType string) (pod
 
 	return podmanStartMounts{
 		secretDir:             secretDir,
+		llmDir:                llmDir,
 		volumeMountSrc:        volumeMountSrc,
 		workspaceMountSrc:     workspaceMountSrc,
 		secretMountSrc:        secretMountSrc,
@@ -285,6 +358,9 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, agentTy
 		"--label", "dsh.cloud.agent=" + agentType,
 		"--label", "dsh.cloud.endpoint=" + endpointLabel,
 	}
+	if d.cfg.NodeID != "" {
+		args = append(args, "--label", "dsh.cloud.node="+d.cfg.NodeID)
+	}
 	if !useSharedNet {
 		args = append(args, "--label", fmt.Sprintf("dsh.cloud.port=%d", hostPort))
 	}
@@ -296,6 +372,9 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, agentTy
 		"--cpus", cpuArg,
 		"--memory", memArg,
 	)
+	if spec.MemoryBytes > 0 {
+		args = append(args, "--memory-swap", memArg)
+	}
 	if useSharedNet {
 		args = append(args, "--network", d.cfg.ContainerNetwork)
 	} else {
@@ -430,7 +509,7 @@ func (d *PodmanDriver) Stop(ctx context.Context, tenantID string, runtimeID stri
 }
 
 // StopForAgent gracefully sends SIGTERM to the tenant's agent-specific container and removes only
-// that agent's residual secret directory (preventing cross-agent secret races between DSH and Pi).
+// that agent's residual secret/llm directories (preventing cross-agent secret races between DSH and Pi).
 func (d *PodmanDriver) StopForAgent(ctx context.Context, tenantID string, agentType string, runtimeID string, grace time.Duration) error {
 	agent := normalizeRuntimeAgent(agentType)
 	target := strings.TrimSpace(runtimeID)
@@ -442,9 +521,14 @@ func (d *PodmanDriver) StopForAgent(ctx context.Context, tenantID string, agentT
 		sec = 1
 	}
 	err := d.runPodman(ctx, "stop", "--time", strconv.Itoa(sec), target)
-	_ = os.RemoveAll(filepath.Join(d.secretsRootFor(tenantID, agent), "secret"))
-	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such container") {
-		return fmt.Errorf("podman: stop %s: %w", target, err)
+	secretsRoot := d.secretsRootFor(tenantID, agent)
+	_ = os.RemoveAll(filepath.Join(secretsRoot, "secret"))
+	_ = os.RemoveAll(filepath.Join(secretsRoot, "llm"))
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if !strings.Contains(lower, "no such container") && !strings.Contains(lower, "no container with name or id") {
+			return fmt.Errorf("podman: stop %s: %w", target, err)
+		}
 	}
 	return nil
 }
@@ -506,14 +590,12 @@ func (d *PodmanDriver) isRootlessPodman(ctx context.Context) bool {
 	return d.uid() != 0
 }
 
-// supportsPastaMapHostLoopback reports whether the local pasta binary accepts
+// supportsPastaMapHostLoopback reports whether the pasta binary accepts
 // `--map-host-loopback`. Older passt packages (such as Ubuntu 24.04's 20240220
-// build) reject that option, so local rootless Podman falls back to `--network=pasta`.
-// For remote Podman daemons (where local pasta is unrelated), this defaults to true.
+// build) reject that option, so rootless Podman falls back to `--network=pasta`.
+// For remote Podman daemons (where local pasta is unrelated), this defaults to true
+// until a remote run failure caches false.
 func (d *PodmanDriver) supportsPastaMapHostLoopback(ctx context.Context) bool {
-	if d.isRemotePodman() {
-		return true
-	}
 	d.probeMu.Lock()
 	if d.pastaMapLoopbackKnown {
 		val := d.pastaMapLoopback
@@ -521,6 +603,10 @@ func (d *PodmanDriver) supportsPastaMapHostLoopback(ctx context.Context) bool {
 		return val
 	}
 	d.probeMu.Unlock()
+
+	if d.isRemotePodman() {
+		return true
+	}
 
 	supported := true
 	if d.probePastaLoopback != nil {

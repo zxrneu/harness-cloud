@@ -1,8 +1,8 @@
-# Minimal multi-arch OCI image for the dsh-cloud control plane (Host Socket / Sibling Container mode).
-# Runs unmodified dsh-cloud talking to the host Podman (podman.sock) or Docker (docker.sock) engine
+# Minimal multi-arch OCI image for the harness-cloud control plane (Host Socket / Sibling Container mode).
+# Runs unmodified harness-cloud talking to the host Podman (podman.sock) or Docker (docker.sock) engine
 # without requiring --privileged or nested container storage.
 
-ARG GO_IMAGE=golang:1.24-alpine
+ARG GO_IMAGE=golang:1.23.4-alpine
 ARG ALPINE_IMAGE=alpine:3.21
 
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS builder
@@ -26,7 +26,8 @@ RUN if [ -n "${GOPROXY}" ]; then export GOPROXY="${GOPROXY}"; fi \
 
 FROM ${ALPINE_IMAGE} AS runtime
 
-ARG ALPINE_MIRROR=mirrors.aliyun.com
+# Optional mirror override, e.g. --build-arg ALPINE_MIRROR=mirrors.aliyun.com
+ARG ALPINE_MIRROR=
 
 RUN if [ -n "${ALPINE_MIRROR}" ] && [ -f /etc/apk/repositories ]; then \
       sed -i "s|dl-cdn.alpinelinux.org|${ALPINE_MIRROR}|g" /etc/apk/repositories; \
@@ -36,8 +37,11 @@ RUN if [ -n "${ALPINE_MIRROR}" ] && [ -f /etc/apk/repositories ]; then \
       docker-cli \
       podman-remote \
       tzdata \
-    && mkdir -p /data \
-    && chmod 0755 /data
+    && addgroup -g 1000 -S harness \
+    && adduser -u 1000 -S -G harness -h /home/harness harness \
+    && mkdir -p /data /home/harness \
+    && chown 1000:1000 /data /home/harness \
+    && chmod 0750 /data
 
 COPY --from=builder /out/harness-cloud /usr/local/bin/harness-cloud
 COPY images/cloud-entrypoint.sh /usr/local/bin/harness-cloud-entrypoint
@@ -46,11 +50,17 @@ RUN chmod 0755 /usr/local/bin/harness-cloud /usr/local/bin/harness-cloud-entrypo
     && ln -sf /usr/local/bin/harness-cloud /usr/local/bin/dsh-cloud \
     && ln -sf /usr/local/bin/harness-cloud-entrypoint /usr/local/bin/dsh-cloud-entrypoint
 
-ENV HARNESS_CLOUD_LISTEN=0.0.0.0:8090 \
+USER 1000:1000
+
+ENV HOME=/home/harness \
+    HARNESS_CLOUD_LISTEN=0.0.0.0:8090 \
     HARNESS_CLOUD_LLM_PROXY_LISTEN=127.0.0.1:18091 \
     HARNESS_CLOUD_DATA_DIR=/data
 
 EXPOSE 8090
 VOLUME ["/data"]
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8090/healthz >/dev/null 2>&1 || exit 1
 
 ENTRYPOINT ["/usr/local/bin/harness-cloud-entrypoint"]

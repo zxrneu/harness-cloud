@@ -3,13 +3,18 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
+
+const currentSchemaVersion = 4
 
 // sqliteTimeFormat uses fixed-width UTC RFC3339 nanoseconds so SQLite TEXT comparisons
 // match chronological order even on exact whole seconds (where time.RFC3339Nano omits ".000").
@@ -50,37 +55,96 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
-// Store wraps SQLite persistence for the dsh-cloud control plane.
+// Store wraps SQLite persistence for the harness-cloud control plane.
+// db is a serialized single-connection writer handle; readDB is a concurrent query-only WAL reader pool.
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	readDB *sql.DB
 }
 
-// Open initializes the SQLite database at dbPath with WAL mode and schema migrations.
+func buildSQLiteDSN(dbPath string, readOnly bool) string {
+	cleanPath := filepath.ToSlash(filepath.Clean(dbPath))
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Add("_pragma", "foreign_keys(ON)")
+	if readOnly {
+		q.Add("_pragma", "query_only(ON)")
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     cleanPath,
+		RawQuery: q.Encode(),
+	}
+	return u.String()
+}
+
+// Open initializes the SQLite database at dbPath with WAL mode, concurrent reader pool, and schema migrations.
 func Open(dbPath string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+	dir := filepath.Dir(dbPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("store: create parent dir: %w", err)
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)", dbPath)
-	db, err := sql.Open("sqlite", dsn)
+	_ = os.Chmod(dir, 0o700)
+	// Pre-create DB file with 0600 permissions before sql.Open so there is no creation-umask window
+	// while llm_providers stores upstream API keys.
+	if f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		_ = f.Close()
+	}
+
+	writeDB, err := sql.Open("sqlite", buildSQLiteDSN(dbPath, false))
 	if err != nil {
-		return nil, fmt.Errorf("store: open sqlite: %w", err)
+		return nil, fmt.Errorf("store: open sqlite writer: %w", err)
 	}
 	// Single writer connection keeps WAL writes serialized and deterministic.
-	db.SetMaxOpenConns(1)
-	if err := migrate(db); err != nil {
-		_ = db.Close()
+	writeDB.SetMaxOpenConns(1)
+	if err := migrate(writeDB); err != nil {
+		_ = writeDB.Close()
 		return nil, err
 	}
-	// Restrict SQLite DB and WAL/SHM sidecar permissions because llm_providers stores upstream API keys.
+
+	readDB, err := sql.Open("sqlite", buildSQLiteDSN(dbPath, true))
+	if err != nil {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("store: open sqlite reader: %w", err)
+	}
+	readConns := runtime.NumCPU()
+	if readConns < 4 {
+		readConns = 4
+	}
+	readDB.SetMaxOpenConns(readConns)
+	readDB.SetMaxIdleConns(readConns)
+
+	// Restrict SQLite DB and WAL/SHM sidecar permissions.
 	_ = os.Chmod(dbPath, 0o600)
 	_ = os.Chmod(dbPath+"-wal", 0o600)
 	_ = os.Chmod(dbPath+"-shm", 0o600)
-	return &Store{db: db}, nil
+	return &Store{db: writeDB, readDB: readDB}, nil
 }
 
-// Close releases the SQLite database handle.
+// Close checkpoints WAL and releases both reader and writer SQLite database handles.
 func (s *Store) Close() error {
-	return s.db.Close()
+	var errs []error
+	if s.readDB != nil {
+		if err := s.readDB.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.db != nil {
+		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		if err := s.db.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Store) reader() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
 }
 
 func migrate(db *sql.DB) error {
@@ -135,7 +199,7 @@ CREATE TABLE IF NOT EXISTS users (
 	status TEXT NOT NULL DEFAULT 'active',
 	must_change_password INTEGER NOT NULL DEFAULT 0,
 	default_workspace TEXT NOT NULL DEFAULT 'dsh',
-	pi_roam_sharing_enabled INTEGER NOT NULL DEFAULT 1,
+	pi_roam_sharing_enabled INTEGER NOT NULL DEFAULT 0,
 	last_login_at TEXT,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
@@ -156,20 +220,50 @@ CREATE TABLE IF NOT EXISTS user_sessions (
 CREATE INDEX IF NOT EXISTS idx_user_sessions_username
 	ON user_sessions(username);
 
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user_exp
+	ON user_sessions(username, expires_at);
+
 CREATE INDEX IF NOT EXISTS idx_user_sessions_expires
 	ON user_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS admin_sessions (
+	session_id TEXT PRIMARY KEY,
+	token_hash TEXT NOT NULL UNIQUE,
+	username TEXT NOT NULL,
+	user_agent TEXT NOT NULL DEFAULT '',
+	ip_addr TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	last_seen_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires
+	ON admin_sessions(expires_at);
 `
 	if _, err := db.Exec(ddl); err != nil {
 		return fmt.Errorf("store: migrate schema: %w", err)
 	}
-	if err := migrateUsersDefaultWorkspace(db); err != nil {
-		return err
+	var userVersion int
+	_ = db.QueryRow(`PRAGMA user_version`).Scan(&userVersion)
+	if userVersion < 1 {
+		if err := migrateUsersDefaultWorkspace(db); err != nil {
+			return err
+		}
 	}
-	if err := migrateUsersPiRoamSharing(db); err != nil {
-		return err
+	if userVersion < 2 {
+		if err := migrateUsersPiRoamSharing(db); err != nil {
+			return err
+		}
 	}
-	if err := migrateInstancesCompositeKey(db); err != nil {
-		return err
+	if userVersion < 3 {
+		if err := migrateInstancesCompositeKey(db); err != nil {
+			return err
+		}
+	}
+	if userVersion < currentSchemaVersion {
+		if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, currentSchemaVersion)); err != nil {
+			return fmt.Errorf("store: set user_version: %w", err)
+		}
 	}
 	return nil
 }
@@ -218,7 +312,7 @@ func migrateUsersPiRoamSharing(db *sql.DB) error {
 	if hasCol {
 		return nil
 	}
-	if _, err := db.Exec(`ALTER TABLE users ADD COLUMN pi_roam_sharing_enabled INTEGER NOT NULL DEFAULT 1`); err != nil {
+	if _, err := db.Exec(`ALTER TABLE users ADD COLUMN pi_roam_sharing_enabled INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return fmt.Errorf("store: add users.pi_roam_sharing_enabled: %w", err)
 	}
 	return nil

@@ -73,6 +73,9 @@ export function validateCreateTenantInput(input) {
         tenantId,
         startNow: input.startNow,
     };
+    if (input.agentType) {
+        payload.agentType = normalizeAgentType(input.agentType);
+    }
     if (input.tokenQuotaRaw.trim() !== '') {
         const v = Number(input.tokenQuotaRaw);
         if (!Number.isFinite(v) || v < 0 || !Number.isInteger(v)) {

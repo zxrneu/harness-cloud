@@ -61,7 +61,7 @@ type existingProviderInfo struct {
 
 // ListLLMProviders returns all admin-configured LLM providers ordered by default first, then ID.
 func (s *Store) ListLLMProviders(ctx context.Context) ([]LLMProviderRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 SELECT provider_id, display_name, protocol, base_url, api_key, models_json, enabled, is_default, default_model_id, created_at, updated_at
 FROM llm_providers
 ORDER BY is_default DESC, provider_id ASC
@@ -83,7 +83,7 @@ ORDER BY is_default DESC, provider_id ASC
 
 // GetLLMProvider returns one admin-configured LLM provider by ID.
 func (s *Store) GetLLMProvider(ctx context.Context, providerID string) (LLMProviderRecord, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.reader().QueryRowContext(ctx, `
 SELECT provider_id, display_name, protocol, base_url, api_key, models_json, enabled, is_default, default_model_id, created_at, updated_at
 FROM llm_providers WHERE provider_id = ?
 `, providerID)
@@ -105,14 +105,18 @@ func (s *Store) UpsertLLMProvider(ctx context.Context, rec LLMProviderRecord) (L
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var existingBaseURL string
 	var existingKey string
 	var existingCreated string
-	err = tx.QueryRowContext(ctx, `SELECT api_key, created_at FROM llm_providers WHERE provider_id = ?`, rec.ProviderID).Scan(&existingKey, &existingCreated)
+	err = tx.QueryRowContext(ctx, `SELECT base_url, api_key, created_at FROM llm_providers WHERE provider_id = ?`, rec.ProviderID).Scan(&existingBaseURL, &existingKey, &existingCreated)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return LLMProviderRecord{}, err
 	}
 	apiKey := rec.APIKey
-	if apiKey == "" {
+	if apiKey == "" && existingKey != "" {
+		if !httputil.SameOriginURL(rec.BaseURL, existingBaseURL) {
+			return LLMProviderRecord{}, fmt.Errorf("%w: %s", ErrOriginChangeRequiresAPIKey, rec.ProviderID)
+		}
 		apiKey = existingKey
 	}
 	createdAt := existingCreated

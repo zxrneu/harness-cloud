@@ -5,6 +5,29 @@ export const AUTH_EXPIRED_EVENT = 'dsh-admin-auth-expired';
 
 export interface HttpError extends Error {
   status?: number;
+  code?: string;
+}
+
+export function parseErrorResponseText(raw: string, fallback: string): { code: string; message: string } {
+  const trimmed = raw.trim();
+  let code = '';
+  let msg = trimmed;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { code?: unknown; error?: unknown; message?: unknown };
+      if (typeof parsed.code === 'string' && parsed.code.trim()) {
+        code = parsed.code.trim();
+      }
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        msg = parsed.error.trim();
+      } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        msg = parsed.message.trim();
+      }
+    } catch {
+      // Keep raw trimmed text if response is not valid JSON.
+    }
+  }
+  return { code, message: msg || fallback };
 }
 
 let toastTimer: number | null = null;
@@ -47,21 +70,12 @@ export async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> 
     if (resp.status === 401) {
       notifyAuthExpired();
     }
-    let msg = trimmed;
-    if (trimmed.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown };
-        if (typeof parsed.error === 'string' && parsed.error.trim()) {
-          msg = parsed.error.trim();
-        } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
-          msg = parsed.message.trim();
-        }
-      } catch {
-        // Keep raw trimmed text if response is not valid JSON.
-      }
-    }
-    const err: HttpError = new Error(msg || `HTTP ${resp.status}`);
+    const parsed = parseErrorResponseText(trimmed, `HTTP ${resp.status}`);
+    const err: HttpError = new Error(parsed.message);
     err.status = resp.status;
+    if (parsed.code) {
+      err.code = parsed.code;
+    }
     throw err;
   }
   return trimmed ? (JSON.parse(trimmed) as T) : ({} as T);
@@ -171,13 +185,63 @@ export function initTheme(): void {
   });
 }
 
-export async function copyText(text: string): Promise<boolean> {
+function legacyCopyText(text: string): boolean {
+  if (typeof document === 'undefined' || !document.body) return false;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
   try {
-    await navigator.clipboard.writeText(text);
-    return true;
+    ok = Boolean(document.execCommand('copy'));
   } catch {
-    return false;
+    ok = false;
   }
+  ta.remove();
+  return ok;
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return legacyCopyText(text);
+    }
+  }
+  return legacyCopyText(text);
+}
+
+export function bindTablistKeyboardNavigation(): void {
+  document.addEventListener('keydown', (ev: KeyboardEvent) => {
+    if (!(ev.target instanceof HTMLElement)) return;
+    const tab = ev.target.closest<HTMLElement>('[role="tab"]');
+    if (!tab) return;
+    const tablist = tab.closest<HTMLElement>('[role="tablist"]');
+    if (!tablist) return;
+    const tabs = Array.from(tablist.querySelectorAll<HTMLElement>('[role="tab"]')).filter(
+      (el) => !el.hidden && !(el as HTMLButtonElement).disabled,
+    );
+    if (tabs.length < 2) return;
+    const idx = tabs.indexOf(tab);
+    if (idx < 0) return;
+
+    let nextIdx = -1;
+    if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+    else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (ev.key === 'Home') nextIdx = 0;
+    else if (ev.key === 'End') nextIdx = tabs.length - 1;
+    if (nextIdx < 0) return;
+
+    ev.preventDefault();
+    const nextTab = tabs[nextIdx];
+    nextTab.focus();
+    nextTab.click();
+  });
 }
 
 export function bindSecretToggleDelegation(): void {

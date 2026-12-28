@@ -2,6 +2,7 @@ package admin
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -95,7 +96,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 }
 
 func (h *Handler) handleAdminLoginPage(w http.ResponseWriter, r *http.Request) {
-	if _, _, err := h.auth.AuthenticateAdmin(r); err == nil {
+	if _, _, err := h.auth.AuthenticateAdminAndRenew(w, r); err == nil {
 		http.Redirect(w, r, "/admin", http.StatusFound)
 		return
 	}
@@ -103,11 +104,20 @@ func (h *Handler) handleAdminLoginPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAdminLoginSubmit(w http.ResponseWriter, r *http.Request) {
-	if auth.IsCrossSiteRequest(r) {
+	if h.auth.IsCrossSiteRequest(r) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
 	isJSON := strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json")
+	if ok, retryAfter := h.auth.AllowAdminLoginAttempt(r); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		if isJSON {
+			httputil.WriteAPIError(w, http.StatusTooManyRequests, httputil.ErrCodeRateLimited, "管理员登录尝试过于频繁，请稍后再试")
+			return
+		}
+		serveAdminLoginPage(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
+		return
+	}
 	var username, password string
 	if isJSON {
 		var body struct {
@@ -115,7 +125,7 @@ func (h *Handler) handleAdminLoginSubmit(w http.ResponseWriter, r *http.Request)
 			Password string `json:"password"`
 		}
 		if err := httputil.DecodeJSON(w, r, 16<<10, &body); err != nil {
-			http.Error(w, "invalid json", http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json")
 			return
 		}
 		username, password = body.Username, body.Password
@@ -130,14 +140,18 @@ func (h *Handler) handleAdminLoginSubmit(w http.ResponseWriter, r *http.Request)
 	}
 	if !h.auth.VerifyAdminCredentials(username, password) {
 		if isJSON {
-			http.Error(w, "invalid admin username or password", http.StatusUnauthorized)
+			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid admin username or password")
 			return
 		}
 		serveAdminLoginPage(w, http.StatusUnauthorized, "管理员账号或密码错误")
 		return
 	}
-	tok, exp, err := h.auth.IssueAdminToken(strings.TrimSpace(username))
+	tok, exp, err := h.auth.CreateAdminSession(r.Context(), strings.TrimSpace(username), r.UserAgent(), h.auth.ClientIP(r))
 	if err != nil {
+		if isJSON {
+			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, "failed to issue admin session")
+			return
+		}
 		http.Error(w, "failed to issue admin session", http.StatusInternalServerError)
 		return
 	}
@@ -150,16 +164,21 @@ func (h *Handler) handleAdminLoginSubmit(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost && auth.IsCrossSiteRequest(r) {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		serveAdminLogoutConfirmPage(w)
+		return
+	}
+	if h.auth.IsCrossSiteRequest(r) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
+	h.auth.RevokeAdminSession(r.Context(), r)
 	h.auth.ClearAdminCookie(w)
 	http.Redirect(w, r, "/admin/login", http.StatusFound)
 }
 
 func (h *Handler) handleAdminPage(w http.ResponseWriter, r *http.Request) {
-	principal, _, err := h.auth.AuthenticateAdmin(r)
+	principal, _, err := h.auth.AuthenticateAdminAndRenew(w, r)
 	if err != nil {
 		http.Redirect(w, r, "/admin/login", http.StatusFound)
 		return

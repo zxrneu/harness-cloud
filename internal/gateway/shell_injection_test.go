@@ -406,8 +406,8 @@ func TestServeWakingPageEmbeddedHTML(t *testing.T) {
 		"正在唤醒",
 		"正在唤醒你的 DeepSeek Harness 工作区",
 		"<code>alice</code>",
-		"var tenant = 'alice';",
-		"var target = '/u/alice/';",
+		`var tenant = "alice";`,
+		`var target = "/u/alice/";`,
 		"min(480px, 100%)",
 		"border-radius: 50%",
 	} {

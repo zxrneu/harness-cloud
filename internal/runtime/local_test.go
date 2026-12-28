@@ -19,8 +19,15 @@ func TestFilteredHostEnvStripsControlPlaneSecrets(t *testing.T) {
 		"DSH_CLOUD_AUTH_SECRET=super-secret",
 		"DSH_CLOUD_ADMIN_PASSWORD=admin-pw",
 		"DSH_CLOUD_ADMIN_TOKEN=admin-tok",
+		"HARNESS_CLOUD_AUTH_SECRET=hc-super-secret",
+		"HARNESS_CLOUD_ADMIN_PASSWORD=hc-admin-pw",
+		"HARNESS_CLOUD_ADMIN_TOKEN=hc-admin-tok",
+		"HARNESS_CLOUD_CUBE_API_KEY=hc-cube-key",
 		"DEEPSEEK_API_KEY=sk-master-secret",
 		"DEEPSEEK_BASE_URL=https://api.deepseek.com",
+		"OPENAI_API_KEY=sk-openai-secret",
+		"ANTHROPIC_API_KEY=sk-ant-secret",
+		"GEMINI_API_KEY=AIza-gemini-secret",
 	}
 	got := filteredHostEnv(input)
 	joined := strings.Join(got, "\n")
@@ -28,8 +35,15 @@ func TestFilteredHostEnvStripsControlPlaneSecrets(t *testing.T) {
 		"DSH_CLOUD_AUTH_SECRET",
 		"DSH_CLOUD_ADMIN_PASSWORD",
 		"DSH_CLOUD_ADMIN_TOKEN",
+		"HARNESS_CLOUD_AUTH_SECRET",
+		"HARNESS_CLOUD_ADMIN_PASSWORD",
+		"HARNESS_CLOUD_ADMIN_TOKEN",
+		"HARNESS_CLOUD_CUBE_API_KEY",
 		"DEEPSEEK_API_KEY",
 		"DEEPSEEK_BASE_URL",
+		"OPENAI_API_KEY",
+		"ANTHROPIC_API_KEY",
+		"GEMINI_API_KEY",
 		"HOME=",
 		"DSH_HOME=",
 	} {

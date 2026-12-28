@@ -26,7 +26,7 @@ if [[ -d "${CLOUD_GUEST_SRC}" ]]; then
   fi
 fi
 
-BIND_HOST="${DSH_CLOUD_BIND_HOST:-$(hostname -i 2>/dev/null | awk '{print $1}')}"
+BIND_HOST="${DSH_CLOUD_BIND_HOST:-$(hostname -i 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}')}"
 if [[ -z "${BIND_HOST}" || "${BIND_HOST}" == "0.0.0.0" || "${BIND_HOST}" == "::" || "${BIND_HOST}" == "127.0.0.1" ]]; then
   if command -v ip >/dev/null 2>&1; then
     GLOBAL_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk 'NR==1 {split($4, a, "/"); print a[1]}')"

@@ -85,10 +85,10 @@
 
   <script>
     (function () {
-      var tenant = '{{TENANT_ID}}';
-      var agent = '{{AGENT_TYPE}}';
+      var tenant = {{TENANT_ID_JSON}};
+      var agent = {{AGENT_TYPE_JSON}};
       var agentQuery = agent ? ('?agent=' + encodeURIComponent(agent)) : '';
-      var target = '{{TARGET_URL}}';
+      var target = {{TARGET_URL_JSON}};
       var statusEl = document.getElementById('status');
       var elapsedEl = document.getElementById('elapsed');
       var errorEl = document.getElementById('error');
@@ -157,7 +157,20 @@
         statusEl.textContent = '状态：starting';
         fetch('/cloud-api/v1/me/start' + agentQuery, { method: 'POST', credentials: 'same-origin' })
           .then(function (r) {
-            if (!r.ok) return r.text().then(function (t) { showError((t || '').trim()); });
+            if (!r.ok) {
+              return r.text().then(function (t) {
+                var msg = (t || '').trim();
+                if (msg.charAt(0) === '{') {
+                  try {
+                    var parsed = JSON.parse(msg);
+                    if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+                      msg = parsed.error.trim();
+                    }
+                  } catch (_) {}
+                }
+                showError(msg);
+              });
+            }
             retryBtn.disabled = false;
             poll();
           })

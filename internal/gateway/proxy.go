@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httputil"
@@ -345,6 +347,11 @@ func (p *Proxy) proxyWebSocket(
 	}
 	defer clientConn.Close()
 
+	prefix := "/"
+	if agentType == store.AgentDSH {
+		prefix = "/u/" + tenantID + "/"
+	}
+
 	outReq := r.Clone(r.Context())
 	outReq.URL.Path = strippedPath
 	outReq.URL.RawPath = ""
@@ -377,12 +384,52 @@ func (p *Proxy) proxyWebSocket(
 		}
 	}
 
+	// Bound the WebSocket upgrade handshake so a stalled upstream cannot leak handler goroutines.
+	_ = upstreamConn.SetDeadline(time.Now().Add(15 * time.Second))
 	if err := outReq.Write(upstreamConn); err != nil {
+		return
+	}
+
+	upReader := bufio.NewReader(upstreamConn)
+	resp, err := http.ReadResponse(upReader, outReq)
+	if err != nil {
+		return
+	}
+	_ = upstreamConn.SetDeadline(time.Time{})
+
+	// Enforce identical Set-Cookie isolation on WebSocket 101 handshakes as HTTP responses.
+	rewriteSetCookies(resp.Header, prefix, p.isPublicHTTPS)
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		defer resp.Body.Close()
+		_ = resp.Write(clientConn)
+		return
+	}
+	if _, err := fmt.Fprintf(clientConn, "HTTP/%d.%d %s\r\n", resp.ProtoMajor, resp.ProtoMinor, resp.Status); err != nil {
+		return
+	}
+	if err := resp.Header.Write(clientConn); err != nil {
+		return
+	}
+	if _, err := io.WriteString(clientConn, "\r\n"); err != nil {
 		return
 	}
 
 	clientTracker := newWSFrameActivityTracker(false)
 	upstreamTracker := newWSFrameActivityTracker(true)
+
+	// Flush any server WebSocket frames already buffered behind the 101 response headers.
+	if upReader.Buffered() > 0 {
+		buffered := make([]byte, upReader.Buffered())
+		if _, err := io.ReadFull(upReader, buffered); err != nil {
+			return
+		}
+		if upstreamTracker.feed(buffered) {
+			p.manager.TouchTrafficForAgent(tenantID, agentType)
+		}
+		if _, err := clientConn.Write(buffered); err != nil {
+			return
+		}
+	}
 
 	// Flush any buffered bytes from the client before bidirectional streaming.
 	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
@@ -397,6 +444,18 @@ func (p *Proxy) proxyWebSocket(
 			return
 		}
 	}
+
+	// Close both sockets promptly if the server context cancels during graceful shutdown.
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-r.Context().Done():
+			_ = clientConn.Close()
+			_ = upstreamConn.Close()
+		case <-stopWatch:
+		}
+	}()
 
 	done := make(chan struct{}, 2)
 	go func() {
@@ -610,6 +669,10 @@ func prepareUpstreamHeaders(h http.Header, gatewaySecret string, preserveAuth bo
 			h.Del(k)
 		}
 	}
+	h.Del("X-Forwarded-For")
+	h.Del("X-Forwarded-Host")
+	h.Del("X-Forwarded-Proto")
+	h.Del("X-Real-IP")
 	if !preserveAuth {
 		h.Del("Authorization")
 	}
@@ -646,7 +709,7 @@ func stripCloudCookies(h http.Header) {
 // rewriteLocationHeader scopes root-relative upstream redirects inside /u/<tenant>/.
 func rewriteLocationHeader(h http.Header, tenantPrefix string) {
 	loc := strings.TrimSpace(h.Get("Location"))
-	if loc == "" || !strings.HasPrefix(loc, "/") || strings.HasPrefix(loc, "//") {
+	if loc == "" || !strings.HasPrefix(loc, "/") || strings.HasPrefix(loc, "//") || strings.ContainsAny(loc, "\\\r\n\x00") {
 		return
 	}
 	trimmedPrefix := strings.TrimRight(tenantPrefix, "/")
@@ -657,7 +720,7 @@ func rewriteLocationHeader(h http.Header, tenantPrefix string) {
 }
 
 // rewriteSetCookies drops platform session/workspace cookies, strips Domain attributes (preventing subdomain
-// cookie tossing), scopes Path to tenantPrefix, and enforces Secure on HTTPS.
+// cookie tossing, including RFC 6265 whitespace around '='), scopes Path to tenantPrefix, and enforces Secure on HTTPS.
 func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
 	raw := h.Values("Set-Cookie")
 	if len(raw) == 0 {
@@ -680,18 +743,19 @@ func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
 		hasSecure := false
 		for i := 1; i < len(parts); i++ {
 			trimmed := strings.TrimSpace(parts[i])
-			lower := strings.ToLower(trimmed)
-			if strings.HasPrefix(lower, "domain=") {
+			attrName, _, hasEq := strings.Cut(trimmed, "=")
+			attrName = strings.ToLower(strings.TrimSpace(attrName))
+			if hasEq && attrName == "domain" {
 				continue
 			}
-			if strings.HasPrefix(lower, "path=") {
+			if hasEq && attrName == "path" {
 				if !hasPath {
 					filtered = append(filtered, " Path="+tenantPrefix)
 					hasPath = true
 				}
 				continue
 			}
-			if lower == "secure" {
+			if !hasEq && attrName == "secure" {
 				hasSecure = true
 			}
 			filtered = append(filtered, parts[i])

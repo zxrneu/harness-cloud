@@ -55,10 +55,16 @@ export async function inspectCloudGuestStatus(ctx) {
     }
     let nextScheduledAt = null;
     if (schedule !== undefined) {
-        const result = await schedule.list({ active: true, limit: 1 });
-        const earliest = result.items[0];
-        if (earliest !== undefined && earliest.status === 'active') {
-            nextScheduledAt = earliest.scheduledAt;
+        try {
+            const result = await schedule.list({ active: true, limit: 1 });
+            const earliest = result.items[0];
+            if (earliest !== undefined && earliest.status === 'active') {
+                nextScheduledAt = earliest.scheduledAt;
+            }
+        }
+        catch {
+            // Degrade gracefully on transient schedule lookup errors instead of failing readiness probes.
+            nextScheduledAt = null;
         }
     }
     const activeTasks = runningAgents > 0 || queuedAgents > 0 || activeJobs > 0 || runningTerminals > 0;

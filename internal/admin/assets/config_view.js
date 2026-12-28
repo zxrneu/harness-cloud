@@ -145,7 +145,7 @@ export function initConfigView(deps) {
             const statusText = formatSecretStatusText(d.dynamic, draft.secretAction);
             controlHTML =
                 `<div class="secret-control">` +
-                    `<input type="password" id="cfg-secret-input" data-cfg-secret="masterDeepSeekApiKey" autocomplete="new-password" placeholder="${esc(statusText)}" value="${esc(draft.secretDraft)}" />` +
+                    `<input type="password" id="cfg-secret-input" data-cfg-secret="masterDeepSeekApiKey" autocomplete="new-password" aria-label="${esc(field.label)}" placeholder="${esc(statusText)}" value="${esc(draft.secretDraft)}" />` +
                     `<button type="button" class="icon-btn" data-toggle-secret="cfg-secret-input" aria-pressed="false" aria-label="显示密钥">` +
                     `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>` +
                     `</button>` +
@@ -157,7 +157,7 @@ export function initConfigView(deps) {
             const inputType = field.type === 'url_optional' || field.type === 'url_required' ? 'url' : 'text';
             const required = field.type === 'text_required' || field.type === 'url_required' || field.type === 'hostname';
             controlHTML =
-                `<div class="text-control"><input type="${inputType}" data-cfg-text="${field.key}" value="${esc(val ?? '')}" placeholder="${esc(field.placeholder ?? '')}" autocorrect="off" autocapitalize="none" spellcheck="false"${required ? ' required' : ''} /></div>`;
+                `<div class="text-control"><input type="${inputType}" data-cfg-text="${field.key}" aria-label="${esc(field.label)}" value="${esc(val ?? '')}" placeholder="${esc(field.placeholder ?? '')}" autocorrect="off" autocapitalize="none" spellcheck="false"${required ? ' required' : ''} /></div>`;
         }
         const extraNote = isDriverIgnoredField(field.key, d.static.driver)
             ? `<span class="chip chip-muted">${esc(d.static.driver)} 忽略</span>`
@@ -425,9 +425,6 @@ export function initConfigView(deps) {
                 delete draft.pendingResets[durKey];
                 draft.draftValues[durKey] = formatted || `${numEl.value}${unitEl.value}`;
                 fieldErrors[durKey] = '';
-                const ro = form.querySelector(`[data-readout="${durKey}"]`);
-                if (ro)
-                    ro.textContent = `Go 时长值：${formatted || '无效'}`;
                 refreshSingleCardState(durKey);
                 return;
             }
@@ -437,9 +434,6 @@ export function initConfigView(deps) {
                 delete draft.pendingResets[cpuKey];
                 draft.draftValues[cpuKey] = milli;
                 fieldErrors[cpuKey] = '';
-                const roCpu = form.querySelector(`[data-readout="${cpuKey}"]`);
-                if (roCpu)
-                    roCpu.textContent = `= ${milli} mCPU`;
                 refreshSingleCardState(cpuKey);
                 return;
             }
@@ -454,9 +448,6 @@ export function initConfigView(deps) {
                 delete draft.pendingResets[bytesKey];
                 draft.draftValues[bytesKey] = bytes;
                 fieldErrors[bytesKey] = '';
-                const roB = form.querySelector(`[data-readout="${bytesKey}"]`);
-                if (roB)
-                    roB.textContent = `= ${bytes >= 0 ? bytes.toLocaleString('en-US') : '无效'} bytes`;
                 if (bytesKey === 'defaultMemoryBytes') {
                     const roPct = form.querySelector('[data-readout="nodeMaxOldSpacePercent"]');
                     if (roPct) {
@@ -486,11 +477,6 @@ export function initConfigView(deps) {
                 delete draft.pendingResets[tokKey];
                 draft.draftValues[tokKey] = tok;
                 fieldErrors[tokKey] = '';
-                const roT = form.querySelector(`[data-readout="${tokKey}"]`);
-                if (roT) {
-                    roT.textContent =
-                        tok === 0 ? '当前：不限制 Token 消耗' : tok > 0 ? `上限：${tok.toLocaleString('en-US')} tokens` : '无效数值';
-                }
                 refreshSingleCardState(tokKey);
                 return;
             }
@@ -615,6 +601,13 @@ export function initConfigView(deps) {
         });
     }
     function bindConfigToolbarEvents() {
+        const totalCount = CONFIG_FIELDS.length;
+        const allCountEl = document.getElementById('cfg-all-count');
+        if (allCountEl) {
+            allCountEl.textContent = String(totalCount);
+        }
+        const searchEl = byId('cfg-search');
+        searchEl.placeholder = `搜索全部 ${totalCount} 项配置…`;
         document.querySelectorAll('#view-config .pill-btn').forEach((btn) => {
             btn.addEventListener('click', () => {
                 activeCategory = (btn.dataset.cat ?? 'all');
@@ -626,7 +619,7 @@ export function initConfigView(deps) {
                 renderConfigGrid();
             });
         });
-        byId('cfg-search').addEventListener('input', (ev) => {
+        searchEl.addEventListener('input', (ev) => {
             if (ev.target instanceof HTMLInputElement) {
                 searchQuery = ev.target.value;
                 renderConfigGrid();

@@ -5,9 +5,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,12 +19,15 @@ import (
 // DefaultLLMProxyContainerHost is the default hostname containers use to reach the host LLM proxy.
 const DefaultLLMProxyContainerHost = "host.containers.internal"
 
-// Config holds validated runtime configuration for one dsh-cloud node.
+// Config holds validated runtime configuration for one harness-cloud node.
 type Config struct {
 	ListenAddr             string
 	LLMProxyListenAddr     string
 	LLMProxyContainerHost  string
+	LLMProxyAllowAllPaths  bool
 	PublicBaseURL          string
+	TrustedProxies         []string // optional CIDR/IP list of trusted reverse proxies for ClientIP resolution
+	LogLevel               string   // "debug", "info", "warn", or "error"
 	DataDir                string
 	NodeID                 string
 	Driver                 string // "podman", "firecracker", "local", or "cubesandbox"
@@ -31,9 +37,9 @@ type Config struct {
 	PiRoamSharingEnabled   bool
 	PiContainerImage       string
 	DefaultWorkspace       string // "dsh", "pi-web", or "pi-roam"
-	HostDataDir            string // optional host path mapped to DataDir when dsh-cloud runs inside a container
+	HostDataDir            string // optional host path mapped to DataDir when harness-cloud runs inside a container
 	ContainerNetwork       string // optional shared container network for sibling containers (skips loopback -p)
-	CloudRoot              string // standalone dsh-cloud root containing images/ and guest-plugin/
+	CloudRoot              string // standalone harness-cloud root containing images/ and guest-plugin/
 	DevRepoMount           string // optional read-only host deepseek-harness repo root for fast local dev
 	AuthSigningSecret      string
 	AdminUsername          string
@@ -41,6 +47,7 @@ type Config struct {
 	AdminToken             string
 	OIDCIssuer             string
 	OIDCJWKSURL            string
+	OIDCAudience           string
 	AllowSelfRegistration  bool
 	WorkspaceShellEnabled  bool
 	AllowUserLogs          bool
@@ -74,23 +81,36 @@ type Config struct {
 	CubeSandboxDomain      string
 	CubeSandboxCACertPath  string
 	CubeSandboxTimeout     time.Duration
+
+	// envParseErrors collects any malformed HARNESS_CLOUD_* / DSH_CLOUD_* environment variables
+	// seen during Default() so Validate() fails fast instead of silently falling back.
+	envParseErrors []string
 }
 
 // Default returns safe local-development defaults overridden by HARNESS_CLOUD_* (or legacy DSH_CLOUD_*) environment variables.
 func Default() Config {
 	defaultDataDir := resolveDefaultDataDir()
+	var parseErrs []string
+	recordErr := func(errMsg string) {
+		if errMsg != "" {
+			parseErrs = append(parseErrs, errMsg)
+		}
+	}
 	return Config{
 		ListenAddr:             cloudEnvOr("LISTEN", "127.0.0.1:8090"),
 		LLMProxyListenAddr:     cloudEnvOr("LLM_PROXY_LISTEN", "127.0.0.1:18091"),
 		LLMProxyContainerHost:  cloudEnvOr("LLM_PROXY_CONTAINER_HOST", DefaultLLMProxyContainerHost),
+		LLMProxyAllowAllPaths:  cloudEnvBool("LLM_PROXY_ALLOW_ALL_PATHS", false, recordErr),
 		PublicBaseURL:          cloudEnvOr("PUBLIC_URL", "http://127.0.0.1:8090"),
+		TrustedProxies:         parseCSVEnv(cloudEnv("TRUSTED_PROXIES")),
+		LogLevel:               cloudEnvOr("LOG_LEVEL", "info"),
 		DataDir:                cloudEnvOr("DATA_DIR", defaultDataDir),
 		NodeID:                 cloudEnvOr("NODE_ID", "node-local-1"),
 		Driver:                 cloudEnvOr("DRIVER", "podman"),
 		PodmanBinary:           cloudEnvOr("PODMAN_BIN", "podman"),
 		ContainerImage:         cloudEnvOr("IMAGE", "localhost/harness-cloud-dsh:latest"),
-		PiEnabled:              cloudEnvBool("PI_ENABLED", true),
-		PiRoamSharingEnabled:   cloudEnvBool("PI_ROAM_SHARING_ENABLED", true),
+		PiEnabled:              cloudEnvBool("PI_ENABLED", true, recordErr),
+		PiRoamSharingEnabled:   cloudEnvBool("PI_ROAM_SHARING_ENABLED", false, recordErr),
 		PiContainerImage:       cloudEnvOr("PI_IMAGE", "localhost/harness-cloud-pi:latest"),
 		DefaultWorkspace:       cloudEnvOr("DEFAULT_WORKSPACE", "dsh"),
 		HostDataDir:            strings.TrimSpace(cloudEnv("HOST_DATA_DIR")),
@@ -103,39 +123,41 @@ func Default() Config {
 		AdminToken:             strings.TrimSpace(cloudEnv("ADMIN_TOKEN")),
 		OIDCIssuer:             cloudEnv("OIDC_ISSUER"),
 		OIDCJWKSURL:            cloudEnv("OIDC_JWKS_URL"),
-		AllowSelfRegistration:  cloudEnvBool("ALLOW_SELF_REGISTRATION", true),
-		WorkspaceShellEnabled:  cloudEnvBool("WORKSPACE_SHELL_ENABLED", true),
-		AllowUserLogs:          cloudEnvBool("ALLOW_USER_LOGS", true),
-		SessionTTL:             cloudEnvDuration("SESSION_TTL", 24*time.Hour),
-		RememberSessionTTL:     cloudEnvDuration("REMEMBER_SESSION_TTL", 168*time.Hour),
+		OIDCAudience:           strings.TrimSpace(cloudEnv("OIDC_AUDIENCE")),
+		AllowSelfRegistration:  cloudEnvBool("ALLOW_SELF_REGISTRATION", true, recordErr),
+		WorkspaceShellEnabled:  cloudEnvBool("WORKSPACE_SHELL_ENABLED", true, recordErr),
+		AllowUserLogs:          cloudEnvBool("ALLOW_USER_LOGS", true, recordErr),
+		SessionTTL:             cloudEnvDuration("SESSION_TTL", 24*time.Hour, recordErr),
+		RememberSessionTTL:     cloudEnvDuration("REMEMBER_SESSION_TTL", 168*time.Hour, recordErr),
 		UpstreamLLMBaseURL:     cloudEnvOr("UPSTREAM_LLM_URL", "https://api.deepseek.com"),
 		MasterDeepSeekAPIKey:   os.Getenv("DEEPSEEK_API_KEY"),
 		OutboundHTTPProxy:      cloudEnv("OUTBOUND_HTTP_PROXY"),
-		IdleTimeout:            cloudEnvDuration("IDLE_TIMEOUT", 10*time.Minute),
-		IdleCheckInterval:      cloudEnvDuration("IDLE_CHECK_INTERVAL", 15*time.Second),
-		ScheduleWakeLead:       cloudEnvDuration("SCHEDULE_WAKE_LEAD", 15*time.Second),
-		ScheduleMinAwake:       cloudEnvDuration("SCHEDULE_MIN_AWAKE", 2*time.Minute),
-		BootTimeout:            cloudEnvDuration("BOOT_TIMEOUT", 45*time.Second),
-		WakeHoldTimeout:        cloudEnvDuration("WAKE_HOLD_TIMEOUT", 25*time.Second),
-		StopGracePeriod:        cloudEnvDuration("STOP_GRACE", 10*time.Second),
-		DefaultCPUMilli:        cloudEnvInt("CPU_MILLI", 2000),
-		DefaultMemoryBytes:     cloudEnvInt64("MEMORY_BYTES", 2*1024*1024*1024),
-		NodeMaxOldSpacePercent: cloudEnvInt("NODE_MAX_OLD_SPACE_PERCENT", 50),
-		DefaultDiskQuotaBytes:  cloudEnvInt64("DISK_QUOTA_BYTES", 20*1024*1024*1024),
-		DefaultLLMTokenQuota:   cloudEnvInt64("LLM_TOKEN_QUOTA", 0), // 0 = unlimited unless configured
-		MaxRunningInstances:    cloudEnvInt("MAX_RUNNING_INSTANCES", 0),
-		MaxImportArchiveBytes:  cloudEnvInt64("MAX_IMPORT_BYTES", 512*1024*1024),
+		IdleTimeout:            cloudEnvDuration("IDLE_TIMEOUT", 10*time.Minute, recordErr),
+		IdleCheckInterval:      cloudEnvDuration("IDLE_CHECK_INTERVAL", 15*time.Second, recordErr),
+		ScheduleWakeLead:       cloudEnvDuration("SCHEDULE_WAKE_LEAD", 15*time.Second, recordErr),
+		ScheduleMinAwake:       cloudEnvDuration("SCHEDULE_MIN_AWAKE", 2*time.Minute, recordErr),
+		BootTimeout:            cloudEnvDuration("BOOT_TIMEOUT", 45*time.Second, recordErr),
+		WakeHoldTimeout:        cloudEnvDuration("WAKE_HOLD_TIMEOUT", 25*time.Second, recordErr),
+		StopGracePeriod:        cloudEnvDuration("STOP_GRACE", 10*time.Second, recordErr),
+		DefaultCPUMilli:        cloudEnvInt("CPU_MILLI", 2000, recordErr),
+		DefaultMemoryBytes:     cloudEnvInt64("MEMORY_BYTES", 2*1024*1024*1024, recordErr),
+		NodeMaxOldSpacePercent: cloudEnvInt("NODE_MAX_OLD_SPACE_PERCENT", 50, recordErr),
+		DefaultDiskQuotaBytes:  cloudEnvInt64("DISK_QUOTA_BYTES", 20*1024*1024*1024, recordErr),
+		DefaultLLMTokenQuota:   cloudEnvInt64("LLM_TOKEN_QUOTA", 0, recordErr), // 0 = unlimited unless configured
+		MaxRunningInstances:    cloudEnvInt("MAX_RUNNING_INSTANCES", 0, recordErr),
+		MaxImportArchiveBytes:  cloudEnvInt64("MAX_IMPORT_BYTES", 512*1024*1024, recordErr),
 		FirecrackerKernelPath:  cloudEnv("FC_KERNEL"),
 		FirecrackerRootfsPath:  cloudEnv("FC_ROOTFS"),
 		FirecrackerJailerPath:  cloudEnv("FC_JAILER"),
-		FirecrackerEnableSnap:  cloudEnvBool("FC_SNAPSHOT", false),
+		FirecrackerEnableSnap:  cloudEnvBool("FC_SNAPSHOT", false, recordErr),
 		CubeSandboxAPIURL:      strings.TrimSpace(cloudEnv("CUBE_API_URL")),
 		CubeSandboxProxyURL:    strings.TrimSpace(cloudEnv("CUBE_PROXY_URL")),
 		CubeSandboxAPIKey:      cloudEnvOr("CUBE_API_KEY", "e2b_000000"),
 		CubeSandboxTemplateID:  strings.TrimSpace(cloudEnv("CUBE_TEMPLATE_ID")),
 		CubeSandboxDomain:      cloudEnvOr("CUBE_DOMAIN", "cube.app"),
 		CubeSandboxCACertPath:  strings.TrimSpace(cloudEnv("CUBE_CA_CERT")),
-		CubeSandboxTimeout:     cloudEnvDuration("CUBE_TIMEOUT", 30*time.Minute),
+		CubeSandboxTimeout:     cloudEnvDuration("CUBE_TIMEOUT", 30*time.Minute, recordErr),
+		envParseErrors:         parseErrs,
 	}
 }
 
@@ -156,8 +178,20 @@ func resolveDefaultDataDir() string {
 
 // Validate checks configuration invariants and normalizes URLs and secrets.
 func (c *Config) Validate() error {
+	if len(c.envParseErrors) > 0 {
+		return fmt.Errorf("config: invalid environment variable(s): %s", strings.Join(c.envParseErrors, "; "))
+	}
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		return errors.New("config: ListenAddr is required")
+	}
+	if strings.TrimSpace(c.LLMProxyListenAddr) != "" {
+		if _, _, err := net.SplitHostPort(strings.TrimSpace(c.LLMProxyListenAddr)); err != nil {
+			return fmt.Errorf("config: invalid LLMProxyListenAddr %q: %w", c.LLMProxyListenAddr, err)
+		}
+	}
+	c.LLMProxyContainerHost = strings.TrimSpace(c.LLMProxyContainerHost)
+	if c.LLMProxyContainerHost != "" && (strings.HasPrefix(c.LLMProxyContainerHost, "-") || strings.ContainsAny(c.LLMProxyContainerHost, " \t\r\n/:")) {
+		return fmt.Errorf("config: invalid LLMProxyContainerHost %q", c.LLMProxyContainerHost)
 	}
 	if strings.TrimSpace(c.DataDir) == "" {
 		return errors.New("config: DataDir is required")
@@ -183,14 +217,48 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	parsedPublic, err := url.Parse(strings.TrimRight(c.PublicBaseURL, "/"))
+	rawPublic := strings.TrimSpace(c.PublicBaseURL)
+	parsedPublic, err := url.Parse(strings.TrimRight(rawPublic, "/"))
 	if err != nil || (parsedPublic.Scheme != "http" && parsedPublic.Scheme != "https") || parsedPublic.Host == "" {
 		return fmt.Errorf("config: invalid PublicBaseURL %q", c.PublicBaseURL)
 	}
+	if parsedPublic.User != nil || (parsedPublic.Path != "" && parsedPublic.Path != "/") || parsedPublic.RawQuery != "" || parsedPublic.Fragment != "" {
+		return fmt.Errorf("config: PublicBaseURL %q must not contain userinfo, path, query, or fragment", c.PublicBaseURL)
+	}
 	c.PublicBaseURL = parsedPublic.Scheme + "://" + parsedPublic.Host
+
+	if len(c.TrustedProxies) > 0 {
+		normalized := make([]string, 0, len(c.TrustedProxies))
+		for _, raw := range c.TrustedProxies {
+			entry := strings.TrimSpace(raw)
+			if entry == "" {
+				continue
+			}
+			prefix, err := ParseTrustedProxyPrefix(entry)
+			if err != nil {
+				return fmt.Errorf("config: invalid TrustedProxies entry %q: %w", entry, err)
+			}
+			normalized = append(normalized, prefix.String())
+		}
+		c.TrustedProxies = normalized
+	}
+
+	c.LogLevel = strings.ToLower(strings.TrimSpace(c.LogLevel))
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	switch c.LogLevel {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("config: unsupported LogLevel %q (expected debug, info, warn, or error)", c.LogLevel)
+	}
 
 	if c.Driver != "podman" && c.Driver != "firecracker" && c.Driver != "local" && c.Driver != "cubesandbox" {
 		return fmt.Errorf("config: unsupported driver %q (expected podman, firecracker, local, or cubesandbox)", c.Driver)
+	}
+	c.ContainerImage = strings.TrimSpace(c.ContainerImage)
+	if c.ContainerImage != "" && (strings.HasPrefix(c.ContainerImage, "-") || strings.ContainsAny(c.ContainerImage, " \t\r\n")) {
+		return fmt.Errorf("config: invalid ContainerImage %q", c.ContainerImage)
 	}
 	c.PiContainerImage = strings.TrimSpace(c.PiContainerImage)
 	if c.PiContainerImage != "" && (strings.HasPrefix(c.PiContainerImage, "-") || strings.ContainsAny(c.PiContainerImage, " \t\r\n")) {
@@ -203,15 +271,56 @@ func (c *Config) Validate() error {
 	if c.DefaultWorkspace != "dsh" && c.DefaultWorkspace != "pi-web" && c.DefaultWorkspace != "pi-roam" {
 		return fmt.Errorf("config: unsupported DefaultWorkspace %q (expected dsh, pi-web, or pi-roam)", c.DefaultWorkspace)
 	}
-	if !c.PiEnabled && c.DefaultWorkspace != "dsh" {
-		return fmt.Errorf("config: DefaultWorkspace %q requires PiEnabled=true", c.DefaultWorkspace)
+	if c.DefaultWorkspace != "dsh" {
+		if !c.PiEnabled {
+			return fmt.Errorf("config: DefaultWorkspace %q requires PiEnabled=true", c.DefaultWorkspace)
+		}
+		if c.Driver != "podman" {
+			return fmt.Errorf("config: DefaultWorkspace %q requires Driver=podman (current driver=%q)", c.DefaultWorkspace, c.Driver)
+		}
 	}
-	if c.MaxRunningInstances < 0 {
-		return errors.New("config: MaxRunningInstances must be >= 0")
+
+	c.OutboundHTTPProxy = strings.TrimSpace(c.OutboundHTTPProxy)
+	if c.OutboundHTTPProxy != "" {
+		u, err := url.Parse(c.OutboundHTTPProxy)
+		if err != nil || u.Hostname() == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
+			return fmt.Errorf("config: invalid OutboundHTTPProxy %q", c.OutboundHTTPProxy)
+		}
+	}
+
+	c.OIDCIssuer = strings.TrimSpace(c.OIDCIssuer)
+	if strings.ContainsAny(c.OIDCIssuer, " \t\r\n") {
+		return fmt.Errorf("config: invalid OIDCIssuer %q (must not contain whitespace)", c.OIDCIssuer)
+	}
+	c.OIDCAudience = strings.TrimSpace(c.OIDCAudience)
+	if strings.ContainsAny(c.OIDCAudience, " \t\r\n") {
+		return fmt.Errorf("config: invalid OIDCAudience %q (must not contain whitespace)", c.OIDCAudience)
+	}
+	c.OIDCJWKSURL = strings.TrimSpace(c.OIDCJWKSURL)
+	if c.OIDCJWKSURL != "" {
+		u, err := url.Parse(c.OIDCJWKSURL)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("config: invalid OIDCJWKSURL %q", c.OIDCJWKSURL)
+		}
+	}
+
+	c.UpstreamLLMBaseURL = strings.TrimRight(strings.TrimSpace(c.UpstreamLLMBaseURL), "/")
+	if c.UpstreamLLMBaseURL != "" {
+		u, err := url.Parse(c.UpstreamLLMBaseURL)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("config: invalid UpstreamLLMBaseURL %q", c.UpstreamLLMBaseURL)
+		}
+	}
+
+	if c.MaxRunningInstances < 0 || c.MaxRunningInstances > 10000 {
+		return errors.New("config: MaxRunningInstances must be between 0 and 10000")
 	}
 	c.CubeSandboxAPIURL = strings.TrimRight(strings.TrimSpace(c.CubeSandboxAPIURL), "/")
 	c.CubeSandboxProxyURL = strings.TrimRight(strings.TrimSpace(c.CubeSandboxProxyURL), "/")
 	c.CubeSandboxTemplateID = strings.TrimSpace(c.CubeSandboxTemplateID)
+	if strings.HasPrefix(c.CubeSandboxTemplateID, "-") || strings.ContainsAny(c.CubeSandboxTemplateID, " \t\r\n") {
+		return fmt.Errorf("config: invalid CubeSandboxTemplateID %q", c.CubeSandboxTemplateID)
+	}
 	c.CubeSandboxDomain = strings.TrimSpace(c.CubeSandboxDomain)
 	if c.CubeSandboxDomain == "" {
 		c.CubeSandboxDomain = "cube.app"
@@ -237,8 +346,23 @@ func (c *Config) Validate() error {
 	if c.IdleTimeout <= 0 {
 		return errors.New("config: IdleTimeout must be positive")
 	}
+	if c.IdleCheckInterval <= 0 {
+		return errors.New("config: IdleCheckInterval must be positive")
+	}
+	if c.ScheduleWakeLead <= 0 {
+		return errors.New("config: ScheduleWakeLead must be positive")
+	}
+	if c.ScheduleMinAwake <= 0 {
+		return errors.New("config: ScheduleMinAwake must be positive")
+	}
 	if c.BootTimeout <= 0 {
 		return errors.New("config: BootTimeout must be positive")
+	}
+	if c.WakeHoldTimeout <= 0 {
+		return errors.New("config: WakeHoldTimeout must be positive")
+	}
+	if c.StopGracePeriod <= 0 {
+		return errors.New("config: StopGracePeriod must be positive")
 	}
 	if c.SessionTTL < 5*time.Minute {
 		return errors.New("config: SessionTTL must be at least 5m")
@@ -253,13 +377,46 @@ func (c *Config) Validate() error {
 		}
 		c.AuthSigningSecret = base64.RawURLEncoding.EncodeToString(buf)
 	}
-	if c.DefaultCPUMilli <= 0 || c.DefaultMemoryBytes <= 0 {
-		return errors.New("config: DefaultCPUMilli and DefaultMemoryBytes must be positive")
+	if c.DefaultCPUMilli < 100 || c.DefaultCPUMilli > 256000 {
+		return errors.New("config: DefaultCPUMilli must be between 100 and 256000")
+	}
+	if c.DefaultMemoryBytes < 64*1024*1024 {
+		return errors.New("config: DefaultMemoryBytes must be at least 64 MiB")
+	}
+	if c.DefaultDiskQuotaBytes < 0 {
+		return errors.New("config: DefaultDiskQuotaBytes must be >= 0")
+	}
+	if c.DefaultLLMTokenQuota < 0 {
+		return errors.New("config: DefaultLLMTokenQuota must be >= 0")
+	}
+	if c.MaxImportArchiveBytes != 0 && c.MaxImportArchiveBytes < 1*1024*1024 {
+		return errors.New("config: MaxImportArchiveBytes must be at least 1 MiB")
 	}
 	if c.NodeMaxOldSpacePercent != 0 && (c.NodeMaxOldSpacePercent < 10 || c.NodeMaxOldSpacePercent > 90) {
 		return errors.New("config: NodeMaxOldSpacePercent must be 0 (auto) or between 10 and 90")
 	}
 	return nil
+}
+
+// ParseTrustedProxyPrefix parses a single IP address (converted to /32 or /128) or CIDR prefix.
+func ParseTrustedProxyPrefix(raw string) (netip.Prefix, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Prefix{}, errors.New("empty proxy entry")
+	}
+	if strings.Contains(s, "/") {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return netip.Prefix{}, err
+		}
+		return p.Masked(), nil
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	addr = addr.Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
 // PublicAuthority returns the host[:port] authority of PublicBaseURL for DSH --trusted-host.
@@ -276,11 +433,19 @@ func (c Config) IsPublicHTTPS() bool {
 	return strings.HasPrefix(c.PublicBaseURL, "https://")
 }
 
-func cloudEnv(suffix string) string {
+func cloudEnvWithName(suffix string) (val string, envName string) {
 	if v := os.Getenv("HARNESS_CLOUD_" + suffix); strings.TrimSpace(v) != "" {
-		return v
+		return v, "HARNESS_CLOUD_" + suffix
 	}
-	return os.Getenv("DSH_CLOUD_" + suffix)
+	if v := os.Getenv("DSH_CLOUD_" + suffix); strings.TrimSpace(v) != "" {
+		return v, "DSH_CLOUD_" + suffix
+	}
+	return "", ""
+}
+
+func cloudEnv(suffix string) string {
+	v, _ := cloudEnvWithName(suffix)
+	return v
 }
 
 func cloudEnvOr(suffix, fallback string) string {
@@ -290,49 +455,82 @@ func cloudEnvOr(suffix, fallback string) string {
 	return fallback
 }
 
-func cloudEnvBool(suffix string, fallback bool) bool {
-	v := strings.TrimSpace(cloudEnv(suffix))
+func parseCSVEnv(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func cloudEnvBool(suffix string, fallback bool, onErr func(string)) bool {
+	raw, name := cloudEnvWithName(suffix)
+	v := strings.TrimSpace(raw)
 	if v == "" {
 		return fallback
 	}
 	parsed, err := strconv.ParseBool(v)
 	if err != nil {
+		if onErr != nil {
+			onErr(fmt.Sprintf("%s=%q (expected boolean)", name, v))
+		}
 		return fallback
 	}
 	return parsed
 }
 
-func cloudEnvInt(suffix string, fallback int) int {
-	v := strings.TrimSpace(cloudEnv(suffix))
+func cloudEnvInt(suffix string, fallback int, onErr func(string)) int {
+	raw, name := cloudEnvWithName(suffix)
+	v := strings.TrimSpace(raw)
 	if v == "" {
 		return fallback
 	}
 	parsed, err := strconv.Atoi(v)
 	if err != nil {
+		if onErr != nil {
+			onErr(fmt.Sprintf("%s=%q (expected integer)", name, v))
+		}
 		return fallback
 	}
 	return parsed
 }
 
-func cloudEnvInt64(suffix string, fallback int64) int64 {
-	v := strings.TrimSpace(cloudEnv(suffix))
+func cloudEnvInt64(suffix string, fallback int64, onErr func(string)) int64 {
+	raw, name := cloudEnvWithName(suffix)
+	v := strings.TrimSpace(raw)
 	if v == "" {
 		return fallback
 	}
 	parsed, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
+		if onErr != nil {
+			onErr(fmt.Sprintf("%s=%q (expected int64)", name, v))
+		}
 		return fallback
 	}
 	return parsed
 }
 
-func cloudEnvDuration(suffix string, fallback time.Duration) time.Duration {
-	v := strings.TrimSpace(cloudEnv(suffix))
+func cloudEnvDuration(suffix string, fallback time.Duration, onErr func(string)) time.Duration {
+	raw, name := cloudEnvWithName(suffix)
+	v := strings.TrimSpace(raw)
 	if v == "" {
 		return fallback
 	}
 	parsed, err := time.ParseDuration(v)
 	if err != nil {
+		if onErr != nil {
+			onErr(fmt.Sprintf("%s=%q (expected Go duration, e.g. 10m)", name, v))
+		}
 		return fallback
 	}
 	return parsed

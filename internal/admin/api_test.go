@@ -20,6 +20,7 @@ import (
 
 	"github.com/zxrneu/harness-cloud/internal/auth"
 	"github.com/zxrneu/harness-cloud/internal/config"
+	"github.com/zxrneu/harness-cloud/internal/httputil"
 	"github.com/zxrneu/harness-cloud/internal/llmproxy"
 	"github.com/zxrneu/harness-cloud/internal/orchestrator"
 	"github.com/zxrneu/harness-cloud/internal/runtime"
@@ -1157,8 +1158,9 @@ func TestAdminConfigPUTNullClearEmptyStringAndTypeErrors(t *testing.T) {
 
 	// 3. Unknown field with null and with value both return 400.
 	rec = doPut(`{"overrides":{"unknownField":null}}`)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `unknown dynamic config field "unknownField"`) {
-		t.Fatalf("unknownField null expected 400, got %d: %q", rec.Code, rec.Body.String())
+	var apiErr httputil.APIError
+	if rec.Code != http.StatusBadRequest || json.Unmarshal(rec.Body.Bytes(), &apiErr) != nil || apiErr.Code != httputil.ErrCodeInvalidRequest || !strings.Contains(apiErr.Error, `unknown dynamic config field "unknownField"`) {
+		t.Fatalf("unknownField null expected 400 JSON error, got %d: %q", rec.Code, rec.Body.String())
 	}
 
 	// 4. Type mismatch payloads return exact error strings.
@@ -1173,8 +1175,9 @@ func TestAdminConfigPUTNullClearEmptyStringAndTypeErrors(t *testing.T) {
 	}
 	for _, tc := range typeCases {
 		rec = doPut(tc.payload)
-		if rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != tc.wantErr {
-			t.Fatalf("PUT %s: got status=%d body=%q, want 400 %q", tc.payload, rec.Code, strings.TrimSpace(rec.Body.String()), tc.wantErr)
+		var ae httputil.APIError
+		if rec.Code != http.StatusBadRequest || json.Unmarshal(rec.Body.Bytes(), &ae) != nil || ae.Code != httputil.ErrCodeInvalidRequest || ae.Error != tc.wantErr {
+			t.Fatalf("PUT %s: got status=%d body=%q, want 400 JSON %q", tc.payload, rec.Code, strings.TrimSpace(rec.Body.String()), tc.wantErr)
 		}
 	}
 }
@@ -1371,22 +1374,30 @@ func TestAdminRoutingMethodAuthCSRFAndPreconditions(t *testing.T) {
 		}
 	}
 
-	// 5. /admin/logout (GET & POST) and /admin/assets/{path...} edge cases.
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(method, "/admin/logout", nil))
-		if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/admin/login" {
-			t.Fatalf("%s /admin/logout: got %d loc=%q", method, rec.Code, rec.Header().Get("Location"))
+	// 5. /admin/logout (GET serves confirmation page without mutating state; POST clears cookie and redirects) and /admin/assets/{path...} edge cases.
+	recGetLogout := httptest.NewRecorder()
+	mux.ServeHTTP(recGetLogout, httptest.NewRequest(http.MethodGet, "/admin/logout", nil))
+	if recGetLogout.Code != http.StatusOK || !strings.Contains(recGetLogout.Body.String(), `action="/admin/logout"`) {
+		t.Fatalf("GET /admin/logout: got %d body=%q", recGetLogout.Code, recGetLogout.Body.String())
+	}
+	for _, c := range recGetLogout.Result().Cookies() {
+		if c.Name == auth.AdminCookieName && c.MaxAge < 0 {
+			t.Fatalf("GET /admin/logout must not clear %s cookie (CSRF protection)", auth.AdminCookieName)
 		}
-		cleared := false
-		for _, c := range rec.Result().Cookies() {
-			if c.Name == auth.AdminCookieName && c.MaxAge < 0 {
-				cleared = true
-			}
+	}
+	recPostLogout := httptest.NewRecorder()
+	mux.ServeHTTP(recPostLogout, httptest.NewRequest(http.MethodPost, "/admin/logout", nil))
+	if recPostLogout.Code != http.StatusFound || recPostLogout.Header().Get("Location") != "/admin/login" {
+		t.Fatalf("POST /admin/logout: got %d loc=%q", recPostLogout.Code, recPostLogout.Header().Get("Location"))
+	}
+	cleared := false
+	for _, c := range recPostLogout.Result().Cookies() {
+		if c.Name == auth.AdminCookieName && c.MaxAge < 0 {
+			cleared = true
 		}
-		if !cleared {
-			t.Fatalf("%s /admin/logout did not clear %s cookie", method, auth.AdminCookieName)
-		}
+	}
+	if !cleared {
+		t.Fatalf("POST /admin/logout did not clear %s cookie", auth.AdminCookieName)
 	}
 
 	recHead := httptest.NewRecorder()
@@ -1436,21 +1447,20 @@ func TestAdminRoutingMethodAuthCSRFAndPreconditions(t *testing.T) {
 	if rec := doAdmin(http.MethodPatch, "/cloud-api/v1/admin/users/Bob", `{"displayName":"Bobby"}`); rec.Code != http.StatusOK {
 		t.Fatalf("PATCH /users/Bob (case-normalized): got %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doAdmin(http.MethodPatch, "/cloud-api/v1/admin/users/bad!name", `{"displayName":"x"}`); rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "invalid username" {
-		t.Fatalf("PATCH /users/bad!name: got %d %q", rec.Code, rec.Body.String())
+	assertAPIError := func(rec *httptest.ResponseRecorder, wantCode int, wantMsg string) {
+		t.Helper()
+		var ae httputil.APIError
+		if rec.Code != wantCode || json.Unmarshal(rec.Body.Bytes(), &ae) != nil || ae.Code == "" || ae.Error != wantMsg {
+			t.Fatalf("got %d %q, want %d JSON error %q", rec.Code, rec.Body.String(), wantCode, wantMsg)
+		}
 	}
+	assertAPIError(doAdmin(http.MethodPatch, "/cloud-api/v1/admin/users/bad!name", `{"displayName":"x"}`), http.StatusBadRequest, "invalid username")
 	if rec := doAdmin(http.MethodPost, "/cloud-api/v1/admin/users/bob/revoke-sessions", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"revoked"`) {
 		t.Fatalf("POST /users/bob/revoke-sessions: got %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doAdmin(http.MethodPut, "/cloud-api/v1/admin/llm/providers/BAD_ID", `{}`); rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "invalid provider id" {
-		t.Fatalf("PUT /providers/BAD_ID: got %d %q", rec.Code, rec.Body.String())
-	}
-	if rec := doAdmin(http.MethodDelete, "/cloud-api/v1/admin/llm/providers/BAD_ID", ""); rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "invalid provider id" {
-		t.Fatalf("DELETE /providers/BAD_ID: got %d %q", rec.Code, rec.Body.String())
-	}
-	if rec := doAdmin(http.MethodPost, "/cloud-api/v1/admin/llm/providers/BAD_ID/test", ""); rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "invalid provider id" {
-		t.Fatalf("POST /providers/BAD_ID/test: got %d %q, want 400 invalid provider id", rec.Code, rec.Body.String())
-	}
+	assertAPIError(doAdmin(http.MethodPut, "/cloud-api/v1/admin/llm/providers/BAD_ID", `{}`), http.StatusBadRequest, "invalid provider id")
+	assertAPIError(doAdmin(http.MethodDelete, "/cloud-api/v1/admin/llm/providers/BAD_ID", ""), http.StatusBadRequest, "invalid provider id")
+	assertAPIError(doAdmin(http.MethodPost, "/cloud-api/v1/admin/llm/providers/BAD_ID/test", ""), http.StatusBadRequest, "invalid provider id")
 	if rec := doAdmin(http.MethodPut, "/cloud-api/v1/admin/llm/providers/a/b", `{}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("PUT /providers/a/b: got %d, want 404", rec.Code)
 	}
@@ -1729,8 +1739,9 @@ func TestAdminConfigMasterKeyActionAndResetEdgeCases(t *testing.T) {
 		{"reset unknown field", http.MethodPost, "/cloud-api/v1/admin/config/reset", `{"all":false,"fields":["noSuchConfigField"]}`, `unknown dynamic config field "noSuchConfigField"`},
 	} {
 		rec := doJSON(tc.method, tc.path, tc.payload)
-		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.wantErr) {
-			t.Fatalf("%s: got code=%d body=%q, want 400 containing %q", tc.name, rec.Code, rec.Body.String(), tc.wantErr)
+		var ae httputil.APIError
+		if rec.Code != http.StatusBadRequest || json.Unmarshal(rec.Body.Bytes(), &ae) != nil || ae.Code == "" || !strings.Contains(ae.Error, tc.wantErr) {
+			t.Fatalf("%s: got code=%d body=%q, want 400 JSON error containing %q", tc.name, rec.Code, rec.Body.String(), tc.wantErr)
 		}
 	}
 

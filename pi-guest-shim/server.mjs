@@ -109,11 +109,16 @@ function waitForTCPPort(host, port, timeoutMs = 30000, isAlive = () => true) {
         return;
       }
       const sock = net.createConnection({ host, port });
+      let settled = false;
       const onSuccess = () => {
+        if (settled) return;
+        settled = true;
         sock.destroy();
         resolve();
       };
       const onFail = () => {
+        if (settled) return;
+        settled = true;
         sock.destroy();
         if (Date.now() >= deadline) {
           reject(new Error(`timed out waiting for ${host}:${port}`));
@@ -245,6 +250,18 @@ function createManagedBackend(name, opts) {
     const spawned = opts.spawnFn();
     child = spawned;
     ready = false;
+    let spawnErr = null;
+    spawned.once('error', (err) => {
+      spawnErr = err;
+      console.error(`[pi-cloud-shim] ${name} spawn error: ${err instanceof Error ? err.message : String(err)}`);
+      if (child === spawned) {
+        child = null;
+        ready = false;
+        if (!restarting) {
+          readyPromise = null;
+        }
+      }
+    });
     spawned.once('exit', (code, signal) => {
       console.error(`[pi-cloud-shim] ${name} exited (code=${code} signal=${signal})`);
       if (child === spawned) {
@@ -255,7 +272,12 @@ function createManagedBackend(name, opts) {
         }
       }
     });
-    await waitForTCPPort('127.0.0.1', opts.port, opts.bootTimeoutMs || 35000, isAlive);
+    try {
+      await waitForTCPPort('127.0.0.1', opts.port, opts.bootTimeoutMs || 35000, () => !spawnErr && isAlive());
+    } catch (err) {
+      if (spawnErr) throw spawnErr;
+      throw err;
+    }
   }
 
   function stopAndWait(timeoutMs = 8000) {
@@ -635,16 +657,40 @@ export function createShimServer(options = {}) {
     return { runningAgents, runningTerminals };
   });
 
+  const roamActivityCacheMs = Math.max(0, Number(options.roamActivityCacheMs ?? 3000));
+  const execRoamStatus =
+    options.execRoamStatus ||
+    (() => execFileText(piRoamBin, ['status'], buildRoamEnv(), 1500));
+  let roamActivityCache = { expiresAt: 0, value: { runningAgents: 0 } };
+  let roamActivityInFlight = null;
+
   const getPiRoamActivity = options.getPiRoamActivity || (async () => {
     if (!piRoamBackend.isRunning()) {
+      roamActivityCache = { expiresAt: 0, value: { runningAgents: 0 } };
       return { runningAgents: 0 };
     }
-    try {
-      const out = await execFileText(piRoamBin, ['status'], buildRoamEnv(), 2500);
-      return { runningAgents: parsePiRoamStatusWorkers(out) };
-    } catch {
-      return { runningAgents: 0 };
+    const now = Date.now();
+    if (roamActivityCacheMs > 0 && now < roamActivityCache.expiresAt) {
+      return roamActivityCache.value;
     }
+    if (roamActivityInFlight) {
+      return roamActivityInFlight;
+    }
+    roamActivityInFlight = (async () => {
+      try {
+        const out = await execRoamStatus();
+        const val = { runningAgents: parsePiRoamStatusWorkers(out) };
+        if (roamActivityCacheMs > 0) {
+          roamActivityCache = { expiresAt: Date.now() + roamActivityCacheMs, value: val };
+        }
+        return val;
+      } catch {
+        return roamActivityCache.expiresAt > 0 ? roamActivityCache.value : { runningAgents: 0 };
+      } finally {
+        roamActivityInFlight = null;
+      }
+    })();
+    return roamActivityInFlight;
   });
 
   const fetchRoamOwnerLinkPath = options.fetchRoamOwnerLinkPath || (async () => {
@@ -711,205 +757,244 @@ export function createShimServer(options = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
-    const candidate = readSingleHeader(req.headers, SECRET_HEADER);
-    if (!matchesSecret(candidate, expectedSecret)) {
-      res.writeHead(401, { 'cache-control': 'no-store' });
-      res.end('unauthorized\n');
-      return;
-    }
-
-    const pathname = (req.url || '/').split('?')[0];
-
-    if (pathname === STATUS_PATH) {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        res.writeHead(405, { allow: 'GET, HEAD', 'cache-control': 'no-store' });
-        res.end();
-        return;
-      }
-      try {
-        const snapshot = await inspectStatus();
-        const body = JSON.stringify(snapshot);
-        res.writeHead(200, {
-          'content-type': 'application/json; charset=utf-8',
-          'content-length': String(Buffer.byteLength(body)),
-          'cache-control': 'no-store',
-        });
-        if (req.method === 'HEAD') res.end();
-        else res.end(body);
-      } catch (err) {
-        const body = JSON.stringify({ error: 'status probe unavailable', detail: String(err) });
-        res.writeHead(503, {
-          'content-type': 'application/json; charset=utf-8',
-          'content-length': String(Buffer.byteLength(body)),
-          'cache-control': 'no-store',
-        });
-        if (req.method === 'HEAD') res.end();
-        else res.end(body);
-      }
-      return;
-    }
-
-    if (pathname === ROAM_SSO_PATH) {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        res.writeHead(405, { allow: 'GET, HEAD', 'cache-control': 'no-store' });
-        res.end();
-        return;
-      }
-      try {
-        const linkPath = await fetchRoamOwnerLinkPath();
-        res.writeHead(302, {
-          location: linkPath,
-          'cache-control': 'no-store',
-        });
-        res.end();
-      } catch (err) {
-        const body = `pi-roam auto sign-in failed: ${err instanceof Error ? err.message : String(err)}\n`;
-        res.writeHead(503, {
-          'content-type': 'text/plain; charset=utf-8',
-          'content-length': String(Buffer.byteLength(body)),
-          'cache-control': 'no-store',
-        });
-        res.end(body);
-      }
-      return;
-    }
-
-    const backendUI = resolveBackendUI(req);
-
-    // Neutralize pi-web root-scoped PWA Service Worker so it cannot hijack dsh-cloud routes.
-    if (backendUI === 'pi-web' && pathname === '/sw.js' && (req.method === 'GET' || req.method === 'HEAD')) {
-      res.writeHead(200, {
-        'content-type': 'application/javascript; charset=utf-8',
-        'content-length': String(Buffer.byteLength(SELF_UNREGISTER_SW)),
-        'cache-control': 'no-store',
-        'service-worker-allowed': '/',
-      });
-      if (req.method === 'HEAD') res.end();
-      else res.end(SELF_UNREGISTER_SW);
-      return;
-    }
-
-    const backend = backendUI === 'pi-roam' ? piRoamBackend : piWebBackend;
     try {
-      await backend.ensureStarted();
-    } catch (err) {
-      const body = `${backendUI} backend failed to start: ${err instanceof Error ? err.message : String(err)}\n`;
-      res.writeHead(503, {
-        'content-type': 'text/plain; charset=utf-8',
-        'content-length': String(Buffer.byteLength(body)),
-        'cache-control': 'no-store',
-      });
-      res.end(body);
-      return;
-    }
+      const candidate = readSingleHeader(req.headers, SECRET_HEADER);
+      if (!matchesSecret(candidate, expectedSecret)) {
+        res.writeHead(401, { 'cache-control': 'no-store' });
+        res.end('unauthorized\n');
+        return;
+      }
 
-    const { headers: proxyHeaders, origHost, forwardedProto, loopbackRoam } = sanitizeProxyHeaders(
-      req.headers,
-      backend.port,
-      backendUI,
-    );
-    const upstreamReq = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: backend.port,
-        method: req.method,
-        path: req.url,
-        headers: proxyHeaders,
-      },
-      (upstreamRes) => {
-        const resHeaders = loopbackRoam
-          ? rewriteLoopbackRoamResponseHeaders(upstreamRes.headers, backend.port, origHost, forwardedProto)
-          : upstreamRes.headers;
-        res.writeHead(upstreamRes.statusCode || 502, resHeaders);
-        upstreamRes.pipe(res);
-      },
-    );
+      const pathname = (req.url || '/').split('?')[0];
 
-    upstreamReq.on('error', (err) => {
-      if (!res.headersSent) {
-        const body = `upstream ${backendUI} error: ${err.message}\n`;
-        res.writeHead(502, {
-          'content-type': 'text/plain; charset=utf-8',
-          'content-length': String(Buffer.byteLength(body)),
+      if (pathname === STATUS_PATH) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          res.writeHead(405, { allow: 'GET, HEAD', 'cache-control': 'no-store' });
+          res.end();
+          return;
+        }
+        try {
+          const snapshot = await inspectStatus();
+          const body = JSON.stringify(snapshot);
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'content-length': String(Buffer.byteLength(body)),
+            'cache-control': 'no-store',
+          });
+          if (req.method === 'HEAD') res.end();
+          else res.end(body);
+        } catch (err) {
+          const body = JSON.stringify({ error: 'status probe unavailable', detail: String(err) });
+          res.writeHead(503, {
+            'content-type': 'application/json; charset=utf-8',
+            'content-length': String(Buffer.byteLength(body)),
+            'cache-control': 'no-store',
+          });
+          if (req.method === 'HEAD') res.end();
+          else res.end(body);
+        }
+        return;
+      }
+
+      if (pathname === ROAM_SSO_PATH) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          res.writeHead(405, { allow: 'GET, HEAD', 'cache-control': 'no-store' });
+          res.end();
+          return;
+        }
+        try {
+          const linkPath = await fetchRoamOwnerLinkPath();
+          res.writeHead(302, {
+            location: linkPath,
+            'cache-control': 'no-store',
+          });
+          res.end();
+        } catch (err) {
+          const body = `pi-roam auto sign-in failed: ${err instanceof Error ? err.message : String(err)}\n`;
+          res.writeHead(503, {
+            'content-type': 'text/plain; charset=utf-8',
+            'content-length': String(Buffer.byteLength(body)),
+            'cache-control': 'no-store',
+          });
+          res.end(body);
+        }
+        return;
+      }
+
+      const backendUI = resolveBackendUI(req);
+
+      // Neutralize pi-web root-scoped PWA Service Worker so it cannot hijack dsh-cloud routes.
+      if (backendUI === 'pi-web' && pathname === '/sw.js' && (req.method === 'GET' || req.method === 'HEAD')) {
+        res.writeHead(200, {
+          'content-type': 'application/javascript; charset=utf-8',
+          'content-length': String(Buffer.byteLength(SELF_UNREGISTER_SW)),
+          'cache-control': 'no-store',
+          'service-worker-allowed': '/',
         });
-        res.end(body);
-      } else {
-        res.end();
+        if (req.method === 'HEAD') res.end();
+        else res.end(SELF_UNREGISTER_SW);
+        return;
       }
-    });
 
-    res.on('close', () => {
-      if (!res.writableEnded) {
+      const backend = backendUI === 'pi-roam' ? piRoamBackend : piWebBackend;
+      try {
+        await backend.ensureStarted();
+      } catch (err) {
+        if (!res.destroyed && !res.headersSent) {
+          const body = `${backendUI} backend failed to start: ${err instanceof Error ? err.message : String(err)}\n`;
+          res.writeHead(503, {
+            'content-type': 'text/plain; charset=utf-8',
+            'content-length': String(Buffer.byteLength(body)),
+            'cache-control': 'no-store',
+          });
+          res.end(body);
+        }
+        return;
+      }
+
+      if (req.destroyed || res.destroyed) {
+        return;
+      }
+
+      const { headers: proxyHeaders, origHost, forwardedProto, loopbackRoam } = sanitizeProxyHeaders(
+        req.headers,
+        backend.port,
+        backendUI,
+      );
+      const upstreamReq = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: backend.port,
+          method: req.method,
+          path: req.url,
+          headers: proxyHeaders,
+        },
+        (upstreamRes) => {
+          upstreamRes.on('error', () => {
+            if (!res.destroyed) res.destroy();
+          });
+          const resHeaders = loopbackRoam
+            ? rewriteLoopbackRoamResponseHeaders(upstreamRes.headers, backend.port, origHost, forwardedProto)
+            : upstreamRes.headers;
+          if (!res.destroyed && !res.headersSent) {
+            res.writeHead(upstreamRes.statusCode || 502, resHeaders);
+          }
+          upstreamRes.pipe(res);
+        },
+      );
+
+      upstreamReq.setTimeout(120_000, () => {
+        upstreamReq.destroy(new Error('upstream response timeout'));
+      });
+
+      upstreamReq.on('error', (err) => {
+        if (res.destroyed) return;
+        if (!res.headersSent) {
+          const body = `upstream ${backendUI} error: ${err.message}\n`;
+          res.writeHead(502, {
+            'content-type': 'text/plain; charset=utf-8',
+            'content-length': String(Buffer.byteLength(body)),
+          });
+          res.end(body);
+        } else {
+          res.end();
+        }
+      });
+
+      req.on('error', () => {
         upstreamReq.destroy();
-      }
-    });
+      });
 
-    req.pipe(upstreamReq);
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          upstreamReq.destroy();
+        }
+      });
+
+      req.pipe(upstreamReq);
+    } catch (err) {
+      console.error(`[pi-cloud-shim] unhandled HTTP request error: ${err instanceof Error ? err.message : String(err)}`);
+      if (!res.destroyed) {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+          res.end('internal shim error\n');
+        } else {
+          res.destroy();
+        }
+      }
+    }
   });
 
   server.on('upgrade', async (req, clientSocket, head) => {
-    const candidate = readSingleHeader(req.headers, SECRET_HEADER);
-    if (!matchesSecret(candidate, expectedSecret)) {
-      clientSocket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
-      clientSocket.destroy();
-      return;
-    }
-
-    const backendUI = resolveBackendUI(req);
-    const backend = backendUI === 'pi-roam' ? piRoamBackend : piWebBackend;
     try {
-      await backend.ensureStarted();
-    } catch {
-      if (!clientSocket.destroyed) {
-        clientSocket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      const candidate = readSingleHeader(req.headers, SECRET_HEADER);
+      if (!matchesSecret(candidate, expectedSecret)) {
+        clientSocket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         clientSocket.destroy();
-      }
-      return;
-    }
-
-    if (clientSocket.destroyed) {
-      return;
-    }
-
-    let connected = false;
-    const upstreamSocket = net.createConnection({ host: '127.0.0.1', port: backend.port }, () => {
-      if (clientSocket.destroyed) {
-        upstreamSocket.destroy();
         return;
       }
-      connected = true;
-      const { headers } = sanitizeProxyHeaders(req.headers, backend.port, backendUI);
-      const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
-      for (const [k, v] of Object.entries(headers)) {
-        if (Array.isArray(v)) {
-          for (const item of v) lines.push(`${k}: ${item}`);
-        } else {
-          lines.push(`${k}: ${v}`);
+
+      const backendUI = resolveBackendUI(req);
+      const backend = backendUI === 'pi-roam' ? piRoamBackend : piWebBackend;
+      try {
+        await backend.ensureStarted();
+      } catch {
+        if (!clientSocket.destroyed) {
+          clientSocket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+          clientSocket.destroy();
         }
+        return;
       }
-      lines.push('', '');
-      upstreamSocket.write(lines.join('\r\n'));
-      if (head && head.length > 0) {
-        upstreamSocket.write(head);
-      }
-      upstreamSocket.pipe(clientSocket);
-      clientSocket.pipe(upstreamSocket);
-    });
 
-    const cleanup = () => {
-      if (!clientSocket.destroyed) clientSocket.destroy();
-      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
-    };
-
-    upstreamSocket.on('error', () => {
-      if (!connected && !clientSocket.destroyed) {
-        clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+      if (clientSocket.destroyed) {
+        return;
       }
-      cleanup();
-    });
-    upstreamSocket.on('close', cleanup);
-    clientSocket.on('error', cleanup);
-    clientSocket.on('close', cleanup);
+
+      let connected = false;
+      const upstreamSocket = net.createConnection({ host: '127.0.0.1', port: backend.port }, () => {
+        if (clientSocket.destroyed) {
+          upstreamSocket.destroy();
+          return;
+        }
+        connected = true;
+        const { headers } = sanitizeProxyHeaders(req.headers, backend.port, backendUI);
+        const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
+        for (const [k, v] of Object.entries(headers)) {
+          if (Array.isArray(v)) {
+            for (const item of v) lines.push(`${k}: ${item}`);
+          } else {
+            lines.push(`${k}: ${v}`);
+          }
+        }
+        lines.push('', '');
+        upstreamSocket.write(lines.join('\r\n'));
+        if (head && head.length > 0) {
+          upstreamSocket.write(head);
+        }
+        upstreamSocket.pipe(clientSocket);
+        clientSocket.pipe(upstreamSocket);
+      });
+
+      const cleanup = () => {
+        if (!clientSocket.destroyed) clientSocket.destroy();
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+      };
+
+      upstreamSocket.on('error', () => {
+        if (!connected && !clientSocket.destroyed) {
+          clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+        }
+        cleanup();
+      });
+      upstreamSocket.on('close', cleanup);
+      clientSocket.on('error', cleanup);
+      clientSocket.on('close', cleanup);
+    } catch (err) {
+      console.error(`[pi-cloud-shim] unhandled upgrade error: ${err instanceof Error ? err.message : String(err)}`);
+      if (!clientSocket.destroyed) {
+        clientSocket.destroy();
+      }
+    }
   });
 
   const stopBackends = () => {
@@ -917,7 +1002,18 @@ export function createShimServer(options = {}) {
     piRoamBackend.stop();
   };
 
-  return { server, stopBackends };
+  const stopBackendsAndWait = async (timeoutMs = 7000) => {
+    const stopOne = (backend) => {
+      if (typeof backend.stopAndWait === 'function') {
+        return backend.stopAndWait(timeoutMs);
+      }
+      backend.stop();
+      return Promise.resolve();
+    };
+    await Promise.allSettled([stopOne(piWebBackend), stopOne(piRoamBackend)]);
+  };
+
+  return { server, stopBackends, stopBackendsAndWait };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -927,19 +1023,30 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const bindPort = Number(process.env.DSH_CLOUD_BIND_PORT || 3080);
 
   const expectedSecret = loadGatewaySecret(secretFile, unlinkSecret);
-  const { server, stopBackends } = createShimServer({ expectedSecret });
+  const { server, stopBackendsAndWait } = createShimServer({ expectedSecret });
 
   let shuttingDown = false;
-  const shutdown = (sig) => {
+  const shutdown = async (sig) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.error(`[pi-cloud-shim] received ${sig}, stopping backends...`);
-    stopBackends();
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 5000).unref();
+    console.error(`[pi-cloud-shim] received ${sig}, stopping backends cleanly...`);
+    const forceExitTimer = setTimeout(() => {
+      console.error('[pi-cloud-shim] graceful shutdown timed out; forcing exit');
+      process.exit(0);
+    }, 8000);
+    forceExitTimer.unref();
+    try {
+      server.close();
+      await stopBackendsAndWait(7000);
+    } catch (err) {
+      console.error(`[pi-cloud-shim] shutdown error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      clearTimeout(forceExitTimer);
+      process.exit(0);
+    }
   };
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+  process.on('SIGINT', () => { void shutdown('SIGINT'); });
 
   server.listen(bindPort, bindHost, () => {
     console.error(`[pi-cloud-shim] listening on http://${bindHost}:${bindPort}`);

@@ -2,10 +2,11 @@ import { byId, fetchJSON, showToast } from './dom.js';
 import type { HttpError } from './dom.js';
 import { errorMessage, formatBytesCompact } from './format.js';
 import { validateCreateTenantInput } from './instances_model.js';
-import type { AdminInstanceView, ByteUnit } from './types';
+import type { AdminInstanceView, AgentType, ByteUnit } from './types';
 
 export interface InstanceModalsDeps {
   getDefaults: () => { tokenQuota: number; diskQuotaBytes: number };
+  isPiAvailable: () => boolean;
   onMutated: () => Promise<void>;
   onTenantDeleted: (tenantId: string) => void;
   onDialogClosed: () => void;
@@ -23,6 +24,8 @@ export function createInstanceModals(deps: InstanceModalsDeps): InstanceModalsCo
   const createDialog = byId<HTMLDialogElement>('create-tenant-dialog');
   const createForm = byId<HTMLFormElement>('create-tenant-form');
   const ctIdInput = byId<HTMLInputElement>('ct-id');
+  const ctAgentWrap = byId<HTMLDivElement>('ct-agent-wrap');
+  const ctAgentSelect = byId<HTMLSelectElement>('ct-agent-type');
   const ctTokenInput = byId<HTMLInputElement>('ct-token-quota');
   const ctDiskNumInput = byId<HTMLInputElement>('ct-disk-num');
   const ctDiskUnitSelect = byId<HTMLSelectElement>('ct-disk-unit');
@@ -44,6 +47,9 @@ export function createInstanceModals(deps: InstanceModalsDeps): InstanceModalsCo
     const { tokenQuota, diskQuotaBytes } = deps.getDefaults();
     createForm.reset();
     ctErrorEl.hidden = true;
+    const piAvailable = deps.isPiAvailable();
+    ctAgentWrap.hidden = !piAvailable;
+    ctAgentSelect.value = 'dsh';
     ctTokenInput.placeholder =
       tokenQuota > 0 ? `默认：${tokenQuota.toLocaleString('en-US')}` : '默认：0（不限）';
     ctDiskNumInput.placeholder =
@@ -98,6 +104,7 @@ export function createInstanceModals(deps: InstanceModalsDeps): InstanceModalsCo
       ctErrorEl.hidden = true;
       const checked = validateCreateTenantInput({
         tenantId: ctIdInput.value,
+        agentType: deps.isPiAvailable() ? (ctAgentSelect.value as AgentType) : undefined,
         tokenQuotaRaw: ctTokenInput.value,
         diskNumRaw: ctDiskNumInput.value,
         diskUnit: ctDiskUnitSelect.value as ByteUnit,

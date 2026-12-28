@@ -60,8 +60,17 @@ function writeFileAtomic(filePath, content, mode = 0o600) {
   const parent = dirname(filePath);
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmpPath, content, { mode });
-  renameSync(tmpPath, filePath);
+  try {
+    writeFileSync(tmpPath, content, { mode });
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
   try {
     chmodSync(filePath, mode);
   } catch {
@@ -110,6 +119,11 @@ export function hasRoamOwnerRow(storePath) {
   let db;
   try {
     db = new DatabaseSync(storePath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 5000');
+    } catch {
+      // ignore if pragma not applicable
+    }
     const tables = resolveRoamTables(db);
     if (!tables) return false;
     const ownerRow = db.prepare(`SELECT person FROM "${tables.ownerTable}" WHERE mark = 'owner'`).get();
@@ -148,6 +162,7 @@ export function syncRoamOwnerName({ storePath, statePath, desiredName }) {
   let result;
   try {
     db = new DatabaseSync(storePath);
+    db.exec('PRAGMA busy_timeout = 5000');
     const tables = resolveRoamTables(db);
     if (!tables) {
       return { status: 'schema-unavailable' };

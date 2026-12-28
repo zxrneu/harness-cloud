@@ -413,3 +413,54 @@ describe('theme normalization & localStorage helpers', () => {
     }
   });
 });
+
+describe('parseApiErrorText & parseApiError', () => {
+  it('parses structured JSON API errors and preserves extra fields', async () => {
+    const parsed = common.parseApiErrorText(
+      '{"code":"DISK_QUOTA_EXCEEDED","error":"disk quota exceeded","disabled":true}',
+      'fallback'
+    );
+    assert.equal(parsed.code, 'DISK_QUOTA_EXCEEDED');
+    assert.equal(parsed.error, 'disk quota exceeded');
+    assert.equal(parsed.disabled, true);
+
+    const fromRes = await common.parseApiError({
+      text: async () => '{"code":"MAINTENANCE_IN_PROGRESS","error":"busy"}',
+    }, 'fallback');
+    assert.equal(fromRes.code, 'MAINTENANCE_IN_PROGRESS');
+    assert.equal(fromRes.error, 'busy');
+  });
+
+  it('falls back cleanly for plain text and empty bodies', () => {
+    assert.deepEqual(common.parseApiErrorText('plain error', 'fallback'), {
+      code: '',
+      error: 'plain error',
+      raw: 'plain error',
+    });
+    assert.deepEqual(common.parseApiErrorText('', 'fallback'), {
+      code: '',
+      error: 'fallback',
+      raw: '',
+    });
+  });
+
+  it('returns true from copyToClipboard when navigator.clipboard.writeText resolves', async () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async () => undefined,
+        },
+      },
+    });
+    try {
+      const ok = await common.copyToClipboard('hello');
+      assert.equal(ok, true);
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+      else delete globalThis.navigator;
+    }
+  });
+});
+

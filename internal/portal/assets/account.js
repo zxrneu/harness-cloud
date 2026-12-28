@@ -9,6 +9,10 @@
   let mustChange = false;
   let piEnabled = false;
   let currentAgent = 'dsh';
+  let agentGen = 0;
+  let statusAbort = null;
+  let diskAbort = null;
+  let logsAbort = null;
   let statusData = null;
   let diskData = null;
   let lastLogsText = '';
@@ -17,6 +21,14 @@
 
   function agentQuery() {
     return 'agent=' + encodeURIComponent(currentAgent);
+  }
+
+  function isAbortError(err) {
+    return Boolean(err && (err.name === 'AbortError' || err.code === 20));
+  }
+
+  function redirectToLogin() {
+    window.location.href = '/auth/login?next=/account';
   }
 
   // ---------- UI Helpers ----------
@@ -93,7 +105,24 @@
 
   function setActiveAgent(agent, reload) {
     const next = agent === 'pi' && piEnabled ? 'pi' : 'dsh';
+    const changed = next !== currentAgent;
     currentAgent = next;
+    if (changed) {
+      agentGen += 1;
+      if (statusAbort) { statusAbort.abort(); statusAbort = null; }
+      if (diskAbort) { diskAbort.abort(); diskAbort = null; }
+      if (logsAbort) { logsAbort.abort(); logsAbort = null; }
+      statusData = null;
+      diskData = null;
+      lastLogsText = '';
+      const out = byId('logs-output');
+      const notice = byId('logs-notice');
+      if (out) out.textContent = '点击「加载/刷新日志」查看本人实例最近输出…';
+      if (notice) {
+        delete notice.dataset.reason;
+        notice.hidden = true;
+      }
+    }
     const tabs = byId('agent-tabs');
     if (tabs) {
       tabs.querySelectorAll('[data-agent]').forEach((btn) => {
@@ -120,41 +149,50 @@
 
   // ---------- Data Loaders ----------
   async function loadProfile() {
-    const res = await fetch('/cloud-api/v1/me/profile', { credentials: 'same-origin' });
-    if (res.status === 401) {
-      window.location.href = '/auth/login?next=/account';
-      return;
-    }
-    if (!res.ok) return;
-    const data = await res.json();
-    const p = data.profile || {};
-    byId('display-name').value = p.displayName || '';
-    byId('email').value = p.email || '';
-    if (typeof p.piEnabled === 'boolean') {
-      syncPiUI(p.piEnabled);
-    }
-    const wsSel = byId('default-workspace');
-    if (wsSel && p.defaultWorkspace) {
-      wsSel.value = p.defaultWorkspace;
-    }
-    const shareCb = byId('pi-roam-sharing');
-    const shareHint = byId('pi-roam-sharing-hint');
-    if (shareCb) {
-      shareCb.checked = p.piRoamSharingEnabled !== false;
-      const nodeAllowed = p.nodePiRoamSharingEnabled !== false;
-      shareCb.disabled = !nodeAllowed;
-      if (shareHint) {
-        shareHint.textContent = nodeAllowed
-          ? '关闭后将立即阻断外部与跨租户访问你的 Pi Roam 实例；修改昵称后重启 Pi 实例将同步到 Pi Roam。'
-          : '管理员已全局关闭本节点的 Pi Roam 外部邀请协作功能。';
+    try {
+      const res = await fetch('/cloud-api/v1/me/profile', { credentials: 'same-origin' });
+      if (res.status === 401) {
+        redirectToLogin();
+        return;
       }
+      if (!res.ok) {
+        const err = await Common.parseApiError(res, '加载个人资料失败');
+        showToast('err', err.error || '加载个人资料失败');
+        return;
+      }
+      const data = await res.json();
+      const p = data.profile || {};
+      byId('display-name').value = p.displayName || '';
+      byId('email').value = p.email || '';
+      if (typeof p.piEnabled === 'boolean') {
+        syncPiUI(p.piEnabled);
+      }
+      const wsSel = byId('default-workspace');
+      if (wsSel && p.defaultWorkspace) {
+        wsSel.value = p.defaultWorkspace;
+      }
+      const shareCb = byId('pi-roam-sharing');
+      const shareHint = byId('pi-roam-sharing-hint');
+      if (shareCb) {
+        shareCb.checked = Boolean(p.piRoamSharingEnabled);
+        const nodeAllowed = Boolean(p.nodePiRoamSharingEnabled);
+        shareCb.disabled = !nodeAllowed;
+        if (shareHint) {
+          shareHint.textContent = nodeAllowed
+            ? '关闭后将立即阻断外部与跨租户访问你的 Pi Roam 实例；修改昵称后重启 Pi 实例将同步到 Pi Roam。'
+            : '管理员已全局关闭本节点的 Pi Roam 外部邀请协作功能。';
+        }
+      }
+      const wsBtn = byId('btn-open-workspace');
+      if (wsBtn && p.workspaceUrl) {
+        wsBtn.href = p.workspaceUrl;
+      }
+      mustChange = Boolean(p.mustChangePassword);
+      syncMustChangeUI();
+    } catch (e) {
+      if (isAbortError(e)) return;
+      showToast('err', '加载个人资料失败：' + (e && e.message ? e.message : String(e)));
     }
-    const wsBtn = byId('btn-open-workspace');
-    if (wsBtn && p.workspaceUrl) {
-      wsBtn.href = p.workspaceUrl;
-    }
-    mustChange = Boolean(p.mustChangePassword);
-    syncMustChangeUI();
   }
 
   function renderLiveTimers() {
@@ -165,102 +203,141 @@
   }
 
   async function loadStatus() {
-    const res = await fetch('/cloud-api/v1/me/status?' + agentQuery(), { credentials: 'same-origin', cache: 'no-store' });
-    if (!res.ok) return;
-    const s = await res.json();
-    statusData = s;
-    if (typeof s.piEnabled === 'boolean') {
-      syncPiUI(s.piEnabled);
-    }
-
-    const badge = byId('ws-state');
-    badge.textContent = Common.stateLabel(s.state, 'stopped');
-    badge.className = 'badge ' + (s.state === 'running' ? 'badge-ok' : (s.state === 'starting' || s.state === 'stopping') ? 'badge-warn' : s.lastError ? 'badge-danger' : '');
-
-    byId('ws-driver').textContent = Common.driverLabel(s.driver);
-    byId('ws-sched').textContent = s.nextScheduledAt ? Common.formatTime(s.nextScheduledAt) : '无';
-    renderLiveTimers();
-
-    // Activity breakdown
-    const actEl = byId('ws-activity');
-    if (s.state === 'running' && s.activity) {
-      const a = s.activity;
-      const items = [
-        ['运行中 Agent', a.runningAgents || 0],
-        ['排队任务', a.queuedAgents || 0],
-        ['活跃 Job', a.activeJobs || 0],
-        ['运行中终端', a.runningTerminals || 0],
-      ];
-      actEl.innerHTML = '';
-      items.forEach(([label, val]) => {
-        const chip = document.createElement('span');
-        chip.className = 'chip' + (val > 0 ? ' is-active' : '');
-        chip.textContent = `${label}: ${val}`;
-        actEl.appendChild(chip);
+    const gen = agentGen;
+    if (statusAbort) statusAbort.abort();
+    const ctrl = new AbortController();
+    statusAbort = ctrl;
+    try {
+      const res = await fetch('/cloud-api/v1/me/status?' + agentQuery(), {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: ctrl.signal,
       });
-      actEl.hidden = false;
-    } else {
-      actEl.hidden = true;
-    }
+      if (gen !== agentGen) return;
+      if (res.status === 401) {
+        redirectToLogin();
+        return;
+      }
+      if (!res.ok) {
+        const err = await Common.parseApiError(res, '刷新工作区状态失败');
+        showToast('err', err.error || '刷新工作区状态失败');
+        return;
+      }
+      const s = await res.json();
+      if (gen !== agentGen) return;
+      statusData = s;
+      if (typeof s.piEnabled === 'boolean') {
+        syncPiUI(s.piEnabled);
+      }
 
-    // Last error
-    const errEl = byId('ws-last-error');
-    if (s.lastError) {
-      errEl.textContent = '最近异常：' + s.lastError;
-      errEl.hidden = false;
-    } else {
-      errEl.hidden = true;
-    }
+      const badge = byId('ws-state');
+      badge.textContent = Common.stateLabel(s.state, 'stopped');
+      badge.className = 'badge ' + (s.state === 'running' ? 'badge-ok' : (s.state === 'starting' || s.state === 'stopping') ? 'badge-warn' : s.lastError ? 'badge-danger' : '');
 
-    // Tokens
-    const tokenQ = Common.computeQuotaState(s.llmTokensUsed, s.llmTokenQuota);
-    byId('ws-tokens').textContent = tokenQ.hasQuota
-      ? `${tokenQ.used.toLocaleString()} / ${tokenQ.quota.toLocaleString()} (${tokenQ.pct}%)`
-      : `${tokenQ.used.toLocaleString()}（无上限）`;
-    const tBar = byId('ws-token-bar');
-    tBar.style.width = tokenQ.barPct + '%';
-    tBar.className = 'progress-bar' + (tokenQ.level ? ' is-' + tokenQ.level : '');
-    const tHint = byId('ws-token-hint');
-    if (tokenQ.level === 'danger') {
-      tHint.textContent = '平台额度已用尽，可联系管理员扩容或在 DSH Settings → Models 配置个人 BYOK 密钥。';
-      tHint.hidden = false;
-    } else if (tokenQ.level === 'warn') {
-      tHint.textContent = '平台额度使用已超过 80%，建议提前关注余量。';
-      tHint.hidden = false;
-    } else {
-      tHint.hidden = true;
-    }
+      byId('ws-driver').textContent = Common.driverLabel(s.driver);
+      byId('ws-sched').textContent = s.nextScheduledAt ? Common.formatTime(s.nextScheduledAt) : '无';
+      renderLiveTimers();
 
-    // Import limit hint
-    const maxBytes = Number(s.maxImportArchiveBytes || 536870912);
-    byId('import-limit-hint').textContent = `支持 .tar.gz / .tgz 归档，单次最大 ${Common.formatBytes(maxBytes)}`;
+      // Activity breakdown
+      const actEl = byId('ws-activity');
+      if (s.state === 'running' && s.activity) {
+        const a = s.activity;
+        const items = [
+          ['运行中 Agent', a.runningAgents || 0],
+          ['排队任务', a.queuedAgents || 0],
+          ['活跃 Job', a.activeJobs || 0],
+          ['运行中终端', a.runningTerminals || 0],
+        ];
+        actEl.innerHTML = '';
+        items.forEach(([label, val]) => {
+          const chip = document.createElement('span');
+          chip.className = 'chip' + (val > 0 ? ' is-active' : '');
+          chip.textContent = `${label}: ${val}`;
+          actEl.appendChild(chip);
+        });
+        actEl.hidden = false;
+      } else {
+        actEl.hidden = true;
+      }
 
-    // Buttons
-    syncLifecycleButtons(s);
+      // Last error
+      const errEl = byId('ws-last-error');
+      if (s.lastError) {
+        errEl.textContent = '最近异常：' + s.lastError;
+        errEl.hidden = false;
+      } else {
+        errEl.hidden = true;
+      }
 
-    // Logs availability banner
-    const ln = byId('logs-notice');
-    if (s.allowUserLogs === false) {
-      ln.className = 'alert alert-warn';
-      ln.dataset.reason = 'disabled';
-      ln.textContent = '管理员已关闭原始日志查看功能；你仍可点击右上角「一键复制诊断摘要」反馈问题给管理员。';
-      ln.hidden = false;
-    } else if (ln.dataset.reason === 'disabled') {
-      delete ln.dataset.reason;
-      ln.hidden = true;
+      // Tokens
+      const tokenQ = Common.computeQuotaState(s.llmTokensUsed, s.llmTokenQuota);
+      byId('ws-tokens').textContent = tokenQ.hasQuota
+        ? `${tokenQ.used.toLocaleString()} / ${tokenQ.quota.toLocaleString()} (${tokenQ.pct}%)`
+        : `${tokenQ.used.toLocaleString()}（无上限）`;
+      const tBar = byId('ws-token-bar');
+      tBar.style.width = tokenQ.barPct + '%';
+      tBar.className = 'progress-bar' + (tokenQ.level ? ' is-' + tokenQ.level : '');
+      const tHint = byId('ws-token-hint');
+      if (tokenQ.level === 'danger') {
+        tHint.textContent = '平台额度已用尽，可联系管理员扩容或在 DSH Settings → Models 配置个人 BYOK 密钥。';
+        tHint.hidden = false;
+      } else if (tokenQ.level === 'warn') {
+        tHint.textContent = '平台额度使用已超过 80%，建议提前关注余量。';
+        tHint.hidden = false;
+      } else {
+        tHint.hidden = true;
+      }
+
+      // Import limit hint
+      const maxBytes = Number(s.maxImportArchiveBytes || 536870912);
+      byId('import-limit-hint').textContent = `支持 .tar.gz / .tgz 归档，单次最大 ${Common.formatBytes(maxBytes)}`;
+
+      // Buttons
+      syncLifecycleButtons(s);
+
+      // Logs availability banner
+      const ln = byId('logs-notice');
+      if (s.allowUserLogs === false) {
+        ln.className = 'alert alert-warn';
+        ln.dataset.reason = 'disabled';
+        ln.textContent = '管理员已关闭原始日志查看功能；你仍可点击右上角「一键复制诊断摘要」反馈问题给管理员。';
+        ln.hidden = false;
+      } else if (ln.dataset.reason === 'disabled') {
+        delete ln.dataset.reason;
+        ln.hidden = true;
+      }
+    } catch (e) {
+      if (isAbortError(e) || gen !== agentGen) return;
+      showToast('err', '刷新工作区状态失败：' + (e && e.message ? e.message : String(e)));
+    } finally {
+      if (statusAbort === ctrl) statusAbort = null;
     }
   }
 
   async function loadDiskUsage() {
+    const gen = agentGen;
+    if (diskAbort) diskAbort.abort();
+    const ctrl = new AbortController();
+    diskAbort = ctrl;
     byId('ws-disk').textContent = '统计中…';
     byId('btn-refresh-disk').disabled = true;
     try {
-      const res = await fetch('/cloud-api/v1/me/disk-usage?' + agentQuery(), { credentials: 'same-origin', cache: 'no-store' });
+      const res = await fetch('/cloud-api/v1/me/disk-usage?' + agentQuery(), {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: ctrl.signal,
+      });
+      if (gen !== agentGen) return;
+      if (res.status === 401) {
+        redirectToLogin();
+        return;
+      }
       if (!res.ok) {
         byId('ws-disk').textContent = '统计失败';
         return;
       }
       const d = await res.json();
+      if (gen !== agentGen) return;
       diskData = d;
       const diskQ = Common.computeQuotaState(d.usedBytes, d.quotaBytes);
       byId('ws-disk').textContent = diskQ.hasQuota
@@ -279,14 +356,22 @@
       } else {
         hint.hidden = true;
       }
-    } catch (_) {
+    } catch (e) {
+      if (isAbortError(e) || gen !== agentGen) return;
       byId('ws-disk').textContent = '统计失败';
     } finally {
-      byId('btn-refresh-disk').disabled = false;
+      if (diskAbort === ctrl) {
+        diskAbort = null;
+        byId('btn-refresh-disk').disabled = false;
+      }
     }
   }
 
   async function loadLogs() {
+    const gen = agentGen;
+    if (logsAbort) logsAbort.abort();
+    const ctrl = new AbortController();
+    logsAbort = ctrl;
     const tail = byId('log-tail-select').value || '200';
     const out = byId('logs-output');
     const notice = byId('logs-notice');
@@ -296,15 +381,18 @@
       const res = await fetch('/cloud-api/v1/me/logs?' + agentQuery() + '&tail=' + encodeURIComponent(tail), {
         credentials: 'same-origin',
         cache: 'no-store',
+        signal: ctrl.signal,
       });
+      if (gen !== agentGen) return;
+      if (res.status === 401) {
+        redirectToLogin();
+        return;
+      }
       if (res.status === 403) {
-        const text = (await res.text()).trim();
-        let parsed = null;
-        if (text.startsWith('{')) {
-          try { parsed = JSON.parse(text); } catch (_) {}
-        }
+        const err = await Common.parseApiError(res, '无权查看运行日志');
+        if (gen !== agentGen) return;
         lastLogsText = '';
-        if (parsed && parsed.disabled === true) {
+        if (err.disabled === true || err.code === 'LOGS_DISABLED') {
           notice.className = 'alert alert-warn';
           notice.dataset.reason = 'disabled';
           notice.textContent = '管理员已关闭用户自助查看原始日志功能；你仍可点击「一键复制诊断摘要」向管理员反馈问题。';
@@ -313,29 +401,31 @@
           return;
         }
         delete notice.dataset.reason;
-        if (text.toLowerCase().includes('password change required')) {
+        if (err.code === 'PASSWORD_CHANGE_REQUIRED') {
           notice.className = 'alert alert-warn';
           notice.textContent = '请先修改初始密码后再查看工作区日志。';
           notice.hidden = false;
           out.textContent = '（需先完成初始密码修改）';
           return;
         }
-        const errMsg = (parsed && typeof parsed.error === 'string' && parsed.error.trim()) || text || '无权查看运行日志';
         notice.className = 'alert alert-danger';
-        notice.textContent = errMsg;
+        notice.textContent = err.error || '无权查看运行日志';
         notice.hidden = false;
         out.textContent = '';
         return;
       }
       if (!res.ok) {
+        const err = await Common.parseApiError(res, '读取日志失败');
+        if (gen !== agentGen) return;
         delete notice.dataset.reason;
         notice.className = 'alert alert-danger';
-        notice.textContent = (await res.text()).trim() || '读取日志失败';
+        notice.textContent = err.error || '读取日志失败';
         notice.hidden = false;
         out.textContent = '';
         return;
       }
       const data = await res.json();
+      if (gen !== agentGen) return;
       lastLogsText = data.logs || '';
       if (data.message) {
         delete notice.dataset.reason;
@@ -346,83 +436,104 @@
       out.textContent = lastLogsText || '（暂无输出日志）';
       out.scrollTop = out.scrollHeight;
     } catch (e) {
+      if (isAbortError(e) || gen !== agentGen) return;
       delete notice.dataset.reason;
       notice.className = 'alert alert-danger';
       notice.textContent = '日志请求异常：' + (e && e.message ? e.message : String(e));
       notice.hidden = false;
+    } finally {
+      if (logsAbort === ctrl) logsAbort = null;
     }
   }
 
   async function loadSessions() {
-    const res = await fetch('/cloud-api/v1/me/sessions', { credentials: 'same-origin' });
-    if (!res.ok) return;
-    const data = await res.json();
-    const list = byId('session-list');
-    const sessions = data.sessions || [];
-    if (sessions.length === 0) {
-      list.innerHTML = '<p class="muted-text">暂无活跃会话</p>';
-      return;
-    }
-    list.innerHTML = '';
-    sessions.forEach((s) => {
-      const item = document.createElement('div');
-      item.className = 'session-item';
-      const left = document.createElement('div');
-      const ua = document.createElement('div');
-      ua.className = 'session-ua';
-      ua.textContent = s.userAgent || '未知浏览器/客户端';
-      if (s.isCurrent) {
-        const b = document.createElement('span');
-        b.className = 'badge badge-ok';
-        b.style.marginLeft = '0.5rem';
-        b.textContent = '当前设备';
-        ua.appendChild(b);
+    try {
+      const res = await fetch('/cloud-api/v1/me/sessions', { credentials: 'same-origin' });
+      if (res.status === 401) {
+        redirectToLogin();
+        return;
       }
-      if (s.rememberMe) {
-        const b = document.createElement('span');
-        b.className = 'badge';
-        b.style.marginLeft = '0.4rem';
-        b.textContent = '记住我';
-        ua.appendChild(b);
+      if (!res.ok) {
+        const err = await Common.parseApiError(res, '加载会话列表失败');
+        showToast('err', err.error || '加载会话列表失败');
+        return;
       }
-      const meta = document.createElement('div');
-      meta.className = 'session-meta';
-      meta.textContent = `IP: ${s.ipAddr || '—'} · 最近活跃: ${Common.formatTime(s.lastSeenAt)} · 过期时间: ${Common.formatTime(s.expiresAt)}`;
-      left.appendChild(ua);
-      left.appendChild(meta);
+      const data = await res.json();
+      const list = byId('session-list');
+      const sessions = data.sessions || [];
+      if (sessions.length === 0) {
+        list.innerHTML = '<p class="muted-text">暂无活跃会话</p>';
+        return;
+      }
+      list.innerHTML = '';
+      sessions.forEach((s) => {
+        const item = document.createElement('div');
+        item.className = 'session-item';
+        const left = document.createElement('div');
+        const ua = document.createElement('div');
+        ua.className = 'session-ua';
+        ua.textContent = s.userAgent || '未知浏览器/客户端';
+        if (s.isCurrent) {
+          const b = document.createElement('span');
+          b.className = 'badge badge-ok';
+          b.style.marginLeft = '0.5rem';
+          b.textContent = '当前设备';
+          ua.appendChild(b);
+        }
+        if (s.rememberMe) {
+          const b = document.createElement('span');
+          b.className = 'badge';
+          b.style.marginLeft = '0.4rem';
+          b.textContent = '记住我';
+          ua.appendChild(b);
+        }
+        const meta = document.createElement('div');
+        meta.className = 'session-meta';
+        meta.textContent = `IP: ${s.ipAddr || '—'} · 最近活跃: ${Common.formatTime(s.lastSeenAt)} · 过期时间: ${Common.formatTime(s.expiresAt)}`;
+        left.appendChild(ua);
+        left.appendChild(meta);
 
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn btn-secondary btn-sm';
-      btn.textContent = s.isCurrent ? '退出此设备' : '下线';
-      btn.addEventListener('click', async () => {
-        btn.disabled = true;
-        try {
-          const r = await fetch('/cloud-api/v1/me/sessions/' + encodeURIComponent(s.sessionId), {
-            method: 'DELETE',
-            credentials: 'same-origin',
-          });
-          if (r.ok) {
-            if (s.isCurrent) {
-              window.location.href = '/auth/login';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-secondary btn-sm';
+        btn.textContent = s.isCurrent ? '退出此设备' : '下线';
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          try {
+            const r = await fetch('/cloud-api/v1/me/sessions/' + encodeURIComponent(s.sessionId), {
+              method: 'DELETE',
+              credentials: 'same-origin',
+            });
+            if (r.status === 401) {
+              redirectToLogin();
               return;
             }
-            showToast('ok', '已下线指定设备');
-            loadSessions();
-          } else {
-            showToast('err', (await r.text()).trim() || '下线失败');
+            if (r.ok) {
+              if (s.isCurrent) {
+                window.location.href = '/auth/login';
+                return;
+              }
+              showToast('ok', '已下线指定设备');
+              loadSessions();
+            } else {
+              const err = await Common.parseApiError(r, '下线失败');
+              showToast('err', err.error || '下线失败');
+            }
+          } catch (e) {
+            showToast('err', '下线请求失败：' + (e && e.message ? e.message : String(e)));
+          } finally {
+            btn.disabled = false;
           }
-        } catch (e) {
-          showToast('err', '下线请求失败：' + (e && e.message ? e.message : String(e)));
-        } finally {
-          btn.disabled = false;
-        }
-      });
+        });
 
-      item.appendChild(left);
-      item.appendChild(btn);
-      list.appendChild(item);
-    });
+        item.appendChild(left);
+        item.appendChild(btn);
+        list.appendChild(item);
+      });
+    } catch (e) {
+      if (isAbortError(e)) return;
+      showToast('err', '加载会话列表失败：' + (e && e.message ? e.message : String(e)));
+    }
   }
 
   // ---------- Lifecycle Actions ----------
@@ -448,6 +559,10 @@
     try {
       const url = `/cloud-api/v1/me/${action}?` + agentQuery() + (force ? '&force=1' : '');
       const r = await fetch(url, { method: 'POST', credentials: 'same-origin' });
+      if (r.status === 401) {
+        redirectToLogin();
+        return;
+      }
       if (r.status === 409 && !force) {
         const act = statusData && statusData.activity;
         const detail = act
@@ -470,8 +585,8 @@
         showToast('ok', `工作区已${label}`);
         await loadStatus();
       } else {
-        const errText = (await r.text()).trim();
-        showToast('err', errText || (r.status === 401 ? '登录会话已过期，请重新登录' : `${label}失败`));
+        const err = await Common.parseApiError(r, `${label}失败`);
+        showToast('err', err.error || `${label}失败`);
         await loadStatus();
       }
     } catch (e) {
@@ -513,6 +628,10 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (r.status === 401) {
+        redirectToLogin();
+        return;
+      }
       if (r.ok) {
         const updated = await r.json().catch(() => null);
         if (updated && updated.profile && updated.profile.workspaceUrl) {
@@ -523,7 +642,8 @@
           : '个人资料已保存';
         showMsg(byId('profile-msg'), 'ok', okMsg);
       } else {
-        showMsg(byId('profile-msg'), 'err', (await r.text()).trim() || '保存失败');
+        const err = await Common.parseApiError(r, '保存失败');
+        showMsg(byId('profile-msg'), 'err', err.error || '保存失败');
       }
     } catch (err) {
       showMsg(byId('profile-msg'), 'err', '保存请求失败：' + (err && err.message ? err.message : String(err)));
@@ -548,14 +668,23 @@
           confirmPassword: byId('confirm-password').value,
         }),
       });
+      if (r.status === 401) {
+        redirectToLogin();
+        return;
+      }
       if (r.ok) {
+        const updated = await r.json().catch(() => null);
+        if (updated && updated.workspaceUrl) {
+          byId('btn-open-workspace').href = updated.workspaceUrl;
+        }
         form.reset();
         mustChange = false;
         syncMustChangeUI();
         showMsg(byId('password-msg'), 'ok', '密码已更新，其他设备会话已自动下线');
         loadSessions();
       } else {
-        showMsg(byId('password-msg'), 'err', (await r.text()).trim() || '密码更新失败');
+        const err = await Common.parseApiError(r, '密码更新失败');
+        showMsg(byId('password-msg'), 'err', err.error || '密码更新失败');
       }
     } catch (err) {
       showMsg(byId('password-msg'), 'err', '密码更新请求失败：' + (err && err.message ? err.message : String(err)));
@@ -569,12 +698,17 @@
     btn.disabled = true;
     try {
       const r = await fetch('/cloud-api/v1/me/sessions/revoke-others', { method: 'POST', credentials: 'same-origin' });
+      if (r.status === 401) {
+        redirectToLogin();
+        return;
+      }
       if (r.ok) {
         const d = await r.json();
         showToast('ok', `已下线 ${d.revoked || 0} 个其他设备`);
         loadSessions();
       } else {
-        showToast('err', (await r.text()).trim() || '下线其他设备失败');
+        const err = await Common.parseApiError(r, '下线其他设备失败');
+        showToast('err', err.error || '下线其他设备失败');
       }
     } catch (err) {
       showToast('err', '下线其他设备请求失败：' + (err && err.message ? err.message : String(err)));
@@ -595,11 +729,12 @@
     btn.disabled = true;
     try {
       const r = await fetch('/cloud-api/v1/me/logout-all', { method: 'POST', credentials: 'same-origin' });
-      if (r.ok) {
+      if (r.status === 401 || r.ok) {
         window.location.href = '/auth/login';
         return;
       }
-      showToast('err', (await r.text()).trim() || '退出全部设备失败');
+      const err = await Common.parseApiError(r, '退出全部设备失败');
+      showToast('err', err.error || '退出全部设备失败');
     } catch (err) {
       showToast('err', '退出全部设备请求失败：' + (err && err.message ? err.message : String(err)));
     } finally {
@@ -637,7 +772,11 @@
       status: statusData,
       disk: diskData,
     });
-    await Common.copyToClipboard(text);
+    const copied = await Common.copyToClipboard(text);
+    if (!copied) {
+      showToast('warn', '浏览器限制剪贴板访问，复制失败，请手动复制或切换到 HTTPS 环境');
+      return;
+    }
     const btn = byId('btn-copy-diag');
     if (!btn.dataset.defaultLabel) btn.dataset.defaultLabel = btn.textContent;
     btn.textContent = '已复制 ✓';

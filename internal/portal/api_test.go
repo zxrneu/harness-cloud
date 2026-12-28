@@ -702,8 +702,12 @@ func TestPortalMustChangePasswordMatrix(t *testing.T) {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		req.AddCookie(mustCookie)
 		mux.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden || strings.TrimSpace(rec.Body.String()) != "password change required" {
-			t.Fatalf("MustChangePassword %s %s: got %d %q, want 403 'password change required'", tc.method, tc.path, rec.Code, rec.Body.String())
+		var ae struct {
+			Code  string `json:"code"`
+			Error string `json:"error"`
+		}
+		if rec.Code != http.StatusForbidden || json.Unmarshal(rec.Body.Bytes(), &ae) != nil || ae.Code != "PASSWORD_CHANGE_REQUIRED" || ae.Error != "password change required" {
+			t.Fatalf("MustChangePassword %s %s: got %d %q, want 403 JSON PASSWORD_CHANGE_REQUIRED", tc.method, tc.path, rec.Code, rec.Body.String())
 		}
 	}
 

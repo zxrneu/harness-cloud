@@ -211,3 +211,68 @@ func TestHarnessCloudEnvPrecedenceAndLegacyFallback(t *testing.T) {
 	})
 }
 
+func TestConfigFailFastEnvParsingAndHardening(t *testing.T) {
+	t.Run("PiRoamSharingEnabled defaults to false", func(t *testing.T) {
+		t.Setenv("HARNESS_CLOUD_PI_ROAM_SHARING_ENABLED", "")
+		t.Setenv("DSH_CLOUD_PI_ROAM_SHARING_ENABLED", "")
+		cfg := Default()
+		if cfg.PiRoamSharingEnabled {
+			t.Fatal("expected PiRoamSharingEnabled to default to false")
+		}
+	})
+
+	t.Run("malformed boolean/int/duration env vars fail Validate()", func(t *testing.T) {
+		t.Setenv("HARNESS_CLOUD_ALLOW_SELF_REGISTRATION", "fasle")
+		cfg := Default()
+		cfg.DataDir = t.TempDir()
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "HARNESS_CLOUD_ALLOW_SELF_REGISTRATION") {
+			t.Fatalf("expected fail-fast error mentioning HARNESS_CLOUD_ALLOW_SELF_REGISTRATION, got %v", err)
+		}
+	})
+
+	t.Run("TrustedProxies, LogLevel, PublicBaseURL path, and ContainerImage validation", func(t *testing.T) {
+		cfg := Default()
+		cfg.DataDir = t.TempDir()
+		cfg.TrustedProxies = []string{"127.0.0.1", "10.0.0.0/8", "::1"}
+		cfg.LogLevel = "DEBUG"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.LogLevel != "debug" {
+			t.Fatalf("LogLevel = %q, want debug", cfg.LogLevel)
+		}
+		if len(cfg.TrustedProxies) != 3 || cfg.TrustedProxies[0] != "127.0.0.1/32" || cfg.TrustedProxies[2] != "::1/128" {
+			t.Fatalf("unexpected normalized TrustedProxies: %#v", cfg.TrustedProxies)
+		}
+
+		badProxy := Default()
+		badProxy.DataDir = t.TempDir()
+		badProxy.TrustedProxies = []string{"not-an-ip"}
+		if err := badProxy.Validate(); err == nil || !strings.Contains(err.Error(), "TrustedProxies") {
+			t.Fatalf("expected TrustedProxies error, got %v", err)
+		}
+
+		badPub := Default()
+		badPub.DataDir = t.TempDir()
+		badPub.PublicBaseURL = "https://cloud.example.com/subpath"
+		if err := badPub.Validate(); err == nil || !strings.Contains(err.Error(), "PublicBaseURL") {
+			t.Fatalf("expected PublicBaseURL path error, got %v", err)
+		}
+
+		badImg := Default()
+		badImg.DataDir = t.TempDir()
+		badImg.ContainerImage = "--privileged"
+		if err := badImg.Validate(); err == nil || !strings.Contains(err.Error(), "ContainerImage") {
+			t.Fatalf("expected ContainerImage error, got %v", err)
+		}
+
+		badWS := Default()
+		badWS.DataDir = t.TempDir()
+		badWS.Driver = "local"
+		badWS.DefaultWorkspace = "pi-web"
+		if err := badWS.Validate(); err == nil || !strings.Contains(err.Error(), "Driver=podman") {
+			t.Fatalf("expected Driver=podman error, got %v", err)
+		}
+	})
+}

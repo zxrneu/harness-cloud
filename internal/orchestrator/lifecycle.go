@@ -181,6 +181,10 @@ func (m *Manager) StartWakeAsyncForAgent(tenantID string, agentType store.AgentT
 		m.mu.Unlock()
 		return
 	}
+	if _, pending := m.wakePending[key]; pending {
+		m.mu.Unlock()
+		return
+	}
 	_, isQuiesced := m.quiesced[key]
 	_, isStopping := m.stopping[key]
 	if !isQuiesced && !isStopping && maxRunning > 0 && len(m.active)+len(m.booting) >= maxRunning {
@@ -191,10 +195,16 @@ func (m *Manager) StartWakeAsyncForAgent(tenantID string, agentType store.AgentT
 		return
 	}
 	delete(m.lastError, key)
+	m.wakePending[key] = struct{}{}
 	m.mu.Unlock()
 
 	go func() {
-		_, _ = m.EnsureRunningForAgent(context.Background(), key.TenantID, key.AgentType)
+		defer func() {
+			m.mu.Lock()
+			delete(m.wakePending, key)
+			m.mu.Unlock()
+		}()
+		_, _ = m.EnsureRunningForAgent(m.shutdownCtx, key.TenantID, key.AgentType)
 	}()
 }
 
@@ -368,12 +378,11 @@ func (m *Manager) prepareLLMPatchFile(ctx context.Context, dataDir, tenantID, ll
 	tenantSecrets := filepath.Join(dataDir, "runtime-secrets", tenantID)
 	_ = os.RemoveAll(filepath.Join(tenantSecrets, "secret"))
 	_ = os.RemoveAll(filepath.Join(tenantSecrets, "llm"))
-	_ = os.Remove(filepath.Join(tenantSecrets, "cloud-llm.patch.yml"))
+	_ = os.RemoveAll(filepath.Join(tenantSecrets, "cloud-llm.patch.yml"))
 
 	providers, pErr := m.store.ListLLMProviders(ctx)
 	if pErr != nil {
-		m.logger.Warn("orchestrator: list managed LLM providers failed", "tenant", tenantID, "error", pErr)
-		return "", nil
+		return "", fmt.Errorf("orchestrator: list managed LLM providers: %w", pErr)
 	}
 	rendered := RenderManagedLLMPatch(providers, llmProxyURL)
 	if rendered == "" {
@@ -396,8 +405,7 @@ func (m *Manager) preparePiModelsFile(ctx context.Context, cfg config.Config, te
 	}
 	providers, pErr := m.store.ListLLMProviders(ctx)
 	if pErr != nil {
-		m.logger.Warn("orchestrator: list managed LLM providers for pi failed", "tenant", tenantID, "error", pErr)
-		return "", "", "", nil
+		return "", "", "", fmt.Errorf("orchestrator: list managed LLM providers for pi: %w", pErr)
 	}
 	hasLegacy := strings.TrimSpace(cfg.MasterDeepSeekAPIKey) != ""
 	rendered, err := RenderPiModelsJSON(providers, llmProxyURL, hasLegacy)
@@ -425,126 +433,178 @@ func (m *Manager) StopInstance(ctx context.Context, tenantID string, force bool)
 
 // StopInstanceForAgent gracefully stops a running (tenantID, agentType) instance.
 func (m *Manager) StopInstanceForAgent(ctx context.Context, tenantID string, agentType store.AgentType, force bool) error {
-	return m.stopInstance(ctx, tenantID, agentType, force, 0)
+	return m.stopInstance(ctx, tenantID, agentType, force, 0, false)
 }
 
-func (m *Manager) stopInstance(ctx context.Context, tenantID string, agentType store.AgentType, force bool, requireIdle time.Duration) error {
+func (m *Manager) stopInstance(ctx context.Context, tenantID string, agentType store.AgentType, force bool, requireIdle time.Duration, respectCtxDeadline bool) error {
 	key := instanceKey(tenantID, agentType)
-	var inst *ActiveInstance
-	m.mu.Lock()
 	for {
-		if stopCh, alreadyStopping := m.stopping[key]; alreadyStopping {
-			m.mu.Unlock()
-			select {
-			case <-stopCh:
+		var inst *ActiveInstance
+		m.mu.Lock()
+		for {
+			if stopCh, alreadyStopping := m.stopping[key]; alreadyStopping {
+				m.mu.Unlock()
+				select {
+				case <-stopCh:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			if flight, isBooting := m.booting[key]; isBooting {
+				m.mu.Unlock()
+				select {
+				case <-flight.done:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				m.mu.Lock()
+				continue
+			}
+			var ok bool
+			inst, ok = m.active[key]
+			if !ok {
+				m.mu.Unlock()
 				return nil
-			case <-ctx.Done():
-				return ctx.Err()
+			}
+			break
+		}
+		m.mu.Unlock()
+
+		var nextScheduled *time.Time
+		probeTimeout := 3 * time.Second
+		if respectCtxDeadline {
+			if dl, hasDL := ctx.Deadline(); hasDL {
+				rem := time.Until(dl)
+				if rem <= 0 {
+					return ctx.Err()
+				}
+				if rem/3 < probeTimeout {
+					probeTimeout = rem / 3
+					if probeTimeout < 200*time.Millisecond {
+						probeTimeout = 200 * time.Millisecond
+					}
+				}
 			}
 		}
-		if flight, isBooting := m.booting[key]; isBooting {
-			m.mu.Unlock()
-			select {
-			case <-flight.done:
-			case <-ctx.Done():
-				return ctx.Err()
+		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+		status, probeErr := probeGuest(probeCtx, inst.Handle, inst.GatewaySecret)
+		cancel()
+		if probeErr == nil {
+			if status.ActiveTasks && !force {
+				return ErrActiveTasksBlockStop
 			}
-			m.mu.Lock()
-			continue
+			nextScheduled = parseGuestScheduledAt(status.NextScheduledAt)
 		}
-		var ok bool
-		inst, ok = m.active[key]
-		if !ok {
+
+		m.mu.Lock()
+		cur, still := m.active[key]
+		if !still {
+			if stopCh, isStopping := m.stopping[key]; isStopping {
+				m.mu.Unlock()
+				select {
+				case <-stopCh:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			m.mu.Unlock()
 			return nil
 		}
-		break
-	}
-	m.mu.Unlock()
-
-	var nextScheduled *time.Time
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	status, probeErr := probeGuest(probeCtx, inst.Handle, inst.GatewaySecret)
-	cancel()
-	if probeErr == nil {
-		if status.ActiveTasks && !force {
-			return ErrActiveTasksBlockStop
-		}
-		nextScheduled = parseGuestScheduledAt(status.NextScheduledAt)
-	}
-
-	m.mu.Lock()
-	if cur, still := m.active[key]; !still || cur != inst {
-		if stopCh, isStopping := m.stopping[key]; isStopping {
+		if cur != inst {
+			// Another instance replaced inst while we were probing. For idle reaping, the replacement
+			// is newly started so abort; for explicit stop/shutdown, retry against the current instance.
 			m.mu.Unlock()
-			select {
-			case <-stopCh:
+			if requireIdle > 0 {
 				return nil
-			case <-ctx.Done():
-				return ctx.Err()
 			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			continue
 		}
+		// If fresh traffic arrived while the status probe was in flight, abort idle reaping.
+		if requireIdle > 0 && time.Since(inst.LastTrafficAt) < requireIdle {
+			m.mu.Unlock()
+			return nil
+		}
+		lastTrafficAt := inst.LastTrafficAt
+		delete(m.active, key)
+		stopCh := make(chan struct{})
+		m.stopping[key] = stopCh
 		m.mu.Unlock()
-		return nil
-	}
-	// If fresh traffic arrived while the status probe was in flight, abort idle reaping.
-	if requireIdle > 0 && time.Since(inst.LastTrafficAt) < requireIdle {
-		m.mu.Unlock()
-		return nil
-	}
-	lastTrafficAt := inst.LastTrafficAt
-	delete(m.active, key)
-	stopCh := make(chan struct{})
-	m.stopping[key] = stopCh
-	m.mu.Unlock()
 
-	defer func() {
-		m.mu.Lock()
-		delete(m.stopping, key)
-		close(stopCh)
-		m.mu.Unlock()
-	}()
+		defer func() {
+			m.mu.Lock()
+			delete(m.stopping, key)
+			close(stopCh)
+			m.mu.Unlock()
+		}()
 
-	if probeErr == nil {
-		_ = m.store.UpdateInstance(context.Background(), store.InstanceRecord{
-			TenantID:        tenantID,
-			AgentType:       key.AgentType,
-			State:           store.StateStopping,
-			RuntimeID:       inst.Handle.RuntimeID,
-			Endpoint:        inst.Handle.Endpoint,
-			LastTrafficAt:   lastTrafficAt,
-			NextScheduledAt: nextScheduled,
-		})
-	} else {
-		_ = m.store.UpdateInstanceStateForAgent(context.Background(), tenantID, key.AgentType, store.StateStopping, inst.Handle.RuntimeID, inst.Handle.Endpoint, lastTrafficAt)
-	}
+		if probeErr == nil {
+			_ = m.store.UpdateInstance(context.Background(), store.InstanceRecord{
+				TenantID:        tenantID,
+				AgentType:       key.AgentType,
+				State:           store.StateStopping,
+				RuntimeID:       inst.Handle.RuntimeID,
+				Endpoint:        inst.Handle.Endpoint,
+				LastTrafficAt:   lastTrafficAt,
+				NextScheduledAt: nextScheduled,
+			})
+		} else {
+			_ = m.store.UpdateInstanceStateForAgent(context.Background(), tenantID, key.AgentType, store.StateStopping, inst.Handle.RuntimeID, inst.Handle.Endpoint, lastTrafficAt)
+		}
 
-	m.llmProxy.RevokeInstance(tenantID, string(key.AgentType))
-	// Use a detached timeout once committed to stopping so a disconnected HTTP caller
-	// cannot abort container/process teardown and leave an untracked zombie instance.
-	grace := m.config().StopGracePeriod
-	stopTimeout := grace + 10*time.Second
-	if stopTimeout < 15*time.Second {
-		stopTimeout = 15 * time.Second
-	}
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), stopTimeout)
-	stopErr := m.stopDriverInstance(stopCtx, tenantID, key.AgentType, inst.Handle.RuntimeID, grace)
-	stopCancel()
-	closeHandleTransport(inst.Handle)
+		m.llmProxy.RevokeInstance(tenantID, string(key.AgentType))
+		// During normal HTTP requests, use a detached timeout once committed to stopping so a
+		// disconnected caller cannot abort teardown and leave a zombie instance. During server
+		// Shutdown(), respect the caller's remaining deadline budget so shutdown finishes on time.
+		grace := m.config().StopGracePeriod
+		stopTimeout := grace + 10*time.Second
+		if stopTimeout < 15*time.Second {
+			stopTimeout = 15 * time.Second
+		}
+		var stopCtx context.Context
+		var stopCancel context.CancelFunc
+		if respectCtxDeadline {
+			if dl, hasDL := ctx.Deadline(); hasDL {
+				rem := time.Until(dl)
+				if rem <= 0 {
+					rem = time.Second
+				}
+				if rem < stopTimeout {
+					stopTimeout = rem
+				}
+				if grace > stopTimeout/2 {
+					grace = stopTimeout / 2
+					if grace < time.Second {
+						grace = time.Second
+					}
+				}
+			}
+			stopCtx, stopCancel = context.WithTimeout(ctx, stopTimeout)
+		} else {
+			stopCtx, stopCancel = context.WithTimeout(context.Background(), stopTimeout)
+		}
+		stopErr := m.stopDriverInstance(stopCtx, tenantID, key.AgentType, inst.Handle.RuntimeID, grace)
+		stopCancel()
+		closeHandleTransport(inst.Handle)
 
-	if probeErr == nil {
-		_ = m.store.UpdateInstance(context.Background(), store.InstanceRecord{
-			TenantID:        tenantID,
-			AgentType:       key.AgentType,
-			State:           store.StateStopped,
-			LastTrafficAt:   lastTrafficAt,
-			NextScheduledAt: nextScheduled,
-		})
-	} else {
-		_ = m.store.UpdateInstanceStateForAgent(context.Background(), tenantID, key.AgentType, store.StateStopped, "", "", lastTrafficAt)
+		if probeErr == nil {
+			_ = m.store.UpdateInstance(context.Background(), store.InstanceRecord{
+				TenantID:        tenantID,
+				AgentType:       key.AgentType,
+				State:           store.StateStopped,
+				LastTrafficAt:   lastTrafficAt,
+				NextScheduledAt: nextScheduled,
+			})
+		} else {
+			_ = m.store.UpdateInstanceStateForAgent(context.Background(), tenantID, key.AgentType, store.StateStopped, "", "", lastTrafficAt)
+		}
+		m.logger.Info("tenant instance stopped", "tenant", tenantID, "agent", key.AgentType, "nextScheduledAt", nextScheduled)
+		return stopErr
 	}
-	m.logger.Info("tenant instance stopped", "tenant", tenantID, "agent", key.AgentType, "nextScheduledAt", nextScheduled)
-	return stopErr
 }
 
 // EvictIfUnhealthy probes inst once and, if unreachable, cleans up and evicts it from active tracking
@@ -559,7 +619,18 @@ func (m *Manager) EvictIfUnhealthy(tenantID string, inst *ActiveInstance) {
 		m.mu.Unlock()
 		return
 	}
+	if _, alreadyProbing := m.evicting[key]; alreadyProbing {
+		m.mu.Unlock()
+		return
+	}
+	m.evicting[key] = struct{}{}
 	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		delete(m.evicting, key)
+		m.mu.Unlock()
+	}()
 
 	probeCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	status, probeErr := probeGuest(probeCtx, inst.Handle, inst.GatewaySecret)

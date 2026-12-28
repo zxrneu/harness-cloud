@@ -41,10 +41,12 @@ function makeDynamicConfig(overrides = {}) {
     outboundHttpProxy: '',
     containerImage: 'localhost/dsh-cloud-guest:latest',
     piEnabled: true,
+    piRoamSharingEnabled: false,
     piContainerImage: 'localhost/dsh-cloud-pi:latest',
     defaultWorkspace: 'dsh',
     cubeSandboxTemplateId: '',
     llmProxyContainerHost: 'host.containers.internal',
+    llmProxyAllowAllPaths: false,
     allowSelfRegistration: false,
     workspaceShellEnabled: true,
     allowUserLogs: true,
@@ -52,6 +54,7 @@ function makeDynamicConfig(overrides = {}) {
     rememberSessionTtl: '720h',
     oidcIssuer: '',
     oidcJwksUrl: '',
+    oidcAudience: '',
     upstreamLlmBaseUrl: 'https://api.deepseek.com',
     hasMasterDeepSeekApiKey: true,
     masterDeepSeekApiKeyPreview: 'sk-***abcd',
@@ -74,13 +77,13 @@ function makeConfigResponse(overrides = {}) {
 }
 
 describe('CONFIG_FIELDS catalog integrity', () => {
-  it('contains exactly 30 unique fields across 4 groups with 12 essential fields', () => {
-    assert.equal(CONFIG_FIELDS.length, 30);
-    assert.equal(Object.keys(FIELD_BY_KEY).length, 30);
+  it('contains exactly 33 unique fields across 4 groups with 12 essential fields', () => {
+    assert.equal(CONFIG_FIELDS.length, 33);
+    assert.equal(Object.keys(FIELD_BY_KEY).length, 33);
     assert.deepEqual(CONFIG_GROUPS, ['lifecycle', 'quotas', 'network', 'auth']);
 
     const byGroup = CONFIG_GROUPS.map((g) => CONFIG_FIELDS.filter((f) => f.group === g).length);
-    assert.deepEqual(byGroup, [7, 7, 6, 10]);
+    assert.deepEqual(byGroup, [7, 7, 8, 11]);
     assert.equal(CONFIG_FIELDS.filter((f) => f.essential).length, 12);
 
     for (const f of CONFIG_FIELDS) {
@@ -275,6 +278,8 @@ describe('display, unit conversion, and filter helpers', () => {
 
     assert.equal(isDriverIgnoredField('containerImage', 'podman'), false);
     assert.equal(isDriverIgnoredField('containerImage', 'local'), true);
+    assert.equal(isDriverIgnoredField('piRoamSharingEnabled', 'podman'), false);
+    assert.equal(isDriverIgnoredField('piRoamSharingEnabled', 'local'), true);
     assert.equal(isDriverIgnoredField('cubeSandboxTemplateId', 'cubesandbox'), false);
     assert.equal(isDriverIgnoredField('cubeSandboxTemplateId', 'podman'), true);
     assert.equal(isDriverIgnoredField('defaultCpuMilli', 'local'), true);

@@ -102,6 +102,11 @@ type quiesceEntry struct {
 	deleted bool
 }
 
+type schedBackoffState struct {
+	failures    int
+	nextRetryAt time.Time
+}
+
 // Manager owns per-tenant multi-agent instance lifecycles, singleflight cold starts, idle reaping, and schedule wakeups.
 type Manager struct {
 	cfgMu    sync.RWMutex
@@ -116,12 +121,16 @@ type Manager struct {
 
 	reaperResetCh chan struct{}
 	schedResetCh  chan struct{}
+	schedSem      chan struct{}
 
 	mu           sync.Mutex
 	active       map[store.InstanceKey]*ActiveInstance
 	booting      map[store.InstanceKey]*bootFlight
 	stopping     map[store.InstanceKey]chan struct{}
 	quiesced     map[store.InstanceKey]*quiesceEntry
+	evicting     map[store.InstanceKey]struct{}
+	wakePending  map[store.InstanceKey]struct{}
+	schedBackoff map[store.InstanceKey]schedBackoffState
 	lastError    map[store.InstanceKey]string
 	shuttingDown bool
 }
@@ -142,10 +151,14 @@ func NewManager(cfg config.Config, st *store.Store, driver runtime.RuntimeDriver
 		shutdownCancel: shutdownCancel,
 		reaperResetCh:  make(chan struct{}, 1),
 		schedResetCh:   make(chan struct{}, 1),
+		schedSem:       make(chan struct{}, 4),
 		active:         make(map[store.InstanceKey]*ActiveInstance),
 		booting:        make(map[store.InstanceKey]*bootFlight),
 		stopping:       make(map[store.InstanceKey]chan struct{}),
 		quiesced:       make(map[store.InstanceKey]*quiesceEntry),
+		evicting:       make(map[store.InstanceKey]struct{}),
+		wakePending:    make(map[store.InstanceKey]struct{}),
+		schedBackoff:   make(map[store.InstanceKey]schedBackoffState),
 		lastError:      make(map[store.InstanceKey]string),
 	}
 }
@@ -261,6 +274,11 @@ func (m *Manager) UpdateConfig(next config.Config) {
 	m.cfg = next
 	m.cfgMu.Unlock()
 
+	// Clear any schedule-wake backoff so config fixes (e.g. image, quota, LLM settings) take effect promptly.
+	m.mu.Lock()
+	clear(m.schedBackoff)
+	m.mu.Unlock()
+
 	if prev.IdleCheckInterval != next.IdleCheckInterval {
 		select {
 		case m.reaperResetCh <- struct{}{}:
@@ -298,7 +316,8 @@ func (m *Manager) stopDriverInstance(ctx context.Context, tenantID string, agent
 	return m.driver.Stop(ctx, tenantID, runtimeID, grace)
 }
 
-// ReconcileOnStartup stops orphaned containers from a previous dsh-cloud run and resets transient DB states.
+// ReconcileOnStartup stops orphaned containers from a previous dsh-cloud run, sweeps stale
+// per-boot runtime-secrets directories, and resets transient DB states.
 func (m *Manager) ReconcileOnStartup(ctx context.Context) error {
 	managed, err := m.driver.ListManaged(ctx)
 	if err != nil {
@@ -309,6 +328,16 @@ func (m *Manager) ReconcileOnStartup(ctx context.Context) error {
 			m.logger.Info("reconcile: stopping orphaned managed instance", "tenant", item.TenantID, "agent", agent, "runtimeId", item.RuntimeID)
 			if stopErr := m.stopDriverInstance(ctx, item.TenantID, agent, item.RuntimeID, m.config().StopGracePeriod); stopErr != nil {
 				m.logger.Warn("reconcile: stop orphaned instance failed", "tenant", item.TenantID, "agent", agent, "error", stopErr)
+			}
+		}
+	}
+	if dataDir := m.config().DataDir; dataDir != "" {
+		secretsDir := filepath.Join(dataDir, "runtime-secrets")
+		if entries, readErr := os.ReadDir(secretsDir); readErr == nil {
+			for _, ent := range entries {
+				if rmErr := removeContainedSubdir(secretsDir, ent.Name()); rmErr != nil {
+					m.logger.Warn("reconcile: cleanup stale runtime-secrets failed", "entry", ent.Name(), "error", rmErr)
+				}
 			}
 		}
 	}
@@ -372,16 +401,34 @@ func (m *Manager) EnsureTenantRecordForAgent(ctx context.Context, tenantID strin
 	}
 	key := instanceKey(tenantID, agentType)
 	m.mu.Lock()
-	_, isQuiesced := m.quiesced[key]
-	m.mu.Unlock()
-	if isQuiesced {
+	if qEntry, isQuiesced := m.quiesced[key]; isQuiesced {
+		deleted := qEntry.deleted
+		m.mu.Unlock()
+		if deleted {
+			return store.TenantRecord{}, ErrTenantDeleted
+		}
 		return m.store.GetTenant(ctx, tenantID)
 	}
+	m.mu.Unlock()
+
 	cfg := m.config()
 	vol, volErr := m.driver.EnsureVolume(ctx, tenantID, cfg.DefaultDiskQuotaBytes)
 	if volErr != nil {
 		return store.TenantRecord{}, volErr
 	}
+
+	// Re-check quiesce before touching SQLite so a concurrent DeleteTenant cannot be resurrected.
+	m.mu.Lock()
+	if qEntry, isQuiesced := m.quiesced[key]; isQuiesced {
+		deleted := qEntry.deleted
+		m.mu.Unlock()
+		if deleted {
+			return store.TenantRecord{}, ErrTenantDeleted
+		}
+		return m.store.GetTenant(ctx, tenantID)
+	}
+	m.mu.Unlock()
+
 	return m.store.EnsureTenantForAgent(ctx, store.TenantRecord{
 		TenantID:       tenantID,
 		NodeID:         cfg.NodeID,
@@ -507,25 +554,53 @@ func (m *Manager) RefreshRunningInstances(ctx context.Context, force bool) Refre
 		SkippedActive: []string{},
 		Failed:        []string{},
 	}
+	if len(keys) == 0 {
+		return summary
+	}
+
+	const maxRefreshConcurrency = 4
+	sem := make(chan struct{}, maxRefreshConcurrency)
+	var sumMu sync.Mutex
+	var wg sync.WaitGroup
 	for _, k := range keys {
 		label := k.TenantID
 		if k.AgentType != store.AgentDSH {
 			label = k.TenantID + ":" + string(k.AgentType)
 		}
-		if err := m.StopInstanceForAgent(ctx, k.TenantID, k.AgentType, force); err != nil {
-			if errors.Is(err, ErrActiveTasksBlockStop) {
-				summary.SkippedActive = append(summary.SkippedActive, label)
-				continue
+		select {
+		case <-ctx.Done():
+			sumMu.Lock()
+			summary.Failed = append(summary.Failed, label+": "+ctx.Err().Error())
+			sumMu.Unlock()
+			continue
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(target store.InstanceKey, lbl string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := m.StopInstanceForAgent(ctx, target.TenantID, target.AgentType, force); err != nil {
+				sumMu.Lock()
+				if errors.Is(err, ErrActiveTasksBlockStop) {
+					summary.SkippedActive = append(summary.SkippedActive, lbl)
+				} else {
+					summary.Failed = append(summary.Failed, lbl+": "+err.Error())
+				}
+				sumMu.Unlock()
+				return
 			}
-			summary.Failed = append(summary.Failed, label+": "+err.Error())
-			continue
-		}
-		if _, err := m.EnsureRunningForAgent(ctx, k.TenantID, k.AgentType); err != nil {
-			summary.Failed = append(summary.Failed, label+": "+err.Error())
-			continue
-		}
-		summary.Restarted = append(summary.Restarted, label)
+			if _, err := m.EnsureRunningForAgent(ctx, target.TenantID, target.AgentType); err != nil {
+				sumMu.Lock()
+				summary.Failed = append(summary.Failed, lbl+": "+err.Error())
+				sumMu.Unlock()
+				return
+			}
+			sumMu.Lock()
+			summary.Restarted = append(summary.Restarted, lbl)
+			sumMu.Unlock()
+		}(k, label)
 	}
+	wg.Wait()
 	return summary
 }
 
@@ -548,7 +623,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 		wg.Add(1)
 		go func(key store.InstanceKey) {
 			defer wg.Done()
-			_ = m.StopInstanceForAgent(ctx, key.TenantID, key.AgentType, true)
+			_ = m.stopInstance(ctx, key.TenantID, key.AgentType, true, 0, true)
 		}(k)
 	}
 	wg.Wait()

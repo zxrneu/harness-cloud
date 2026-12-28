@@ -759,8 +759,8 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
           credentials: 'same-origin',
         });
         if (!res.ok) {
-          const msg = (await res.text()).trim();
-          err.textContent = Common.formatFriendlyWakeError(msg, {
+          const parsed = await Common.parseApiError(res, '唤醒失败，请稍后重试');
+          err.textContent = Common.formatFriendlyWakeError(parsed.error, {
             emptyMessage: '唤醒失败，请稍后重试',
             capacityMessage: '当前节点并发工作区已达上限，请稍后再试或联系管理员。',
             prefix: '',
@@ -869,8 +869,8 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
           return;
         }
         if (!res.ok) {
-          const msg = (await res.text()).trim();
-          this.setActionMsg('danger', msg || (map[action] + '失败'));
+          const parsed = await Common.parseApiError(res, map[action] + '失败');
+          this.setActionMsg('danger', parsed.error || (map[action] + '失败'));
           await this.pollStatus(true);
           return;
         }
@@ -913,13 +913,9 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
           cache: 'no-store',
         });
         if (res.status === 403) {
-          const text = (await res.text()).trim();
-          let parsed = null;
-          if (text.startsWith('{')) {
-            try { parsed = JSON.parse(text); } catch (_) {}
-          }
+          const parsed = await Common.parseApiError(res, '无权查看运行日志');
           this.lastLogsText = '';
-          if (parsed && parsed.disabled === true) {
+          if (parsed.disabled === true || parsed.code === 'LOGS_DISABLED') {
             note.className = 'note warn';
             note.textContent = '管理员已关闭用户自助查看原始日志功能；你仍可使用上方「复制诊断信息」向管理员反馈问题。';
             note.hidden = false;
@@ -927,24 +923,23 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
             this.logsLoaded = true;
             return;
           }
-          if (text.toLowerCase().includes('password change required')) {
+          if (parsed.code === 'PASSWORD_CHANGE_REQUIRED') {
             note.className = 'note warn';
             note.textContent = '请先修改初始密码后再查看工作区日志。';
             note.hidden = false;
             out.textContent = '（需先完成初始密码修改）';
             return;
           }
-          const errMsg = (parsed && typeof parsed.error === 'string' && parsed.error.trim()) || text || '无权查看运行日志';
           note.className = 'note danger';
-          note.textContent = errMsg;
+          note.textContent = parsed.error || '无权查看运行日志';
           note.hidden = false;
           out.textContent = '';
           return;
         }
         if (!res.ok) {
-          const msg = (await res.text()).trim();
+          const parsed = await Common.parseApiError(res, '读取日志失败');
           note.className = 'note danger';
-          note.textContent = msg || '读取日志失败';
+          note.textContent = parsed.error || '读取日志失败';
           note.hidden = false;
           out.textContent = '';
           return;

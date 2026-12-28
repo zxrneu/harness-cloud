@@ -44,6 +44,7 @@ type DynamicOverrides struct {
 	DefaultWorkspace       *string `json:"defaultWorkspace,omitempty"`
 	CubeSandboxTemplateID  *string `json:"cubeSandboxTemplateId,omitempty"`
 	LLMProxyContainerHost  *string `json:"llmProxyContainerHost,omitempty"`
+	LLMProxyAllowAllPaths  *bool   `json:"llmProxyAllowAllPaths,omitempty"`
 	AllowSelfRegistration  *bool   `json:"allowSelfRegistration,omitempty"`
 	WorkspaceShellEnabled  *bool   `json:"workspaceShellEnabled,omitempty"`
 	AllowUserLogs          *bool   `json:"allowUserLogs,omitempty"`
@@ -51,6 +52,7 @@ type DynamicOverrides struct {
 	RememberSessionTTL     *string `json:"rememberSessionTtl,omitempty"`
 	OIDCIssuer             *string `json:"oidcIssuer,omitempty"`
 	OIDCJWKSURL            *string `json:"oidcJwksUrl,omitempty"`
+	OIDCAudience           *string `json:"oidcAudience,omitempty"`
 	UpstreamLLMBaseURL     *string `json:"upstreamLlmBaseUrl,omitempty"`
 	MasterDeepSeekAPIKey   *string `json:"masterDeepSeekApiKey,omitempty"`
 }
@@ -462,8 +464,13 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		*norm.DefaultWorkspace = v
 		merged.DefaultWorkspace = v
 	}
-	if !merged.PiEnabled && merged.DefaultWorkspace != "dsh" {
-		return DynamicOverrides{}, Config{}, errors.New("defaultWorkspace requires piEnabled=true when set to pi-web or pi-roam")
+	if merged.DefaultWorkspace != "dsh" {
+		if !merged.PiEnabled {
+			return DynamicOverrides{}, Config{}, errors.New("defaultWorkspace requires piEnabled=true when set to pi-web or pi-roam")
+		}
+		if merged.Driver != "podman" {
+			return DynamicOverrides{}, Config{}, errors.New("defaultWorkspace requires driver=podman when set to pi-web or pi-roam")
+		}
 	}
 	if norm.CubeSandboxTemplateID != nil {
 		v := strings.TrimSpace(*norm.CubeSandboxTemplateID)
@@ -484,6 +491,7 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		*norm.LLMProxyContainerHost = v
 		merged.LLMProxyContainerHost = v
 	}
+	applyBool(norm.LLMProxyAllowAllPaths, &merged.LLMProxyAllowAllPaths)
 
 	applyBool(norm.AllowSelfRegistration, &merged.AllowSelfRegistration)
 	applyBool(norm.WorkspaceShellEnabled, &merged.WorkspaceShellEnabled)
@@ -499,6 +507,14 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 	}
 	if err := applyURL(norm.OIDCJWKSURL, &merged.OIDCJWKSURL, true, false, []string{"http", "https"}, "oidcJwksUrl must be empty or a valid http:// or https:// URL"); err != nil {
 		return DynamicOverrides{}, Config{}, err
+	}
+	if norm.OIDCAudience != nil {
+		v := strings.TrimSpace(*norm.OIDCAudience)
+		if strings.ContainsAny(v, " \t\r\n") {
+			return DynamicOverrides{}, Config{}, errors.New("oidcAudience must not contain whitespace")
+		}
+		*norm.OIDCAudience = v
+		merged.OIDCAudience = v
 	}
 	if err := applyURL(norm.UpstreamLLMBaseURL, &merged.UpstreamLLMBaseURL, false, true, []string{"http", "https"}, "upstreamLlmBaseUrl must be a valid http:// or https:// URL"); err != nil {
 		return DynamicOverrides{}, Config{}, err
@@ -739,6 +755,10 @@ func writeOverridesAtomic(path string, overrides DynamicOverrides) error {
 		return fmt.Errorf("config: replace %s: %w", RuntimeConfigFilename, err)
 	}
 	_ = os.Chmod(path, 0o600)
+	if df, err := os.Open(dir); err == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
 	success = true
 	return nil
 }

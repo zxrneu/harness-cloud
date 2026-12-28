@@ -1,4 +1,12 @@
-import { askConfirm, byId, fetchJSON, notifyAuthExpired, showRefreshBanner, showToast } from './dom.js';
+import {
+  askConfirm,
+  byId,
+  fetchJSON,
+  notifyAuthExpired,
+  parseErrorResponseText,
+  showRefreshBanner,
+  showToast,
+} from './dom.js';
 import { errorMessage, esc, parseDownloadFilename } from './format.js';
 import {
   LEVELS,
@@ -351,7 +359,9 @@ export function initLLMView(): LLMViewController {
       byId<HTMLDivElement>('discover-box').hidden = true;
     });
 
-    byId<HTMLButtonElement>('btn-discover').addEventListener('click', async () => {
+    const discoverBtn = byId<HTMLButtonElement>('btn-discover');
+    discoverBtn.addEventListener('click', async () => {
+      if (discoverBtn.disabled) return;
       const payload = {
         providerId: byId<HTMLInputElement>('f-id').value.trim(),
         protocol: byId<HTMLSelectElement>('f-protocol').value,
@@ -362,6 +372,9 @@ export function initLLMView(): LLMViewController {
         showToast('请先填写上游 Base URL', false);
         return;
       }
+      discoverBtn.disabled = true;
+      const prevLabel = discoverBtn.textContent ?? '从上游拉取';
+      discoverBtn.textContent = '拉取中…';
       showToast('正在从上游拉取可用模型…', true);
       try {
         const data = await fetchJSON<{ models?: LLMModelSpec[] }>('/cloud-api/v1/admin/llm/discover-models', {
@@ -375,6 +388,9 @@ export function initLLMView(): LLMViewController {
         showToast(`拉取到 ${discovered.length} 个上游模型`, true);
       } catch (err) {
         showToast(`拉取模型失败：${errorMessage(err)}`, false);
+      } finally {
+        discoverBtn.disabled = false;
+        discoverBtn.textContent = prevLabel;
       }
     });
 
@@ -414,8 +430,8 @@ export function initLLMView(): LLMViewController {
       });
       if (!resp.ok) {
         if (resp.status === 401) notifyAuthExpired();
-        const msg = (await resp.text()).trim();
-        throw new Error(msg || `HTTP ${resp.status}`);
+        const parsed = parseErrorResponseText(await resp.text(), `HTTP ${resp.status}`);
+        throw new Error(parsed.message);
       }
       const blob = await resp.blob();
       const fallbackName = providerId
@@ -483,8 +499,10 @@ export function initLLMView(): LLMViewController {
       }
     });
 
+    const saveBtn = byId<HTMLButtonElement>('btn-save-provider');
     providerForm.addEventListener('submit', async (ev: SubmitEvent) => {
       ev.preventDefault();
+      if (saveBtn.disabled) return;
       const id = byId<HTMLInputElement>('f-id').value.trim();
       const payload = buildUpsertProviderPayload(
         {
@@ -498,6 +516,9 @@ export function initLLMView(): LLMViewController {
         },
         draftModels,
       );
+      saveBtn.disabled = true;
+      const prevLabel = saveBtn.textContent ?? '保存提供商';
+      saveBtn.textContent = '保存中…';
       try {
         await fetchJSON(`/cloud-api/v1/admin/llm/providers/${encodeURIComponent(id)}`, {
           method: 'PUT',
@@ -509,6 +530,9 @@ export function initLLMView(): LLMViewController {
         await loadProviders();
       } catch (err) {
         showToast(`保存失败：${errorMessage(err)}`, false);
+      } finally {
+        saveBtn.disabled = false;
+        saveBtn.textContent = prevLabel;
       }
     });
 

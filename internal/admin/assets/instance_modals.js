@@ -6,6 +6,8 @@ export function createInstanceModals(deps) {
     const createDialog = byId('create-tenant-dialog');
     const createForm = byId('create-tenant-form');
     const ctIdInput = byId('ct-id');
+    const ctAgentWrap = byId('ct-agent-wrap');
+    const ctAgentSelect = byId('ct-agent-type');
     const ctTokenInput = byId('ct-token-quota');
     const ctDiskNumInput = byId('ct-disk-num');
     const ctDiskUnitSelect = byId('ct-disk-unit');
@@ -25,6 +27,9 @@ export function createInstanceModals(deps) {
         const { tokenQuota, diskQuotaBytes } = deps.getDefaults();
         createForm.reset();
         ctErrorEl.hidden = true;
+        const piAvailable = deps.isPiAvailable();
+        ctAgentWrap.hidden = !piAvailable;
+        ctAgentSelect.value = 'dsh';
         ctTokenInput.placeholder =
             tokenQuota > 0 ? `默认：${tokenQuota.toLocaleString('en-US')}` : '默认：0（不限）';
         ctDiskNumInput.placeholder =
@@ -75,6 +80,7 @@ export function createInstanceModals(deps) {
             ctErrorEl.hidden = true;
             const checked = validateCreateTenantInput({
                 tenantId: ctIdInput.value,
+                agentType: deps.isPiAvailable() ? ctAgentSelect.value : undefined,
                 tokenQuotaRaw: ctTokenInput.value,
                 diskNumRaw: ctDiskNumInput.value,
                 diskUnit: ctDiskUnitSelect.value,

@@ -24,7 +24,7 @@ func serveWakingPage(w http.ResponseWriter, tenantID string) {
 func serveWakingPageForWorkspace(w http.ResponseWriter, tenantID string, ws store.WorkspaceKind, targetURL string) {
 	ws = store.NormalizeWorkspaceKindOrDefault(string(ws))
 	agent := store.AgentForWorkspace(ws)
-	if targetURL == "" {
+	if !isSafeRelativeRedirect(targetURL) {
 		if ws == store.WorkspaceDSH {
 			targetURL = "/u/" + tenantID + "/"
 		} else if ws == store.WorkspacePiRoam {
@@ -48,6 +48,10 @@ func serveWakingPageForWorkspace(w http.ResponseWriter, tenantID string, ws stor
 		serviceLabel = "Pi Agent"
 	}
 
+	tenantJSON, _ := json.Marshal(tenantID)
+	agentJSON, _ := json.Marshal(string(agent))
+	targetJSON, _ := json.Marshal(targetURL)
+
 	r := strings.NewReplacer(
 		"{{TENANT_ID}}", html.EscapeString(tenantID),
 		"{{AGENT_TYPE}}", html.EscapeString(string(agent)),
@@ -55,6 +59,9 @@ func serveWakingPageForWorkspace(w http.ResponseWriter, tenantID string, ws stor
 		"{{VOLUME_HINT}}", html.EscapeString(volumeHint),
 		"{{SERVICE_LABEL}}", html.EscapeString(serviceLabel),
 		"{{TARGET_URL}}", html.EscapeString(targetURL),
+		"{{TENANT_ID_JSON}}", string(tenantJSON),
+		"{{AGENT_TYPE_JSON}}", string(agentJSON),
+		"{{TARGET_URL_JSON}}", string(targetJSON),
 	)
 	rendered := r.Replace(wakingPageTemplate)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -64,7 +71,7 @@ func serveWakingPageForWorkspace(w http.ResponseWriter, tenantID string, ws stor
 }
 
 func serveGuestWakingPage(w http.ResponseWriter, tenantID, targetURL string) {
-	if targetURL == "" || !strings.HasPrefix(targetURL, "/") || strings.HasPrefix(targetURL, "//") {
+	if !isSafeRelativeRedirect(targetURL) {
 		targetURL = "/r/" + tenantID + "/"
 	}
 	statusURLJSON, _ := json.Marshal("/r/" + tenantID + "/_status")

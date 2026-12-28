@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
@@ -25,9 +27,49 @@ const (
 	argon2KeyLen  uint32 = 32
 	argon2SaltLen        = 16
 
+	// Defensive upper bounds for stored PHC Argon2id parameters to prevent corrupted rows from causing OOM/CPU DoS.
+	argon2MaxMemory  uint32 = 256 * 1024 // 256 MiB
+	argon2MaxTime    uint32 = 10
+	argon2MaxThreads uint8  = 8
+	argon2MaxKeyLen         = 128
+	argon2MaxSaltLen        = 64
+
 	minPasswordRunes = 8
 	maxPasswordRunes = 128
 )
+
+var (
+	argon2SemOnce sync.Once
+	argon2Sem     chan struct{}
+)
+
+// ErrPasswordHashBusy indicates the Argon2id concurrency budget is currently saturated.
+var ErrPasswordHashBusy = errors.New("auth: password verification busy, retry shortly")
+
+func acquireArgon2Slot(timeout time.Duration) (func(), bool) {
+	argon2SemOnce.Do(func() {
+		n := runtime.NumCPU()
+		if n < 2 {
+			n = 2
+		}
+		if n > 8 {
+			n = 8
+		}
+		argon2Sem = make(chan struct{}, n)
+	})
+	if timeout <= 0 {
+		argon2Sem <- struct{}{}
+		return func() { <-argon2Sem }, true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case argon2Sem <- struct{}{}:
+		return func() { <-argon2Sem }, true
+	case <-timer.C:
+		return nil, false
+	}
+}
 
 var (
 	usernamePattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,31}$`)
@@ -109,8 +151,15 @@ func ValidateDisplayName(name string) error {
 	return nil
 }
 
-// HashPassword derives a PHC-formatted Argon2id password hash with a fresh 16-byte random salt.
+// HashPassword derives a PHC-formatted Argon2id password hash with a fresh 16-byte random salt,
+// bounded by the global Argon2id concurrency semaphore to prevent OOM spikes.
 func HashPassword(password string) (string, error) {
+	release, ok := acquireArgon2Slot(5 * time.Second)
+	if !ok {
+		return "", ErrPasswordHashBusy
+	}
+	defer release()
+
 	salt := make([]byte, argon2SaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("auth: generate salt: %w", err)
@@ -127,7 +176,8 @@ func HashPassword(password string) (string, error) {
 	), nil
 }
 
-// VerifyPassword verifies a plaintext password against a PHC-formatted Argon2id hash in constant time.
+// VerifyPassword verifies a plaintext password against a PHC-formatted Argon2id hash in constant time,
+// enforcing defensive parameter upper bounds and global concurrency limits.
 func VerifyPassword(password, encodedHash string) bool {
 	parts := strings.Split(encodedHash, "$")
 	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
@@ -154,7 +204,7 @@ func VerifyPassword(password, encodedHash string) bool {
 		case "t":
 			iterations = uint32(n)
 		case "p":
-			if n == 0 || n > 255 {
+			if n == 0 || n > uint64(argon2MaxThreads) {
 				return false
 			}
 			threads = uint8(n)
@@ -162,17 +212,23 @@ func VerifyPassword(password, encodedHash string) bool {
 			return false
 		}
 	}
-	if memory == 0 || iterations == 0 || threads == 0 {
+	if memory == 0 || memory > argon2MaxMemory || iterations == 0 || iterations > argon2MaxTime || threads == 0 {
 		return false
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil || len(salt) < 8 {
+	if err != nil || len(salt) < 8 || len(salt) > argon2MaxSaltLen {
 		return false
 	}
 	expected, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil || len(expected) == 0 {
+	if err != nil || len(expected) == 0 || len(expected) > argon2MaxKeyLen {
 		return false
 	}
+	release, ok := acquireArgon2Slot(5 * time.Second)
+	if !ok {
+		return false
+	}
+	defer release()
+
 	actual := argon2.IDKey([]byte(password), salt, iterations, memory, threads, uint32(len(expected)))
 	return subtle.ConstantTimeCompare(actual, expected) == 1
 }

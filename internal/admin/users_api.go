@@ -77,16 +77,43 @@ type deleteAdminUserRequest struct {
 	ConfirmUsername string `json:"confirmUsername,omitempty"`
 }
 
+func (h *Handler) toAdminUserView(rec store.AdminUserRecord) adminUserView {
+	state := rec.TenantState
+	if h.manager != nil {
+		if _, running := h.manager.GetRunningForAgent(rec.User.Username, store.AgentDSH); running {
+			state = store.StateRunning
+		} else if _, running := h.manager.GetRunningForAgent(rec.User.Username, store.AgentPi); running {
+			state = store.StateRunning
+		}
+	}
+	return adminUserView{
+		Username:           rec.User.Username,
+		DisplayName:        rec.User.DisplayName,
+		Email:              rec.User.Email,
+		Status:             rec.User.Status,
+		MustChangePassword: rec.User.MustChangePassword,
+		ActiveSessionCount: rec.ActiveSessionCount,
+		HasTenant:          rec.HasTenant,
+		TenantState:        state,
+		LLMTokenQuota:      rec.LLMTokenQuota,
+		LLMTokensUsed:      rec.LLMTokensUsed,
+		DiskQuotaBytes:     rec.DiskQuotaBytes,
+		LastLoginAt:        rec.User.LastLoginAt,
+		CreatedAt:          rec.User.CreatedAt,
+		UpdatedAt:          rec.User.UpdatedAt,
+	}
+}
+
 func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	rows, err := h.store.ListAdminUsers(r.Context(), now)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	unboundRows, err := h.store.ListUnboundTenants(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 
@@ -97,34 +124,13 @@ func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		SelfRegistrationOn: h.auth.AllowSelfRegistration(),
 	}
 	for _, rec := range rows {
-		state := rec.TenantState
-		if h.manager != nil {
-			if _, running := h.manager.GetRunning(rec.User.Username); running {
-				state = store.StateRunning
-			}
-		}
 		if rec.User.Status == store.UserActive {
 			resp.Active++
 		} else {
 			resp.Disabled++
 		}
 		resp.TotalSessions += rec.ActiveSessionCount
-		resp.Users = append(resp.Users, adminUserView{
-			Username:           rec.User.Username,
-			DisplayName:        rec.User.DisplayName,
-			Email:              rec.User.Email,
-			Status:             rec.User.Status,
-			MustChangePassword: rec.User.MustChangePassword,
-			ActiveSessionCount: rec.ActiveSessionCount,
-			HasTenant:          rec.HasTenant,
-			TenantState:        state,
-			LLMTokenQuota:      rec.LLMTokenQuota,
-			LLMTokensUsed:      rec.LLMTokensUsed,
-			DiskQuotaBytes:     rec.DiskQuotaBytes,
-			LastLoginAt:        rec.User.LastLoginAt,
-			CreatedAt:          rec.User.CreatedAt,
-			UpdatedAt:          rec.User.UpdatedAt,
-		})
+		resp.Users = append(resp.Users, h.toAdminUserView(rec))
 	}
 	for _, ut := range unboundRows {
 		resp.UnboundTenants = append(resp.UnboundTenants, unboundTenantView{
@@ -140,7 +146,7 @@ func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	var req createAdminUserRequest
 	if err := httputil.DecodeJSON(w, r, 32<<10, &req); err != nil {
-		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
 		return
 	}
 	username := auth.NormalizeUsername(req.Username)
@@ -148,41 +154,41 @@ func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	// standard ValidateUsername rules for brand new usernames.
 	if _, existingTenantErr := h.store.GetTenant(r.Context(), username); existingTenantErr == nil {
 		if err := auth.ValidateTenantID(username); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 	} else {
 		if err := auth.ValidateUsername(username); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 	}
 	displayName := strings.TrimSpace(req.DisplayName)
 	email := strings.TrimSpace(req.Email)
 	if err := auth.ValidateDisplayName(displayName); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 	if err := auth.ValidateEmail(email); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 	if err := auth.ValidatePassword(req.Password); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 	if req.LLMTokenQuota != nil && *req.LLMTokenQuota < 0 {
-		http.Error(w, "llmTokenQuota must be >= 0", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "llmTokenQuota must be >= 0")
 		return
 	}
 	if req.DiskQuotaBytes != nil && *req.DiskQuotaBytes < 0 {
-		http.Error(w, "diskQuotaBytes must be >= 0", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "diskQuotaBytes must be >= 0")
 		return
 	}
 
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
-		http.Error(w, "failed to hash password", http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, "failed to hash password")
 		return
 	}
 
@@ -195,7 +201,7 @@ func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	if h.manager != nil {
 		tenantRec, err = h.manager.PrepareTenantRecord(r.Context(), username, req.LLMTokenQuota, req.DiskQuotaBytes)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 			return
 		}
 	}
@@ -210,17 +216,17 @@ func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}, tenantRec, true)
 	if err != nil {
 		if errors.Is(err, store.ErrUserAlreadyExists) {
-			http.Error(w, "user already exists", http.StatusConflict)
+			httputil.WriteAPIError(w, http.StatusConflict, httputil.ErrCodeConflict, "user already exists")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 
 	tenantState := store.StateStopped
 	if req.StartNow && h.manager != nil {
 		if _, err := h.manager.EnsureRunning(r.Context(), username); err != nil {
-			http.Error(w, "user created, but failed to start instance: "+err.Error(), http.StatusServiceUnavailable)
+			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, "user created, but failed to start instance: "+err.Error())
 			return
 		}
 		tenantState = store.StateRunning
@@ -236,7 +242,9 @@ func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		llmUsed = persistedTenant.LLMTokensUsed
 	}
 	if h.manager != nil {
-		if _, running := h.manager.GetRunning(username); running {
+		if _, running := h.manager.GetRunningForAgent(username, store.AgentDSH); running {
+			tenantState = store.StateRunning
+		} else if _, running := h.manager.GetRunningForAgent(username, store.AgentPi); running {
 			tenantState = store.StateRunning
 		}
 	}
@@ -262,15 +270,15 @@ func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleRevokeUserSessions(w http.ResponseWriter, r *http.Request, username string) {
 	if _, err := h.store.GetUser(r.Context(), username); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "user not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "user not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	revoked, err := h.store.DeleteUserSessions(r.Context(), username, "")
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"username": username, "revoked": revoked})
@@ -279,16 +287,16 @@ func (h *Handler) handleRevokeUserSessions(w http.ResponseWriter, r *http.Reques
 func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, username string) {
 	var req updateAdminUserRequest
 	if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
-		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
 		return
 	}
 	cur, err := h.store.GetUser(r.Context(), username)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "user not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "user not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 
@@ -310,11 +318,11 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 			nextEmail = strings.TrimSpace(*req.Email)
 		}
 		if err := auth.ValidateDisplayName(nextDisplay); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 		if err := auth.ValidateEmail(nextEmail); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 	}
@@ -322,7 +330,7 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 		updateStatus = true
 		nextStatus = store.UserStatus(strings.ToLower(strings.TrimSpace(*req.Status)))
 		if nextStatus != store.UserActive && nextStatus != store.UserDisabled {
-			http.Error(w, "status must be active or disabled", http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "status must be active or disabled")
 			return
 		}
 	}
@@ -331,7 +339,7 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 	if updateProfile {
 		updated, err = h.store.UpdateUserProfile(r.Context(), username, nextDisplay, nextEmail)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 			return
 		}
 	}
@@ -341,20 +349,30 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 	if updateStatus {
 		updated, err = h.store.UpdateUserStatus(r.Context(), username, nextStatus)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 			return
 		}
 		if nextStatus == store.UserDisabled && req.StopInstance && h.manager != nil {
-			if stopErr := h.manager.StopInstance(r.Context(), username, false); stopErr != nil {
-				stopInstanceErr = stopErr.Error()
+			var stopErrs []string
+			if stopErr := h.manager.StopInstanceForAgent(r.Context(), username, store.AgentDSH, false); stopErr != nil {
+				stopErrs = append(stopErrs, "dsh: "+stopErr.Error())
+			}
+			if stopErr := h.manager.StopInstanceForAgent(r.Context(), username, store.AgentPi, false); stopErr != nil {
+				stopErrs = append(stopErrs, "pi: "+stopErr.Error())
+			}
+			if len(stopErrs) > 0 {
+				stopInstanceErr = strings.Join(stopErrs, "; ")
 			} else {
 				instanceStopped = true
 			}
 		}
 	}
 
-	resp := map[string]any{
-		"user": adminUserView{
+	var userView adminUserView
+	if adminRec, gErr := h.store.GetAdminUser(r.Context(), username, time.Now().UTC()); gErr == nil {
+		userView = h.toAdminUserView(adminRec)
+	} else {
+		userView = adminUserView{
 			Username:           updated.Username,
 			DisplayName:        updated.DisplayName,
 			Email:              updated.Email,
@@ -363,7 +381,11 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 			LastLoginAt:        updated.LastLoginAt,
 			CreatedAt:          updated.CreatedAt,
 			UpdatedAt:          updated.UpdatedAt,
-		},
+		}
+	}
+
+	resp := map[string]any{
+		"user": userView,
 	}
 	if req.StopInstance {
 		resp["instanceStopped"] = instanceStopped
@@ -377,11 +399,11 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 func (h *Handler) handleResetUserPassword(w http.ResponseWriter, r *http.Request, username string) {
 	var req resetUserPasswordRequest
 	if err := httputil.DecodeJSON(w, r, 16<<10, &req); err != nil {
-		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
 		return
 	}
 	if err := auth.ValidatePassword(req.NewPassword); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 	mustChange := true
@@ -390,16 +412,16 @@ func (h *Handler) handleResetUserPassword(w http.ResponseWriter, r *http.Request
 	}
 	hash, err := auth.HashPassword(req.NewPassword)
 	if err != nil {
-		http.Error(w, "failed to hash password", http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, "failed to hash password")
 		return
 	}
 	updated, err := h.store.UpdateUserPassword(r.Context(), username, hash, mustChange, "")
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "user not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "user not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
@@ -419,7 +441,7 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, usern
 	var body deleteAdminUserRequest
 	decoded, err := httputil.DecodeOptionalJSON(w, r, 16<<10, &body)
 	if err != nil {
-		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
 		return
 	}
 	if decoded {
@@ -441,20 +463,20 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, usern
 	}
 
 	if req.DeleteVolume && req.ConfirmUsername != username {
-		http.Error(w, "deleting host volume requires confirmUsername matching username", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "deleting host volume requires confirmUsername matching username")
 		return
 	}
 	if req.DeleteTenant && h.manager == nil {
-		http.Error(w, "orchestrator manager is not configured", http.StatusServiceUnavailable)
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, "orchestrator manager is not configured")
 		return
 	}
 
 	if _, err := h.store.GetUser(r.Context(), username); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "user not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "user not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 
@@ -463,11 +485,15 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, usern
 	if req.DeleteTenant {
 		delErr := h.manager.DeleteTenant(r.Context(), username, req.Force, req.DeleteVolume)
 		if delErr != nil && !errors.Is(delErr, sql.ErrNoRows) {
-			if errors.Is(delErr, orchestrator.ErrActiveTasksBlockStop) || errors.Is(delErr, orchestrator.ErrTenantMaintenanceBusy) {
-				http.Error(w, delErr.Error(), http.StatusConflict)
+			if errors.Is(delErr, orchestrator.ErrActiveTasksBlockStop) {
+				httputil.WriteAPIError(w, http.StatusConflict, httputil.ErrCodeConflict, delErr.Error())
 				return
 			}
-			http.Error(w, delErr.Error(), http.StatusInternalServerError)
+			if errors.Is(delErr, orchestrator.ErrTenantMaintenanceBusy) {
+				httputil.WriteAPIError(w, http.StatusConflict, httputil.ErrCodeMaintenanceInProgress, delErr.Error())
+				return
+			}
+			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, delErr.Error())
 			return
 		}
 		if delErr == nil {
@@ -477,7 +503,7 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, usern
 	}
 
 	if err := h.store.DeleteUser(r.Context(), username); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{

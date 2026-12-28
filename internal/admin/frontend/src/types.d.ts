@@ -30,10 +30,12 @@ export type DynamicFieldKey =
   | 'outboundHttpProxy'
   | 'containerImage'
   | 'piEnabled'
+  | 'piRoamSharingEnabled'
   | 'piContainerImage'
   | 'defaultWorkspace'
   | 'cubeSandboxTemplateId'
   | 'llmProxyContainerHost'
+  | 'llmProxyAllowAllPaths'
   | 'allowSelfRegistration'
   | 'workspaceShellEnabled'
   | 'allowUserLogs'
@@ -41,6 +43,7 @@ export type DynamicFieldKey =
   | 'rememberSessionTtl'
   | 'oidcIssuer'
   | 'oidcJwksUrl'
+  | 'oidcAudience'
   | 'upstreamLlmBaseUrl'
   | 'masterDeepSeekApiKey';
 
@@ -91,10 +94,12 @@ export interface DynamicConfigView {
   outboundHttpProxy: string;
   containerImage: string;
   piEnabled: boolean;
+  piRoamSharingEnabled: boolean;
   piContainerImage: string;
   defaultWorkspace: string;
   cubeSandboxTemplateId: string;
   llmProxyContainerHost: string;
+  llmProxyAllowAllPaths: boolean;
   allowSelfRegistration: boolean;
   workspaceShellEnabled: boolean;
   allowUserLogs: boolean;
@@ -102,6 +107,7 @@ export interface DynamicConfigView {
   rememberSessionTtl: string;
   oidcIssuer: string;
   oidcJwksUrl: string;
+  oidcAudience: string;
   upstreamLlmBaseUrl: string;
   hasMasterDeepSeekApiKey: boolean;
   masterDeepSeekApiKeyPreview?: string;

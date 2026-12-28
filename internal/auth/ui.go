@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"html"
 	"net/http"
 	"net/url"
@@ -13,7 +15,10 @@ import (
 //go:embed assets/login.html assets/register.html assets/logout.html assets/auth.css
 var authAssets embed.FS
 
-var authStylesheet []byte
+var (
+	authStylesheet     []byte
+	authStylesheetETag string
+)
 
 func init() {
 	raw, err := authAssets.ReadFile("assets/auth.css")
@@ -21,6 +26,17 @@ func init() {
 		panic("auth: missing embedded assets/auth.css: " + err.Error())
 	}
 	authStylesheet = webassets.ComposeCSS(webassets.TokensCSS, raw)
+	sum := sha256.Sum256(authStylesheet)
+	authStylesheetETag = `"` + hex.EncodeToString(sum[:8]) + `"`
+}
+
+// SetHTMLSecurityHeaders sets standard anti-clickjacking, MIME-sniffing, and CSP headers on control-plane HTML pages.
+func SetHTMLSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "same-origin")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'")
 }
 
 func (a *Authenticator) serveLoginPage(w http.ResponseWriter, status int, errMsg, username, nextURL string) {
@@ -47,6 +63,7 @@ func (a *Authenticator) serveLoginPage(w http.ResponseWriter, status int, errMsg
 		"{{NEXT_URL}}", html.EscapeString(nextURL),
 		"{{REGISTER_FOOTER}}", registerLink,
 	)
+	SetHTMLSecurityHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
@@ -105,6 +122,7 @@ func (a *Authenticator) serveRegisterPage(w http.ResponseWriter, status int, err
 		"{{NEXT_URL}}", html.EscapeString(nextURL),
 		"{{LOGIN_HREF}}", html.EscapeString(loginHref),
 	)
+	SetHTMLSecurityHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
@@ -117,6 +135,7 @@ func (a *Authenticator) serveLogoutConfirmPage(w http.ResponseWriter) {
 		http.Error(w, "logout ui unavailable", http.StatusInternalServerError)
 		return
 	}
+	SetHTMLSecurityHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -135,11 +154,13 @@ func (a *Authenticator) HandleAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	var (
 		data        []byte
+		etag        string
 		contentType string
 	)
 	switch name {
 	case "auth.css":
 		data = authStylesheet
+		etag = authStylesheetETag
 		contentType = "text/css; charset=utf-8"
 	default:
 		http.NotFound(w, r)
@@ -148,6 +169,11 @@ func (a *Authenticator) HandleAsset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("ETag", etag)
+	if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match != "" && match == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
 		_, _ = w.Write(data)

@@ -318,10 +318,48 @@
     return ok;
   }
 
+  function parseApiErrorText(rawText, fallback) {
+    const text = rawText == null ? '' : String(rawText).trim();
+    const defMsg = fallback || '';
+    if (!text) {
+      return { code: '', error: defMsg, raw: '' };
+    }
+    if (text.charAt(0) === '{') {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object') {
+          const code = typeof parsed.code === 'string' ? parsed.code.trim() : '';
+          const msg = typeof parsed.error === 'string' && parsed.error.trim()
+            ? parsed.error.trim()
+            : (typeof parsed.message === 'string' && parsed.message.trim() ? parsed.message.trim() : '');
+          return Object.assign({}, parsed, {
+            code: code,
+            error: msg || defMsg || text,
+            raw: text,
+          });
+        }
+      } catch (_) {}
+    }
+    return { code: '', error: text || defMsg, raw: text };
+  }
+
+  function parseApiError(res, fallback) {
+    if (!res || typeof res.text !== 'function') {
+      return Promise.resolve({ code: '', error: fallback || '', raw: '' });
+    }
+    return res.text().then(function (txt) {
+      return parseApiErrorText(txt, fallback);
+    }, function () {
+      return { code: '', error: fallback || '', raw: '' };
+    });
+  }
+
   function copyToClipboard(text) {
     const str = String(text);
     if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      return navigator.clipboard.writeText(str).catch(function () {
+      return navigator.clipboard.writeText(str).then(function () {
+        return true;
+      }, function () {
         return legacyCopy(str);
       });
     }
@@ -368,6 +406,8 @@
     computeLiveTimers: computeLiveTimers,
     buildDiagnosticsSummary: buildDiagnosticsSummary,
     formatFriendlyWakeError: formatFriendlyWakeError,
+    parseApiErrorText: parseApiErrorText,
+    parseApiError: parseApiError,
     legacyCopy: legacyCopy,
     copyToClipboard: copyToClipboard,
     downloadBlob: downloadBlob,

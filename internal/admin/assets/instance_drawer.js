@@ -314,7 +314,7 @@ export function createInstanceDrawer(deps) {
             const saveBtn = byId('drawer-btn-save-quotas');
             saveBtn.disabled = true;
             try {
-                const res = await fetchJSON(`/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/quotas`, {
+                const res = await fetchJSON(`/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/quotas?agent=${encodeURIComponent(agent)}`, {
                     method: 'PATCH',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -350,7 +350,7 @@ export function createInstanceDrawer(deps) {
             if (!res.confirmed)
                 return;
             try {
-                const updated = await fetchJSON(`/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/quotas`, {
+                const updated = await fetchJSON(`/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/quotas?agent=${encodeURIComponent(agent)}`, {
                     method: 'PATCH',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ resetUsedTokens: true }),

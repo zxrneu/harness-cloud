@@ -43,6 +43,16 @@
       };
     }
 
+    function setUploadProgress(pctNum) {
+      const clamped = Math.max(0, Math.min(100, Math.round(pctNum)));
+      const bar = byId('upload-progress-bar');
+      const pct = byId('upload-progress-pct');
+      const track = byId('upload-progress-track');
+      if (bar) bar.style.width = clamped + '%';
+      if (pct) pct.textContent = clamped + '%';
+      if (track) track.setAttribute('aria-valuenow', String(clamped));
+    }
+
     async function exportAgentHome(force) {
       const agent = activeAgent();
       const meta = metaForAgent(agent);
@@ -53,10 +63,14 @@
       try {
         const url = meta.exportUrl + (force ? '?force=1' : '');
         const res = await fetch(url, { credentials: 'same-origin' });
+        if (res.status === 401) {
+          window.location.href = '/auth/login?next=/account';
+          return;
+        }
         if (res.status === 409 && !force) {
-          const msg = (await res.text()).trim();
-          if (msg.includes('维护操作')) {
-            showMsg(byId('backup-msg'), 'warn', msg);
+          const err = await Common.parseApiError(res, '导出冲突');
+          if (err.code === 'MAINTENANCE_IN_PROGRESS') {
+            showMsg(byId('backup-msg'), 'warn', err.error);
             return;
           }
           const ok = await askConfirm(
@@ -69,7 +83,8 @@
           return;
         }
         if (!res.ok) {
-          showMsg(byId('backup-msg'), 'err', (await res.text()).trim() || '导出失败');
+          const err = await Common.parseApiError(res, '导出失败');
+          showMsg(byId('backup-msg'), 'err', err.error || '导出失败');
           return;
         }
         const blob = await res.blob();
@@ -113,28 +128,35 @@
       return new Promise((resolve) => {
         const wrap = byId('upload-progress-wrap');
         const bar = byId('upload-progress-bar');
-        const pct = byId('upload-progress-pct');
         const lbl = byId('upload-progress-label');
         wrap.hidden = false;
-        bar.style.width = '0%';
         bar.className = 'progress-bar';
-        pct.textContent = '0%';
+        setUploadProgress(0);
         lbl.textContent = '正在上传归档…';
+
+        let settled = false;
+        const finish = (result) => {
+          if (settled) return;
+          settled = true;
+          resolve(result);
+        };
 
         const xhr = new XMLHttpRequest();
         xhr.open('POST', meta.importUrl + (force ? '?force=1' : ''));
         xhr.withCredentials = true;
+        xhr.timeout = 10 * 60 * 1000;
         xhr.setRequestHeader('Content-Type', 'application/gzip');
 
         xhr.upload.addEventListener('progress', (ev) => {
           if (!ev.lengthComputable) return;
           const p = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
-          bar.style.width = p + '%';
-          pct.textContent = p + '%';
+          setUploadProgress(p);
           if (p >= 100) lbl.textContent = '上传完成，正在服务端校验并原子替换…';
         });
-        xhr.addEventListener('load', () => resolve({ status: xhr.status, text: xhr.responseText }));
-        xhr.addEventListener('error', () => resolve({ status: 0, text: '网络连接中断' }));
+        xhr.addEventListener('load', () => finish({ status: xhr.status, text: xhr.responseText }));
+        xhr.addEventListener('error', () => finish({ status: 0, text: '网络连接中断' }));
+        xhr.addEventListener('abort', () => finish({ status: 0, text: '上传已取消' }));
+        xhr.addEventListener('timeout', () => finish({ status: 0, text: '上传超时，请检查网络或减小归档体积后重试' }));
         xhr.send(file);
       });
     }
@@ -160,12 +182,16 @@
 
       try {
         const res = await uploadImportArchive(selectedFile, agent, force);
+        if (res.status === 401) {
+          window.location.href = '/auth/login?next=/account';
+          return;
+        }
         if (res.status === 409 && !force) {
-          const txt = (res.text || '').trim();
-          if (txt.includes('维护操作')) {
+          const err = Common.parseApiErrorText(res.text, '导入冲突');
+          if (err.code === 'MAINTENANCE_IN_PROGRESS') {
             byId('upload-progress-label').textContent = '等待其他维护操作完成';
             byId('upload-progress-bar').className = 'progress-bar is-warn';
-            showMsg(byId('backup-msg'), 'warn', txt);
+            showMsg(byId('backup-msg'), 'warn', err.error);
             return;
           }
           const forceOk = await askConfirm(
@@ -180,16 +206,16 @@
         }
         if (res.status >= 200 && res.status < 300) {
           byId('upload-progress-label').textContent = '校验与替换完成';
-          byId('upload-progress-pct').textContent = '100%';
-          byId('upload-progress-bar').style.width = '100%';
+          setUploadProgress(100);
           setSelectedFile(null, true);
           byId('import-success-panel').hidden = false;
           loadStatus();
           loadDiskUsage();
         } else {
-          byId('upload-progress-label').textContent = '导入失败';
+          const err = Common.parseApiErrorText(res.text, `导入失败 (HTTP ${res.status})`);
+          byId('upload-progress-label').textContent = err.code === 'DISK_QUOTA_EXCEEDED' ? '超出磁盘配额上限' : '导入失败';
           byId('upload-progress-bar').className = 'progress-bar is-danger';
-          showMsg(byId('backup-msg'), 'err', (res.text || '').trim() || `导入失败 (HTTP ${res.status})`);
+          showMsg(byId('backup-msg'), 'err', err.error || `导入失败 (HTTP ${res.status})`);
         }
       } finally {
         byId('btn-start-import').disabled = false;
@@ -232,11 +258,16 @@
       btn.textContent = '正在启动工作区…';
       try {
         const r = await fetch('/cloud-api/v1/me/start?agent=' + encodeURIComponent(agent), { method: 'POST', credentials: 'same-origin' });
+        if (r.status === 401) {
+          window.location.href = '/auth/login?next=/account';
+          return;
+        }
         if (r.ok) {
           window.location.href = meta.launchUrl;
           return;
         }
-        showMsg(byId('backup-msg'), 'err', (await r.text()).trim() || '启动失败');
+        const err = await Common.parseApiError(r, '启动失败');
+        showMsg(byId('backup-msg'), 'err', err.error || '启动失败');
       } catch (e) {
         showMsg(byId('backup-msg'), 'err', '启动请求失败：' + (e && e.message ? e.message : String(e)));
       } finally {

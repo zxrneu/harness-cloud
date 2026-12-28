@@ -662,18 +662,45 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 				}
 			},
 		},
+		{
+			key:          "llmProxyAllowAllPaths",
+			validJSON:    `true`,
+			altValidJSON: `false`,
+			badTypeJSONs: []string{`"true"`, `1`},
+			wantTypeErr:  "llmProxyAllowAllPaths must be a boolean",
+			verifyMerged: func(t *testing.T, m Config) {
+				if !m.LLMProxyAllowAllPaths {
+					t.Fatalf("LLMProxyAllowAllPaths = false, want true")
+				}
+			},
+		},
+		{
+			key:          "oidcAudience",
+			validJSON:    `"  harness-cloud-web  "`,
+			altValidJSON: `"other-aud"`,
+			badTypeJSONs: []string{`123`, `true`},
+			wantTypeErr:  "oidcAudience must be a string",
+			invalidCases: []invalidCase{
+				{raw: `"bad audience"`, wantErr: "oidcAudience must not contain whitespace"},
+			},
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.OIDCAudience != "harness-cloud-web" {
+					t.Fatalf("OIDCAudience = %q, want harness-cloud-web", m.OIDCAudience)
+				}
+			},
+		},
 	}
 
 	// 1. Field-count & metadata sync guard.
-	if got := reflect.TypeOf(DynamicOverrides{}).NumField(); got != 31 {
-		t.Fatalf("DynamicOverrides field count = %d, want 31", got)
+	if got := reflect.TypeOf(DynamicOverrides{}).NumField(); got != 33 {
+		t.Fatalf("DynamicOverrides field count = %d, want 33", got)
 	}
-	if len(specs) != 31 {
-		t.Fatalf("contract spec count = %d, want 31", len(specs))
+	if len(specs) != 33 {
+		t.Fatalf("contract spec count = %d, want 33", len(specs))
 	}
 	emptyMap := (DynamicOverrides{}).OverriddenMap()
-	if len(emptyMap) != 31 {
-		t.Fatalf("OverriddenMap() length = %d, want 31", len(emptyMap))
+	if len(emptyMap) != 33 {
+		t.Fatalf("OverriddenMap() length = %d, want 33", len(emptyMap))
 	}
 	seenKeys := make(map[string]bool, len(specs))
 	for _, sp := range specs {
@@ -829,8 +856,8 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 				t.Fatalf("set %q: %v", sp.key, err)
 			}
 		}
-		if all.Count() != 31 {
-			t.Fatalf("Count() = %d, want 31", all.Count())
+		if all.Count() != 33 {
+			t.Fatalf("Count() = %d, want 33", all.Count())
 		}
 		for k, v := range all.OverriddenMap() {
 			if !v {
@@ -866,8 +893,8 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 			t.Fatalf("reopen NewRuntimeStore: %v", err)
 		}
 		snap := reopened.Snapshot()
-		if snap.Overrides.Count() != 31 {
-			t.Fatalf("reopened Count() = %d, want 31", snap.Overrides.Count())
+		if snap.Overrides.Count() != 33 {
+			t.Fatalf("reopened Count() = %d, want 33", snap.Overrides.Count())
 		}
 		for _, sp := range specs {
 			sp.verifyMerged(t, snap.Effective)

@@ -191,18 +191,29 @@ func TestTier4_FullAdminOperationsLifecycle(t *testing.T) {
 	resp, body = s.doJSON(http.MethodPost, "/cloud-api/v1/admin/config/reset", map[string]any{"all": true}, nil, adminCookie)
 	requireStatus(t, resp, body, http.StatusOK)
 
-	// 9. Both GET and POST /admin/logout clear cookie and 302 -> /admin/login
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
-		resp, body = s.doReq(method, "/admin/logout", nil, nil, adminCookie)
-		requireStatus(t, resp, body, http.StatusFound)
-		if resp.Header.Get("Location") != "/admin/login" {
-			t.Fatalf("%s /admin/logout Location=%q, want /admin/login", method, resp.Header.Get("Location"))
-		}
-		cleared := findCookie(resp, auth.AdminCookieName)
-		if cleared == nil || cleared.MaxAge >= 0 {
-			t.Fatalf("%s /admin/logout did not clear %s cookie", method, auth.AdminCookieName)
-		}
+	// 9. GET /admin/logout renders POST confirmation without clearing session; POST /admin/logout clears cookie, revokes DB session, and 302 -> /admin/login
+	resp, body = s.doReq(http.MethodGet, "/admin/logout", nil, nil, adminCookie)
+	requireStatus(t, resp, body, http.StatusOK)
+	if !strings.Contains(string(body), `method="POST"`) || !strings.Contains(string(body), `action="/admin/logout"`) {
+		t.Fatalf("GET /admin/logout missing POST confirmation form: %s", string(body))
 	}
+	// Session must still be active after GET /admin/logout.
+	resp, body = s.doJSON(http.MethodGet, "/cloud-api/v1/admin/config", nil, nil, adminCookie)
+	requireStatus(t, resp, body, http.StatusOK)
+
+	// POST /admin/logout clears cookie, revokes DB session, and redirects to /admin/login.
+	resp, body = s.doReq(http.MethodPost, "/admin/logout", nil, nil, adminCookie)
+	requireStatus(t, resp, body, http.StatusFound)
+	if resp.Header.Get("Location") != "/admin/login" {
+		t.Fatalf("POST /admin/logout Location=%q, want /admin/login", resp.Header.Get("Location"))
+	}
+	cleared := findCookie(resp, auth.AdminCookieName)
+	if cleared == nil || cleared.MaxAge >= 0 {
+		t.Fatalf("POST /admin/logout did not clear %s cookie", auth.AdminCookieName)
+	}
+	// Replaying the revoked adminCookie must fail with 401.
+	resp, body = s.doJSON(http.MethodGet, "/cloud-api/v1/admin/config", nil, nil, adminCookie)
+	requireStatus(t, resp, body, http.StatusUnauthorized)
 }
 
 func TestTier4_MultiTenantConcurrentIsolation(t *testing.T) {

@@ -160,7 +160,7 @@ VALUES (?, ?, ?, '', '', ?, NULL, ?)
 
 // GetTenant returns a tenant record by ID, or sql.ErrNoRows if absent.
 func (s *Store) GetTenant(ctx context.Context, tenantID string) (TenantRecord, error) {
-	return getTenantQuery(ctx, s.db, tenantID)
+	return getTenantQuery(ctx, s.reader(), tenantID)
 }
 
 func getTenantTx(ctx context.Context, tx *sql.Tx, tenantID string) (TenantRecord, error) {
@@ -197,7 +197,7 @@ func (s *Store) GetInstanceForAgent(ctx context.Context, tenantID string, agentT
 	var rec InstanceRecord
 	var agentStr, stateStr, lastStr, updatedStr string
 	var nextStr sql.NullString
-	err := s.db.QueryRowContext(ctx, `
+	err := s.reader().QueryRowContext(ctx, `
 SELECT tenant_id, agent_type, state, runtime_id, endpoint, last_traffic_at, next_scheduled_at, updated_at
 FROM instances WHERE tenant_id = ? AND agent_type = ?
 `, tenantID, string(agent)).Scan(&rec.TenantID, &agentStr, &stateStr, &rec.RuntimeID, &rec.Endpoint, &lastStr, &nextStr, &updatedStr)
@@ -294,7 +294,7 @@ func (s *Store) ListDueScheduledTenants(ctx context.Context, cutoff time.Time) (
 
 // ListDueScheduledInstances returns stopped (tenantID, agentType) instances whose next_scheduled_at <= cutoff.
 func (s *Store) ListDueScheduledInstances(ctx context.Context, cutoff time.Time) ([]InstanceKey, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 SELECT tenant_id, agent_type FROM instances
 WHERE state = ? AND next_scheduled_at IS NOT NULL AND next_scheduled_at <= ?
 ORDER BY next_scheduled_at ASC
@@ -350,7 +350,7 @@ WHERE tenant_id = ?
 // ListTenantInstances returns all persisted tenants joined with their durable instance rows across agent types,
 // ordered newest tenant first then lexicographically by tenant_id and agent_type.
 func (s *Store) ListTenantInstances(ctx context.Context) ([]TenantInstanceRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 SELECT
 	t.tenant_id, t.node_id, t.driver, t.volume_path, t.disk_quota_bytes,
 	t.llm_token_quota, t.llm_tokens_used, t.created_at, t.updated_at,
@@ -383,7 +383,7 @@ func (s *Store) GetTenantInstance(ctx context.Context, tenantID string) (TenantI
 // GetTenantInstanceForAgent returns one tenant joined with its persisted instance state for agentType, or sql.ErrNoRows if tenant is absent.
 func (s *Store) GetTenantInstanceForAgent(ctx context.Context, tenantID string, agentType AgentType) (TenantInstanceRecord, error) {
 	agent := NormalizeAgentTypeOrDefault(string(agentType))
-	row := s.db.QueryRowContext(ctx, `
+	row := s.reader().QueryRowContext(ctx, `
 SELECT
 	t.tenant_id, t.node_id, t.driver, t.volume_path, t.disk_quota_bytes,
 	t.llm_token_quota, t.llm_tokens_used, t.created_at, t.updated_at,

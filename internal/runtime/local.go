@@ -245,8 +245,12 @@ func filteredHostEnv(environ []string) []string {
 		}
 		upper := strings.ToUpper(key)
 		if strings.HasPrefix(upper, "DSH_CLOUD_") ||
+			strings.HasPrefix(upper, "HARNESS_CLOUD_") ||
 			upper == "DEEPSEEK_API_KEY" ||
 			upper == "DEEPSEEK_BASE_URL" ||
+			upper == "OPENAI_API_KEY" ||
+			upper == "ANTHROPIC_API_KEY" ||
+			upper == "GEMINI_API_KEY" ||
 			upper == "HOME" ||
 			upper == "DSH_HOME" {
 			continue

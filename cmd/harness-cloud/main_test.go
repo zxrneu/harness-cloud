@@ -126,13 +126,17 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			"ADMIN_USERNAME",
 			"ADMIN_PASSWORD",
 			"ADMIN_TOKEN",
+			"TRUSTED_PROXIES",
+			"LOG_LEVEL",
+			"OIDC_AUDIENCE",
+			"LLM_PROXY_ALLOW_ALL_PATHS",
 		} {
 			t.Setenv("HARNESS_CLOUD_"+suffix, "")
 			t.Setenv("DSH_CLOUD_"+suffix, "")
 		}
 	}
 
-	t.Run("registers all 24 flags with expected defaults when env unset", func(t *testing.T) {
+	t.Run("registers all 29 flags with expected defaults when env unset", func(t *testing.T) {
 		clearFlagEnv(t)
 		wantDefault := config.Default()
 		cfg := config.Default()
@@ -149,13 +153,14 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			"cube-template-id", "max-running-instances", "cloud-root", "dev-repo-mount",
 			"idle-timeout", "allow-self-registration", "workspace-shell", "allow-user-logs",
 			"admin-username", "admin-password", "admin-token",
+			"trusted-proxies", "log-level", "oidc-audience", "llm-proxy-allow-all-paths",
 		}
 		seen := make(map[string]bool)
 		fs.VisitAll(func(f *flag.Flag) {
 			seen[f.Name] = true
 		})
-		if len(seen) != 25 {
-			t.Fatalf("expected 25 registered CLI flags, got %d", len(seen))
+		if len(seen) != 29 {
+			t.Fatalf("expected 29 registered CLI flags, got %d", len(seen))
 		}
 		for _, name := range expectedNames {
 			if !seen[name] {
@@ -176,12 +181,15 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			cfg.AllowSelfRegistration != wantDefault.AllowSelfRegistration ||
 			cfg.WorkspaceShellEnabled != wantDefault.WorkspaceShellEnabled ||
 			cfg.AllowUserLogs != wantDefault.AllowUserLogs ||
-			cfg.AdminUsername != wantDefault.AdminUsername {
+			cfg.AdminUsername != wantDefault.AdminUsername ||
+			cfg.LogLevel != wantDefault.LogLevel ||
+			cfg.OIDCAudience != wantDefault.OIDCAudience ||
+			cfg.LLMProxyAllowAllPaths != wantDefault.LLMProxyAllowAllPaths {
 			t.Fatalf("defaults mismatch: got %+v, want %+v", cfg, wantDefault)
 		}
 	})
 
-	t.Run("inherits env defaults and applies explicit CLI overrides for all 24 flags", func(t *testing.T) {
+	t.Run("inherits env defaults and applies explicit CLI overrides for all 29 flags", func(t *testing.T) {
 		clearFlagEnv(t)
 		t.Setenv("DSH_CLOUD_DRIVER", "local")
 		t.Setenv("DSH_CLOUD_IDLE_TIMEOUT", "20m")
@@ -226,6 +234,10 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			"-admin-username=rootadmin",
 			"-admin-password=super-secret",
 			"-admin-token=tok-12345",
+			"-trusted-proxies=127.0.0.1/32,10.0.0.0/8",
+			"-log-level=debug",
+			"-oidc-audience=harness-cloud-api",
+			"-llm-proxy-allow-all-paths=true",
 		}
 		if err := parseFlags(fsCLI, &cliCfg, args); err != nil {
 			t.Fatalf("parseFlags CLI overrides: %v", err)
@@ -253,7 +265,13 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			cliCfg.AllowUserLogs != true ||
 			cliCfg.AdminUsername != "rootadmin" ||
 			cliCfg.AdminPassword != "super-secret" ||
-			cliCfg.AdminToken != "tok-12345" {
+			cliCfg.AdminToken != "tok-12345" ||
+			len(cliCfg.TrustedProxies) != 2 ||
+			cliCfg.TrustedProxies[0] != "127.0.0.1/32" ||
+			cliCfg.TrustedProxies[1] != "10.0.0.0/8" ||
+			cliCfg.LogLevel != "debug" ||
+			cliCfg.OIDCAudience != "harness-cloud-api" ||
+			!cliCfg.LLMProxyAllowAllPaths {
 			t.Fatalf("CLI override mismatch: %+v", cliCfg)
 		}
 	})
@@ -480,6 +498,9 @@ func TestSubscribeRuntimeConfig(t *testing.T) {
 	}
 
 	// Verify llmProxy forwarded to the hot-reloaded upstream with the updated master key.
+	if _, err := st.EnsureTenant(context.Background(), store.TenantRecord{TenantID: "alice"}); err != nil {
+		t.Fatalf("EnsureTenant: %v", err)
+	}
 	vtok, err := llmProxy.IssueVirtualToken("alice", time.Minute)
 	if err != nil {
 		t.Fatalf("IssueVirtualToken: %v", err)
@@ -637,11 +658,11 @@ func TestCombinedPublicMuxRoutingAndStatusMatrix(t *testing.T) {
 	if rec := do(http.MethodGet, "/account/assets/secret.txt", nil, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("GET /account/assets/secret.txt: got %d, want 404", rec.Code)
 	}
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
-		rec := do(method, "/admin/logout", nil, nil)
-		if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/admin/login" {
-			t.Fatalf("%s /admin/logout: got %d loc=%q", method, rec.Code, rec.Header().Get("Location"))
-		}
+	if rec := do(http.MethodGet, "/admin/logout", nil, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `method="POST"`) {
+		t.Fatalf("GET /admin/logout: got %d body=%q", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodPost, "/admin/logout", nil, nil); rec.Code != http.StatusFound || rec.Header().Get("Location") != "/admin/login" {
+		t.Fatalf("POST /admin/logout: got %d loc=%q", rec.Code, rec.Header().Get("Location"))
 	}
 	if rec := do(http.MethodDelete, "/cloud-api/v1/me/sessions/revoke-others", userCookie, nil); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("DELETE .../sessions/revoke-others: got %d, want 405", rec.Code)

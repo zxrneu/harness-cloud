@@ -1,11 +1,14 @@
 package portal
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"html"
 	"net/http"
 	"strings"
 
+	"github.com/zxrneu/harness-cloud/internal/auth"
 	"github.com/zxrneu/harness-cloud/internal/webassets"
 )
 
@@ -27,6 +30,24 @@ var accountStaticAssets = map[string]accountStaticAsset{
 	"account-backup.js": {contentType: "text/javascript; charset=utf-8", embedPath: "assets/account-backup.js"},
 }
 
+var accountAssetETags map[string]string
+
+func init() {
+	accountAssetETags = make(map[string]string, len(accountStaticAssets))
+	for name, asset := range accountStaticAssets {
+		data := asset.bytes
+		if data == nil {
+			if b, err := accountAssets.ReadFile(asset.embedPath); err == nil {
+				data = b
+			}
+		}
+		if len(data) > 0 {
+			sum := sha256.Sum256(data)
+			accountAssetETags[name] = `"` + hex.EncodeToString(sum[:8]) + `"`
+		}
+	}
+}
+
 func serveAccountPage(w http.ResponseWriter, username string) {
 	raw, err := accountAssets.ReadFile("assets/account.html")
 	if err != nil {
@@ -34,6 +55,7 @@ func serveAccountPage(w http.ResponseWriter, username string) {
 		return
 	}
 	rendered := strings.ReplaceAll(string(raw), "{{USERNAME}}", html.EscapeString(username))
+	auth.SetHTMLSecurityHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -42,6 +64,7 @@ func serveAccountPage(w http.ResponseWriter, username string) {
 
 func (h *Handler) handleAccountAsset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -66,6 +89,13 @@ func (h *Handler) handleAccountAsset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", asset.contentType)
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if etag := accountAssetETags[name]; etag != "" {
+		w.Header().Set("ETag", etag)
+		if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match != "" && match == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
 		_, _ = w.Write(data)

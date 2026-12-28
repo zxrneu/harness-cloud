@@ -315,6 +315,9 @@ func TestUpdateLegacyUpstreamHotReload(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer st.Close()
+	_, _ = st.EnsureTenant(context.Background(), store.TenantRecord{
+		TenantID: "alice", NodeID: "node-1", Driver: "local", VolumePath: t.TempDir(),
+	})
 
 	proxy, err := New("https://api.deepseek.com", "", st)
 	if err != nil {
@@ -560,3 +563,114 @@ func TestMultiAgentVirtualTokensAndSharedQuota(t *testing.T) {
 	}
 }
 
+func TestLLMProxyHardeningEndpointAllowlistAndSSEFallback(t *testing.T) {
+	var seenBody string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		seenBody = string(raw)
+		if strings.HasSuffix(r.URL.Path, "/messages") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"usage":{"input_tokens":10,"cache_creation_input_tokens":30,"cache_read_input_tokens":20,"output_tokens":15}}`)
+			return
+		}
+		// Simulate an OpenAI SSE response that omits the final usage chunk.
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello world from stream\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "hardening.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	_, _ = st.EnsureTenant(ctx, store.TenantRecord{
+		TenantID: "alice", NodeID: "n1", Driver: "local", VolumePath: t.TempDir(), LLMTokenQuota: 1000,
+	})
+	_, _ = st.UpsertLLMProvider(ctx, store.LLMProviderRecord{
+		ProviderID: "oai", DisplayName: "OpenAI", Protocol: "openai-completions",
+		BaseURL: upstream.URL + "/v1", APIKey: "sk-oai", Enabled: true,
+	})
+	_, _ = st.UpsertLLMProvider(ctx, store.LLMProviderRecord{
+		ProviderID: "ant", DisplayName: "Anthropic", Protocol: "anthropic-messages",
+		BaseURL: upstream.URL + "/v1", APIKey: "sk-ant", Enabled: true,
+	})
+
+	proxy, err := New(upstream.URL, "sk-master", st)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = proxy.ReloadProviders(ctx)
+	vtok, _ := proxy.IssueVirtualToken("alice", time.Hour)
+
+	// 1. Non-inference endpoints (/v1/files, DELETE) must be rejected with 403 by default.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/internal/llm/p/oai/files"},
+		{http.MethodPost, "/internal/llm/p/oai/batches"},
+		{http.MethodDelete, "/internal/llm/p/oai/models/gpt-4o"},
+		{http.MethodPost, "/internal/llm/p/ant/chat/completions"},
+		{http.MethodGet, "/internal/llm/v1/files"},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+vtok)
+		proxy.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s: got %d, want 403 (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. OpenAI streaming call auto-injects stream_options.include_usage=true AND falls back to byte estimation when upstream omits usage.
+	recStream := httptest.NewRecorder()
+	reqStream := httptest.NewRequest(http.MethodPost, "/internal/llm/p/oai/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	reqStream.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(recStream, reqStream)
+	if recStream.Code != http.StatusOK {
+		t.Fatalf("streaming chat/completions: got %d body=%s", recStream.Code, recStream.Body.String())
+	}
+	if !strings.Contains(seenBody, `"include_usage":true`) {
+		t.Fatalf("expected stream_options.include_usage=true injected, got body=%s", seenBody)
+	}
+	tenantAfterStream, err := st.GetTenant(ctx, "alice")
+	if err != nil || tenantAfterStream.LLMTokensUsed <= 0 {
+		t.Fatalf("expected fallback token estimation > 0 when SSE omitted usage, got used=%d err=%v", tenantAfterStream.LLMTokensUsed, err)
+	}
+
+	// 3. Anthropic cache_creation_input_tokens and cache_read_input_tokens must be counted.
+	beforeAnt := tenantAfterStream.LLMTokensUsed
+	recAnt := httptest.NewRecorder()
+	reqAnt := httptest.NewRequest(http.MethodPost, "/internal/llm/p/ant/messages", strings.NewReader(`{"model":"claude"}`))
+	reqAnt.Header.Set("x-api-key", vtok)
+	proxy.ServeHTTP(recAnt, reqAnt)
+	if recAnt.Code != http.StatusOK {
+		t.Fatalf("anthropic messages: got %d body=%s", recAnt.Code, recAnt.Body.String())
+	}
+	tenantAfterAnt, _ := st.GetTenant(ctx, "alice")
+	if delta := tenantAfterAnt.LLMTokensUsed - beforeAnt; delta != 75 {
+		t.Fatalf("expected 10+30+20+15=75 tokens counted for Anthropic cache usage, got delta=%d", delta)
+	}
+
+	// 4. Escape hatch SetAllowAllPaths(true) permits custom paths when admin opts in.
+	proxy.SetAllowAllPaths(true)
+	recAllow := httptest.NewRecorder()
+	reqAllow := httptest.NewRequest(http.MethodGet, "/internal/llm/p/oai/files", nil)
+	reqAllow.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(recAllow, reqAllow)
+	if recAllow.Code != http.StatusOK {
+		t.Fatalf("expected 200 when SetAllowAllPaths(true), got %d", recAllow.Code)
+	}
+
+	// 5. Fail-closed (503) when DB is closed / unreadable instead of failing open.
+	_ = st.Close()
+	recClosed := httptest.NewRecorder()
+	reqClosed := httptest.NewRequest(http.MethodPost, "/internal/llm/p/oai/chat/completions", strings.NewReader(`{}`))
+	reqClosed.Header.Set("Authorization", "Bearer "+vtok)
+	proxy.ServeHTTP(recClosed, reqClosed)
+	if recClosed.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 fail-closed when store is unavailable, got %d body=%s", recClosed.Code, recClosed.Body.String())
+	}
+}

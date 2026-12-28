@@ -7,12 +7,49 @@ import (
 	"net/http"
 )
 
+// Common machine-readable error codes returned by /cloud-api/v1/* endpoints.
+const (
+	ErrCodeInvalidJSON            = "INVALID_JSON"
+	ErrCodeInvalidRequest         = "INVALID_REQUEST"
+	ErrCodeUnauthorized           = "UNAUTHORIZED"
+	ErrCodeForbidden              = "FORBIDDEN"
+	ErrCodeCSRFBlocked            = "CSRF_BLOCKED"
+	ErrCodePasswordChangeRequired = "PASSWORD_CHANGE_REQUIRED"
+	ErrCodeNotFound               = "NOT_FOUND"
+	ErrCodeConflict               = "CONFLICT"
+	ErrCodeMaintenanceInProgress  = "MAINTENANCE_IN_PROGRESS"
+	ErrCodeDiskQuotaExceeded      = "DISK_QUOTA_EXCEEDED"
+	ErrCodeRateLimited            = "RATE_LIMITED"
+	ErrCodePiUnavailable          = "PI_UNAVAILABLE"
+	ErrCodeServiceUnavailable     = "SERVICE_UNAVAILABLE"
+	ErrCodeMethodNotAllowed       = "METHOD_NOT_ALLOWED"
+	ErrCodeInternalError          = "INTERNAL_ERROR"
+)
+
+// APIError is the standard JSON error envelope returned by /cloud-api/v1/* endpoints.
+type APIError struct {
+	Code  string `json:"code"`
+	Error string `json:"error"`
+}
+
 // WriteJSON writes body as UTF-8 JSON with Cache-Control: no-store and the given HTTP status.
 func WriteJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+// WriteAPIError writes a standardized JSON error payload {"code": ..., "error": ...}
+// with Cache-Control: no-store and the given HTTP status.
+func WriteAPIError(w http.ResponseWriter, status int, code, message string) {
+	if code == "" {
+		code = ErrCodeInternalError
+	}
+	WriteJSON(w, status, APIError{
+		Code:  code,
+		Error: message,
+	})
 }
 
 // DecodeJSON limits r.Body to maxBytes (when > 0) via http.MaxBytesReader, JSON-decodes a single

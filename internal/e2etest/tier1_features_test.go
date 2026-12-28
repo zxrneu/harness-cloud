@@ -164,7 +164,9 @@ func TestTier1_AuthAndSessions(t *testing.T) {
 
 func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 	t.Parallel()
-	s := newTestStack(t)
+	s := newTestStack(t, func(cfg *config.Config) {
+		cfg.Driver = "podman"
+	})
 	hdrs := s.adminHeaders()
 
 	// 1. GET /cloud-api/v1/admin/config & Firecracker StaticConfigView fields
@@ -190,12 +192,12 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		initial.Static["firecrackerEnableSnap"] != true {
 		t.Fatalf("unexpected Firecracker static fields: %+v", initial.Static)
 	}
-	if len(initial.OverriddenFields) != 31 {
-		t.Fatalf("overriddenFields len=%d, want 31", len(initial.OverriddenFields))
+	if len(initial.OverriddenFields) != 33 {
+		t.Fatalf("overriddenFields len=%d, want 33", len(initial.OverriddenFields))
 	}
 
-	// 2. PUT /cloud-api/v1/admin/config exercising ALL 31 DynamicOverrides fields
-	all29 := map[string]any{
+	// 2. PUT /cloud-api/v1/admin/config exercising ALL 33 DynamicOverrides fields
+	all32 := map[string]any{
 		"idleTimeout":            "20m",
 		"idleCheckInterval":      "30s",
 		"scheduleWakeLead":       "25s",
@@ -213,11 +215,12 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		"outboundHttpProxy":      "http://proxy.internal:3128",
 		"containerImage":         "localhost/dsh-cloud-guest:v2",
 		"piEnabled":              true,
-		"piRoamSharingEnabled":   false,
+		"piRoamSharingEnabled":   true,
 		"piContainerImage":       "localhost/dsh-cloud-pi:v2",
 		"defaultWorkspace":       "pi-web",
 		"cubeSandboxTemplateId":  "tmpl-custom-v2",
 		"llmProxyContainerHost":  "llm-host.internal",
+		"llmProxyAllowAllPaths":  true,
 		"allowSelfRegistration":  false,
 		"workspaceShellEnabled":  false,
 		"allowUserLogs":          false,
@@ -225,11 +228,12 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		"rememberSessionTtl":     "2h",
 		"oidcIssuer":             "https://idp.example.com",
 		"oidcJwksUrl":            "https://idp.example.com/.well-known/jwks.json",
+		"oidcAudience":           "harness-cloud-aud",
 		"upstreamLlmBaseUrl":     "https://llm.override.example.com",
 	}
 	newMasterKey := "sk-override-newkey-987654"
 	resp, body = s.doJSON(http.MethodPut, "/cloud-api/v1/admin/config", map[string]any{
-		"overrides":                  all29,
+		"overrides":                  all32,
 		"masterDeepSeekApiKeyAction": "set",
 		"masterDeepSeekApiKey":       newMasterKey,
 	}, hdrs)
@@ -243,10 +247,10 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 	}
 	for key, isOverridden := range updated.OverriddenFields {
 		if !isOverridden {
-			t.Fatalf("expected overriddenFields[%q]=true after setting all 30 fields", key)
+			t.Fatalf("expected overriddenFields[%q]=true after setting all 33 fields", key)
 		}
 	}
-	// Assert effective Dynamic values for EVERY ONE of the 29 non-secret fields
+	// Assert effective Dynamic values for EVERY ONE of the 32 non-secret fields
 	wantDynamic := map[string]any{
 		"idleTimeout":            "20m",
 		"idleCheckInterval":      "30s",
@@ -265,11 +269,12 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		"outboundHttpProxy":      "http://proxy.internal:3128",
 		"containerImage":         "localhost/dsh-cloud-guest:v2",
 		"piEnabled":              true,
-		"piRoamSharingEnabled":   false,
+		"piRoamSharingEnabled":   true,
 		"piContainerImage":       "localhost/dsh-cloud-pi:v2",
 		"defaultWorkspace":       "pi-web",
 		"cubeSandboxTemplateId":  "tmpl-custom-v2",
 		"llmProxyContainerHost":  "llm-host.internal",
+		"llmProxyAllowAllPaths":  true,
 		"allowSelfRegistration":  false,
 		"workspaceShellEnabled":  false,
 		"allowUserLogs":          false,
@@ -277,10 +282,11 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		"rememberSessionTtl":     "2h",
 		"oidcIssuer":             "https://idp.example.com",
 		"oidcJwksUrl":            "https://idp.example.com/.well-known/jwks.json",
+		"oidcAudience":           "harness-cloud-aud",
 		"upstreamLlmBaseUrl":     "https://llm.override.example.com",
 	}
-	if len(wantDynamic) != len(all29) {
-		t.Fatalf("wantDynamic has %d entries, want %d", len(wantDynamic), len(all29))
+	if len(wantDynamic) != len(all32) {
+		t.Fatalf("wantDynamic has %d entries, want %d", len(wantDynamic), len(all32))
 	}
 	for k, want := range wantDynamic {
 		if got := updated.Dynamic[k]; got != want {
@@ -295,7 +301,7 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		t.Fatalf("affectedContainerFields=%v, want all 7 container fields", updated.AffectedContainerFields)
 	}
 
-	// Verify live RuntimeStore.Current() reflects all 27 effective fields
+	// Verify live RuntimeStore.Current() reflects all 33 effective fields
 	eff := s.runtimeCfg.Current()
 	if eff.IdleTimeout != 20*time.Minute ||
 		eff.IdleCheckInterval != 30*time.Second ||
@@ -313,8 +319,13 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		eff.MaxImportArchiveBytes != 2097152 ||
 		eff.OutboundHTTPProxy != "http://proxy.internal:3128" ||
 		eff.ContainerImage != "localhost/dsh-cloud-guest:v2" ||
+		eff.PiEnabled != true ||
+		eff.PiRoamSharingEnabled != true ||
+		eff.PiContainerImage != "localhost/dsh-cloud-pi:v2" ||
+		eff.DefaultWorkspace != "pi-web" ||
 		eff.CubeSandboxTemplateID != "tmpl-custom-v2" ||
 		eff.LLMProxyContainerHost != "llm-host.internal" ||
+		eff.LLMProxyAllowAllPaths != true ||
 		eff.AllowSelfRegistration != false ||
 		eff.WorkspaceShellEnabled != false ||
 		eff.AllowUserLogs != false ||
@@ -322,9 +333,10 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		eff.RememberSessionTTL != 2*time.Hour ||
 		eff.OIDCIssuer != "https://idp.example.com" ||
 		eff.OIDCJWKSURL != "https://idp.example.com/.well-known/jwks.json" ||
+		eff.OIDCAudience != "harness-cloud-aud" ||
 		eff.UpstreamLLMBaseURL != "https://llm.override.example.com" ||
 		eff.MasterDeepSeekAPIKey != newMasterKey {
-		t.Fatalf("runtimeCfg.Current() did not reflect all 27 updated effective fields: %+v", eff)
+		t.Fatalf("runtimeCfg.Current() did not reflect all 33 updated effective fields: %+v", eff)
 	}
 
 	// Verify runtime-config.json on disk with 0600 permissions
@@ -404,7 +416,7 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		t.Fatalf("DynamicOverrides.Count()=%d, want 2", ov.Count())
 	}
 	ovMap := ov.OverriddenMap()
-	if len(ovMap) != 31 || !ovMap["idleTimeout"] || !ovMap["allowUserLogs"] || ovMap["defaultCpuMilli"] {
+	if len(ovMap) != 33 || !ovMap["idleTimeout"] || !ovMap["allowUserLogs"] || ovMap["defaultCpuMilli"] {
 		t.Fatalf("unexpected OverriddenMap: len=%d idle=%v logs=%v cpu=%v",
 			len(ovMap), ovMap["idleTimeout"], ovMap["allowUserLogs"], ovMap["defaultCpuMilli"])
 	}

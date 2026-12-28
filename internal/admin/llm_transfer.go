@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -333,7 +334,7 @@ func toExportProvider(rec store.LLMProviderRecord) LLMExportProvider {
 func (h *Handler) handleExportLLMProviders(w http.ResponseWriter, r *http.Request) {
 	var req llmExportRequest
 	if _, err := httputil.DecodeOptionalJSON(w, r, 16<<10, &req); err != nil {
-		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
 		return
 	}
 
@@ -341,16 +342,16 @@ func (h *Handler) handleExportLLMProviders(w http.ResponseWriter, r *http.Reques
 	filenamePrefix := "dsh-cloud-llm-providers"
 	if targetID := strings.TrimSpace(req.ProviderID); targetID != "" {
 		if !providerIDPattern.MatchString(targetID) {
-			http.Error(w, "invalid providerId", http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "invalid providerId")
 			return
 		}
 		rec, err := h.store.GetLLMProvider(r.Context(), targetID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				http.Error(w, "provider not found", http.StatusNotFound)
+				httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "provider not found")
 				return
 			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 			return
 		}
 		records = []store.LLMProviderRecord{rec}
@@ -358,7 +359,7 @@ func (h *Handler) handleExportLLMProviders(w http.ResponseWriter, r *http.Reques
 	} else {
 		list, err := h.store.ListLLMProviders(r.Context())
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 			return
 		}
 		records = list
@@ -376,7 +377,7 @@ func (h *Handler) handleExportLLMProviders(w http.ResponseWriter, r *http.Reques
 	}
 	payload, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
-		http.Error(w, "failed to encode export json: "+err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, "failed to encode export json: "+err.Error())
 		return
 	}
 	payload = append(payload, '\n')
@@ -393,6 +394,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 	var req llmImportRequest
 	if err := httputil.DecodeJSON(w, r, 2<<20, &req); err != nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
+			"code":  httputil.ErrCodeInvalidJSON,
 			"error": "JSON 格式解析失败: " + err.Error(),
 			"errors": []ImportValidationError{
 				{Index: -1, Message: "JSON 格式解析失败: " + err.Error()},
@@ -407,6 +409,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 	}
 	if mode != "merge" && mode != "replace" {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
+			"code":  httputil.ErrCodeInvalidRequest,
 			"error": "不支持的导入模式，仅支持 merge 或 replace",
 			"errors": []ImportValidationError{
 				{Index: -1, Message: fmt.Sprintf("unsupported mode %q: must be merge or replace", req.Mode)},
@@ -417,7 +420,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 
 	existingList, err := h.store.ListLLMProviders(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	existingByID := make(map[string]store.LLMProviderRecord, len(existingList))
@@ -430,6 +433,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 	normalized, warnings, valErrs := validateImportBatch(req, mode, existingByID)
 	if len(valErrs) > 0 {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
+			"code":   httputil.ErrCodeInvalidRequest,
 			"error":  fmt.Sprintf("导入校验失败，共 %d 处错误", len(valErrs)),
 			"errors": valErrs,
 		})
@@ -454,6 +458,7 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		if errors.Is(err, store.ErrOriginChangeRequiresAPIKey) {
 			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
+				"code":  httputil.ErrCodeInvalidRequest,
 				"error": "导入校验失败：" + err.Error(),
 				"errors": []ImportValidationError{
 					{Index: -1, Message: err.Error()},
@@ -461,16 +466,18 @@ func (h *Handler) handleImportLLMProviders(w http.ResponseWriter, r *http.Reques
 			})
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	if h.llmProxy != nil {
-		_ = h.llmProxy.ReloadProviders(r.Context())
+		if err := h.llmProxy.ReloadProviders(r.Context()); err != nil {
+			slog.Warn("admin failed to reload llmproxy providers after import", "error", err)
+		}
 	}
 
 	refreshed, err := h.store.ListLLMProviders(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	views := make([]ProviderView, 0, len(refreshed))

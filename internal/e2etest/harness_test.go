@@ -91,7 +91,10 @@ func newTestStack(t *testing.T, mutators ...func(*config.Config)) *testStack {
 	upstreamLLM := newFakeUpstreamLLM()
 
 	publicMux := http.NewServeMux()
-	publicSrv := httptest.NewUnstartedServer(publicMux)
+	var publicHandler http.Handler
+	publicSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		publicHandler.ServeHTTP(w, r)
+	}))
 
 	cfg := config.Default()
 	cfg.DataDir = dataDir
@@ -133,6 +136,7 @@ func newTestStack(t *testing.T, mutators ...func(*config.Config)) *testStack {
 		publicSrv.Close()
 		t.Fatalf("llmproxy.New: %v", err)
 	}
+	llmProxy.SetAllowAllPaths(cfg.LLMProxyAllowAllPaths)
 	if err := llmProxy.ReloadProviders(context.Background()); err != nil {
 		_ = st.Close()
 		upstreamLLM.srv.Close()
@@ -182,10 +186,12 @@ func newTestStack(t *testing.T, mutators ...func(*config.Config)) *testStack {
 		AdminToken:            effective.AdminToken,
 		OIDCIssuer:            effective.OIDCIssuer,
 		OIDCJWKSURL:           effective.OIDCJWKSURL,
+		OIDCAudience:          effective.OIDCAudience,
 		SecureCookie:          effective.IsPublicHTTPS(),
 		AllowSelfRegistration: effective.AllowSelfRegistration,
 		SessionTTL:            effective.SessionTTL,
 		RememberSessionTTL:    effective.RememberSessionTTL,
+		TrustedProxies:        effective.TrustedProxies,
 	})
 
 	gw := gateway.NewProxy(authenticator, manager, effective.IsPublicHTTPS(), effective.WakeHoldTimeout)
@@ -197,7 +203,7 @@ func newTestStack(t *testing.T, mutators ...func(*config.Config)) *testStack {
 	adminHandler := admin.NewHandler(authenticator, st, llmProxy, manager)
 	adminHandler.SetRuntimeConfig(runtimeCfg)
 
-	// Wire the full production RuntimeStore.Subscribe fanout (matching cmd/dsh-cloud/main.go).
+	// Wire the full production RuntimeStore.Subscribe fanout (matching cmd/harness-cloud/main.go).
 	runtimeCfg.Subscribe(func(oldCfg, newCfg config.Config) {
 		manager.UpdateConfig(newCfg)
 		gw.SetWakeHoldTimeout(newCfg.WakeHoldTimeout)
@@ -211,12 +217,14 @@ func newTestStack(t *testing.T, mutators ...func(*config.Config)) *testStack {
 			newCfg.OIDCIssuer,
 			newCfg.OIDCJWKSURL,
 		)
+		authenticator.UpdateOIDCAudience(newCfg.OIDCAudience)
+		llmProxy.SetAllowAllPaths(newCfg.LLMProxyAllowAllPaths)
 		if oldCfg.UpstreamLLMBaseURL != newCfg.UpstreamLLMBaseURL || oldCfg.MasterDeepSeekAPIKey != newCfg.MasterDeepSeekAPIKey {
 			_ = llmProxy.UpdateLegacyUpstream(newCfg.UpstreamLLMBaseURL, newCfg.MasterDeepSeekAPIKey)
 		}
 	})
 
-	// Mount every public surface onto one combined http.ServeMux using exact root "/{$}".
+	// Mount every public surface matching cmd/harness-cloud/main.go.
 	publicMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
@@ -226,7 +234,19 @@ func newTestStack(t *testing.T, mutators ...func(*config.Config)) *testStack {
 	portalHandler.Register(publicMux)
 	gw.RegisterAssets(publicMux)
 	publicMux.HandleFunc("/u/", gw.ServeTenant)
-	publicMux.HandleFunc("/{$}", gw.ServeRoot)
+	publicMux.HandleFunc("GET /r/{tenant}/_status", gw.ServeRoamGuestStatus)
+	publicMux.HandleFunc("/r/", gw.ServeRoamCollaborateEntry)
+	publicMux.HandleFunc("GET /w/dsh", gw.ServeWorkspaceSwitch)
+	publicMux.HandleFunc("GET /w/pi-web", gw.ServeWorkspaceSwitch)
+	publicMux.HandleFunc("GET /w/pi-roam", gw.ServeWorkspaceSwitch)
+
+	publicHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isReservedPlatformPath(r.URL.Path) {
+			publicMux.ServeHTTP(w, r)
+			return
+		}
+		gw.ServeRootOrPi(w, r)
+	})
 
 	publicSrv.Start()
 
@@ -263,6 +283,26 @@ func newTestStack(t *testing.T, mutators ...func(*config.Config)) *testStack {
 	})
 
 	return stack
+}
+
+func isReservedPlatformPath(p string) bool {
+	if p == "/healthz" || p == "/w/dsh" || p == "/w/pi-web" || p == "/w/pi-roam" {
+		return true
+	}
+	for _, prefix := range []string{
+		"/auth",
+		"/admin",
+		"/account",
+		"/cloud-api",
+		"/cloud-assets",
+		"/u",
+		"/r",
+	} {
+		if p == prefix || strings.HasPrefix(p, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func newNoRedirectClient() *http.Client {
@@ -339,6 +379,17 @@ func (u *fakeUpstreamLLM) handle(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/messages"):
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":15,"output_tokens":25}}`))
+	case r.URL.Query().Get("stream_no_usage") == "1":
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: {\"id\":\"chatcmpl_est\",\"choices\":[{\"delta\":{\"content\":\"hello world from streaming fallback estimation\"}}]}\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
 	case r.URL.Query().Get("stream") == "1":
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
@@ -361,11 +412,12 @@ func (u *fakeUpstreamLLM) handle(w http.ResponseWriter, r *http.Request) {
 // Thread-Safe Stub RuntimeDriver + Fake Guest Server
 // ---------------------------------------------------------------------------
 
-// stubDriver intentionally implements ONLY runtime.RuntimeDriver,
-// runtime.LogReader, and ClearLogs(string). It deliberately omits
-// runtime.DiskUsageReader, runtime.VolumeDeleter, and runtime.HomeArchiver so
-// the control plane exercises its real host-filesystem disk walker, contained
-// volume deletion, and safe tar.gz archive export/import validation.
+// stubDriver intentionally implements runtime.RuntimeDriver,
+// runtime.MultiAgentDriver, runtime.LogReader, and ClearLogs(string). It
+// deliberately omits runtime.DiskUsageReader, runtime.VolumeDeleter, and
+// runtime.HomeArchiver so the control plane exercises its real host-filesystem
+// disk walker, contained volume deletion, and safe tar.gz archive export/import
+// validation.
 type stubDriver struct {
 	dataDir string
 	seq     atomic.Int64
@@ -381,8 +433,9 @@ type stubDriver struct {
 }
 
 var (
-	_ runtime.RuntimeDriver = (*stubDriver)(nil)
-	_ runtime.LogReader     = (*stubDriver)(nil)
+	_ runtime.RuntimeDriver    = (*stubDriver)(nil)
+	_ runtime.MultiAgentDriver = (*stubDriver)(nil)
+	_ runtime.LogReader        = (*stubDriver)(nil)
 )
 
 func newStubDriver(dataDir string) *stubDriver {
@@ -398,9 +451,31 @@ func newStubDriver(dataDir string) *stubDriver {
 	}
 }
 
+func stubInstanceKey(tenantID, agentType string) string {
+	if strings.EqualFold(strings.TrimSpace(agentType), "pi") {
+		return tenantID + ":pi"
+	}
+	return tenantID
+}
+
 func (d *stubDriver) Name() string { return "stub" }
 
-func (d *stubDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
+func (d *stubDriver) SupportsAgent(agentType string) bool {
+	return agentType == "" || agentType == "dsh" || agentType == "pi"
+}
+
+func (d *stubDriver) EnsureVolume(_ context.Context, tenantID string, quotaBytes int64) (string, error) {
+	return d.EnsureAgentVolume(context.Background(), tenantID, "dsh", quotaBytes)
+}
+
+func (d *stubDriver) EnsureAgentVolume(_ context.Context, tenantID string, agentType string, _ int64) (string, error) {
+	if strings.EqualFold(strings.TrimSpace(agentType), "pi") {
+		volDir := filepath.Join(d.dataDir, "tenants", tenantID, "pi-home")
+		if err := os.MkdirAll(filepath.Join(volDir, ".pi"), 0o700); err != nil {
+			return "", err
+		}
+		return volDir, nil
+	}
 	volDir := filepath.Join(d.dataDir, "tenants", tenantID, "home")
 	if err := os.MkdirAll(filepath.Join(volDir, ".dsh"), 0o700); err != nil {
 		return "", err
@@ -409,12 +484,23 @@ func (d *stubDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (
 }
 
 func (d *stubDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.InstanceHandle, error) {
-	if err := os.MkdirAll(filepath.Join(spec.VolumePath, ".dsh"), 0o700); err != nil {
-		return nil, err
+	agent := spec.AgentType
+	if agent == "" {
+		agent = "dsh"
+	}
+	if agent == "pi" {
+		if err := os.MkdirAll(filepath.Join(spec.VolumePath, ".pi"), 0o700); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Join(spec.VolumePath, ".dsh"), 0o700); err != nil {
+			return nil, err
+		}
 	}
 
+	key := stubInstanceKey(spec.TenantID, agent)
 	seq := d.seq.Add(1)
-	runtimeID := fmt.Sprintf("stub-%s-%d", spec.TenantID, seq)
+	runtimeID := fmt.Sprintf("stub-%s-%s-%d", spec.TenantID, agent, seq)
 
 	guestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(orchestrator.GatewaySecretHeader) != spec.GatewaySecret {
@@ -434,7 +520,11 @@ func (d *stubDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.
 				return
 			}
 			defer conn.Close()
-			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+			var extraHdrs string
+			if r.URL.Query().Get("ws_cookie") == "1" {
+				extraHdrs = "Set-Cookie: dsh_cloud_session=evil-hijack; Path=/\r\nSet-Cookie: dsh_cloud_admin_session=evil-admin; Path=/\r\nSet-Cookie: guest_ws=ok; Domain=internal.local; Path=/\r\n"
+			}
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + extraHdrs + "\r\n")
 			_ = rw.Flush()
 			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 			line, err := rw.ReadString('\n')
@@ -447,7 +537,7 @@ func (d *stubDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.
 
 		switch r.URL.Path {
 		case orchestrator.GuestStatusPath:
-			active := d.isActive(spec.TenantID)
+			active := d.isActive(key)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(orchestrator.GuestStatus{
 				Ready:       true,
@@ -456,8 +546,11 @@ func (d *stubDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.
 					RunningAgents: boolToInt(active),
 				},
 			})
+		case orchestrator.PiRoamSSOPath:
+			w.Header().Set("Location", "/_pi-roam/invite/owner-sso-tok")
+			w.WriteHeader(http.StatusFound)
 		case "/", "/index.html":
-			csp := d.getCSP(spec.TenantID)
+			csp := d.getCSP(key)
 			if r.URL.Query().Get("csp") == "none" {
 				csp = "default-src 'self'; script-src 'none'"
 			}
@@ -466,7 +559,11 @@ func (d *stubDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("ETag", `"guest-html-etag"`)
-			_, _ = fmt.Fprintf(w, "<!doctype html><html><head><title>DSH %s</title></head><body><h1>DSH Workspace for %s</h1></body></html>", spec.TenantID, spec.TenantID)
+			if agent == "pi" {
+				_, _ = fmt.Fprintf(w, "<!doctype html><html><head><title>Pi %s</title></head><body><h1>Pi Web for %s</h1></body></html>", spec.TenantID, spec.TenantID)
+			} else {
+				_, _ = fmt.Fprintf(w, "<!doctype html><html><head><title>DSH %s</title></head><body><h1>DSH Workspace for %s</h1></body></html>", spec.TenantID, spec.TenantID)
+			}
 		case "/gzip-page":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Content-Encoding", "gzip")
@@ -488,7 +585,9 @@ func (d *stubDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tenant":          spec.TenantID,
+				"agent":           agent,
 				"path":            r.URL.Path,
+				"rawQuery":        r.URL.RawQuery,
 				"host":            r.Host,
 				"cookieHeader":    r.Header.Get("Cookie"),
 				"authHeader":      r.Header.Get("Authorization"),
@@ -500,13 +599,13 @@ func (d *stubDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.
 
 	var prevSrv *httptest.Server
 	d.mu.Lock()
-	prevSrv = d.servers[spec.TenantID]
-	d.servers[spec.TenantID] = guestSrv
-	d.runtimeIDs[spec.TenantID] = runtimeID
-	d.lastSpecs[spec.TenantID] = spec
-	d.startCounts[spec.TenantID]++
-	if d.logs[spec.TenantID] == "" {
-		d.logs[spec.TenantID] = fmt.Sprintf("booted %s runtime=%s\nready\n", spec.TenantID, runtimeID)
+	prevSrv = d.servers[key]
+	d.servers[key] = guestSrv
+	d.runtimeIDs[key] = runtimeID
+	d.lastSpecs[key] = spec
+	d.startCounts[key]++
+	if d.logs[key] == "" {
+		d.logs[key] = fmt.Sprintf("booted %s agent=%s runtime=%s\nready\n", spec.TenantID, agent, runtimeID)
 	}
 	d.mu.Unlock()
 
@@ -525,11 +624,16 @@ func (d *stubDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.
 	}, nil
 }
 
-func (d *stubDriver) Stop(_ context.Context, tenantID string, _ string, _ time.Duration) error {
+func (d *stubDriver) Stop(ctx context.Context, tenantID string, runtimeID string, grace time.Duration) error {
+	return d.StopForAgent(ctx, tenantID, "dsh", runtimeID, grace)
+}
+
+func (d *stubDriver) StopForAgent(_ context.Context, tenantID string, agentType string, _ string, _ time.Duration) error {
+	key := stubInstanceKey(tenantID, agentType)
 	d.mu.Lock()
-	srv := d.servers[tenantID]
-	delete(d.servers, tenantID)
-	delete(d.runtimeIDs, tenantID)
+	srv := d.servers[key]
+	delete(d.servers, key)
+	delete(d.runtimeIDs, key)
 	d.mu.Unlock()
 	if srv != nil {
 		srv.Close()
@@ -541,26 +645,39 @@ func (d *stubDriver) ListManaged(_ context.Context) ([]runtime.ManagedInstance, 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	out := make([]runtime.ManagedInstance, 0, len(d.servers))
-	for tenantID, srv := range d.servers {
+	for key, srv := range d.servers {
+		tenantID := key
+		agent := "dsh"
+		if strings.HasSuffix(key, ":pi") {
+			tenantID = strings.TrimSuffix(key, ":pi")
+			agent = "pi"
+		}
 		out = append(out, runtime.ManagedInstance{
 			TenantID:  tenantID,
-			RuntimeID: d.runtimeIDs[tenantID],
+			AgentType: agent,
+			RuntimeID: d.runtimeIDs[key],
 			Endpoint:  srv.URL,
 		})
 	}
 	return out, nil
 }
 
-func (d *stubDriver) ReadLogs(_ context.Context, tenantID string, _ string, _ int) (string, error) {
+func (d *stubDriver) ReadLogs(ctx context.Context, tenantID string, runtimeID string, tail int) (string, error) {
+	return d.ReadLogsForAgent(ctx, tenantID, "dsh", runtimeID, tail)
+}
+
+func (d *stubDriver) ReadLogsForAgent(_ context.Context, tenantID string, agentType string, _ string, _ int) (string, error) {
+	key := stubInstanceKey(tenantID, agentType)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.logs[tenantID], nil
+	return d.logs[key], nil
 }
 
 func (d *stubDriver) ClearLogs(tenantID string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.logs, tenantID)
+	delete(d.logs, tenantID+":pi")
 }
 
 func (d *stubDriver) CloseAll() {
@@ -578,16 +695,26 @@ func (d *stubDriver) CloseAll() {
 }
 
 func (d *stubDriver) LastStartSpec(tenantID string) (runtime.StartSpec, bool) {
+	return d.LastStartSpecForAgent(tenantID, "dsh")
+}
+
+func (d *stubDriver) LastStartSpecForAgent(tenantID, agentType string) (runtime.StartSpec, bool) {
+	key := stubInstanceKey(tenantID, agentType)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	spec, ok := d.lastSpecs[tenantID]
+	spec, ok := d.lastSpecs[key]
 	return spec, ok
 }
 
 func (d *stubDriver) StartCount(tenantID string) int {
+	return d.StartCountForAgent(tenantID, "dsh")
+}
+
+func (d *stubDriver) StartCountForAgent(tenantID, agentType string) int {
+	key := stubInstanceKey(tenantID, agentType)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.startCounts[tenantID]
+	return d.startCounts[key]
 }
 
 func (d *stubDriver) SetActiveTasks(tenantID string, active bool) {
@@ -608,16 +735,16 @@ func (d *stubDriver) SetCSP(tenantID, csp string) {
 	d.csps[tenantID] = csp
 }
 
-func (d *stubDriver) isActive(tenantID string) bool {
+func (d *stubDriver) isActive(key string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.activeTasks[tenantID]
+	return d.activeTasks[key]
 }
 
-func (d *stubDriver) getCSP(tenantID string) string {
+func (d *stubDriver) getCSP(key string) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if v, ok := d.csps[tenantID]; ok {
+	if v, ok := d.csps[key]; ok {
 		return v
 	}
 	return "default-src 'self'; script-src 'unsafe-inline'"

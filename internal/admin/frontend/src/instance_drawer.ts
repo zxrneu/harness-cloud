@@ -388,7 +388,7 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
       saveBtn.disabled = true;
       try {
         const res = await fetchJSON<{ instance: AdminInstanceView }>(
-          `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/quotas`,
+          `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/quotas?agent=${encodeURIComponent(agent)}`,
           {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
@@ -424,7 +424,7 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
       if (!res.confirmed) return;
       try {
         const updated = await fetchJSON<{ instance: AdminInstanceView }>(
-          `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/quotas`,
+          `/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/quotas?agent=${encodeURIComponent(agent)}`,
           {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },

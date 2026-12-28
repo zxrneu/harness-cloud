@@ -425,4 +425,3 @@ INSERT INTO users VALUES ('alice', 'Alice', 'alice@example.com', 'hash', 'active
 		t.Fatalf("expected pi instance cascaded on delete, got %v", err)
 	}
 }
-

@@ -1,5 +1,13 @@
 import { initConfigView } from './config_view.js';
-import { bindSecretToggleDelegation, byId, hideToast, initTheme, onAuthExpired, showToast } from './dom.js';
+import {
+  bindSecretToggleDelegation,
+  bindTablistKeyboardNavigation,
+  byId,
+  hideToast,
+  initTheme,
+  onAuthExpired,
+  showToast,
+} from './dom.js';
 import { initInstancesModule } from './instances.js';
 import { initLLMView } from './llm_view.js';
 import { initUsersModule } from './users.js';
@@ -147,6 +155,7 @@ function initShellEvents(): void {
 // Boot
 initTheme();
 bindSecretToggleDelegation();
+bindTablistKeyboardNavigation();
 initShellEvents();
 
 const initialHash = (window.location.hash || '').replace(/^#/, '');

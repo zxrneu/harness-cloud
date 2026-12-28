@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zxrneu/harness-cloud/internal/runtime"
@@ -30,34 +31,113 @@ func (m *Manager) ReapIdleOnce(ctx context.Context) {
 	}
 	m.mu.Unlock()
 
+	if len(candidates) == 0 {
+		return
+	}
+	const maxReapConcurrency = 4
+	sem := make(chan struct{}, maxReapConcurrency)
+	var wg sync.WaitGroup
 	for _, inst := range candidates {
-		err := m.stopInstance(ctx, inst.TenantID, inst.AgentType, false, idleTimeout)
-		if errors.Is(err, ErrActiveTasksBlockStop) {
-			m.logger.Debug("reaper: deferring stop because guest reports activeTasks", "tenant", inst.TenantID, "agent", inst.AgentType)
-		} else if err != nil {
-			m.logger.Warn("reaper: stop idle instance failed", "tenant", inst.TenantID, "agent", inst.AgentType, "error", err)
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		case sem <- struct{}{}:
 		}
+		wg.Add(1)
+		go func(target *ActiveInstance) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			err := m.stopInstance(ctx, target.TenantID, target.AgentType, false, idleTimeout, false)
+			if errors.Is(err, ErrActiveTasksBlockStop) {
+				m.logger.Debug("reaper: deferring stop because guest reports activeTasks", "tenant", target.TenantID, "agent", target.AgentType)
+			} else if err != nil {
+				m.logger.Warn("reaper: stop idle instance failed", "tenant", target.TenantID, "agent", target.AgentType, "error", err)
+			}
+		}(inst)
+	}
+	wg.Wait()
+}
+
+func scheduleBackoffDuration(failures int) time.Duration {
+	switch failures {
+	case 1:
+		return 30 * time.Second
+	case 2:
+		return 1 * time.Minute
+	case 3:
+		return 5 * time.Minute
+	default:
+		return 15 * time.Minute
 	}
 }
 
 // WakeDueSchedulesOnce checks SQLite for stopped instances whose nextScheduledAt is within ScheduleWakeLead.
 func (m *Manager) WakeDueSchedulesOnce(ctx context.Context) {
 	cfg := m.config()
-	cutoff := time.Now().UTC().Add(cfg.ScheduleWakeLead)
+	now := time.Now().UTC()
+	cutoff := now.Add(cfg.ScheduleWakeLead)
 	due, err := m.store.ListDueScheduledInstances(ctx, cutoff)
 	if err != nil {
 		m.logger.Warn("schedule-wake: query due instances failed", "error", err)
 		return
 	}
 	for _, k := range due {
-		m.logger.Info("schedule-wake: waking instance for due schedule", "tenant", k.TenantID, "agent", k.AgentType)
-		go func(key store.InstanceKey) {
+		key := instanceKey(k.TenantID, k.AgentType)
+		m.mu.Lock()
+		if m.shuttingDown {
+			m.mu.Unlock()
+			return
+		}
+		if _, active := m.active[key]; active {
+			m.mu.Unlock()
+			continue
+		}
+		if _, booting := m.booting[key]; booting {
+			m.mu.Unlock()
+			continue
+		}
+		if _, stopping := m.stopping[key]; stopping {
+			m.mu.Unlock()
+			continue
+		}
+		if _, quiesced := m.quiesced[key]; quiesced {
+			m.mu.Unlock()
+			continue
+		}
+		if bo, hasBackoff := m.schedBackoff[key]; hasBackoff && now.Before(bo.nextRetryAt) {
+			m.mu.Unlock()
+			continue
+		}
+		m.mu.Unlock()
+
+		select {
+		case m.schedSem <- struct{}{}:
+		default:
+			// Concurrency budget full; remaining due tenants will be picked up on the next tick.
+			return
+		}
+
+		m.logger.Info("schedule-wake: waking instance for due schedule", "tenant", key.TenantID, "agent", key.AgentType)
+		go func(target store.InstanceKey) {
+			defer func() { <-m.schedSem }()
 			wakeCtx, cancel := context.WithTimeout(ctx, cfg.BootTimeout)
 			defer cancel()
-			if _, err := m.ensureRunningWithAwakeWindow(wakeCtx, key.TenantID, key.AgentType, cfg.ScheduleMinAwake); err != nil {
-				m.logger.Warn("schedule-wake: failed to wake instance", "tenant", key.TenantID, "agent", key.AgentType, "error", err)
+			if _, err := m.ensureRunningWithAwakeWindow(wakeCtx, target.TenantID, target.AgentType, cfg.ScheduleMinAwake); err != nil {
+				m.mu.Lock()
+				st := m.schedBackoff[target]
+				st.failures++
+				delay := scheduleBackoffDuration(st.failures)
+				st.nextRetryAt = time.Now().UTC().Add(delay)
+				m.schedBackoff[target] = st
+				m.mu.Unlock()
+				m.logger.Warn("schedule-wake: failed to wake instance", "tenant", target.TenantID, "agent", target.AgentType, "failures", st.failures, "backoff", delay, "error", err)
+				return
 			}
-		}(k)
+			m.mu.Lock()
+			delete(m.schedBackoff, target)
+			m.mu.Unlock()
+		}(key)
 	}
 }
 

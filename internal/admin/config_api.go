@@ -2,8 +2,10 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -41,7 +43,7 @@ type StaticConfigView struct {
 	HasAuthSigningSecret  bool   `json:"hasAuthSigningSecret"`
 }
 
-// DynamicConfigView exposes all 30 hot-reloadable fields with MasterDeepSeekAPIKey redacted.
+// DynamicConfigView exposes all 33 hot-reloadable fields with MasterDeepSeekAPIKey redacted.
 type DynamicConfigView struct {
 	IdleTimeout                 string `json:"idleTimeout"`
 	IdleCheckInterval           string `json:"idleCheckInterval"`
@@ -65,6 +67,7 @@ type DynamicConfigView struct {
 	DefaultWorkspace            string `json:"defaultWorkspace"`
 	CubeSandboxTemplateID       string `json:"cubeSandboxTemplateId"`
 	LLMProxyContainerHost       string `json:"llmProxyContainerHost"`
+	LLMProxyAllowAllPaths       bool   `json:"llmProxyAllowAllPaths"`
 	AllowSelfRegistration       bool   `json:"allowSelfRegistration"`
 	WorkspaceShellEnabled       bool   `json:"workspaceShellEnabled"`
 	AllowUserLogs               bool   `json:"allowUserLogs"`
@@ -72,6 +75,7 @@ type DynamicConfigView struct {
 	RememberSessionTTL          string `json:"rememberSessionTtl"`
 	OIDCIssuer                  string `json:"oidcIssuer"`
 	OIDCJWKSURL                 string `json:"oidcJwksUrl"`
+	OIDCAudience                string `json:"oidcAudience"`
 	UpstreamLLMBaseURL          string `json:"upstreamLlmBaseUrl"`
 	HasMasterDeepSeekAPIKey     bool   `json:"hasMasterDeepSeekApiKey"`
 	MasterDeepSeekAPIKeyPreview string `json:"masterDeepSeekApiKeyPreview,omitempty"`
@@ -102,6 +106,15 @@ type resetConfigRequest struct {
 	Fields []string `json:"fields"`
 }
 
+func writeConfigStoreError(w http.ResponseWriter, err error) {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
+		return
+	}
+	httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
+}
+
 func (h *Handler) handleGetAdminConfig(w http.ResponseWriter, _ *http.Request) {
 	snap := h.runtimeCfg.Snapshot()
 	httputil.WriteJSON(w, http.StatusOK, h.buildConfigResponse(snap, nil))
@@ -110,7 +123,7 @@ func (h *Handler) handleGetAdminConfig(w http.ResponseWriter, _ *http.Request) {
 func (h *Handler) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request) {
 	var req updateConfigRequest
 	if err := httputil.DecodeJSON(w, r, 256<<10, &req); err != nil {
-		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
 		return
 	}
 
@@ -118,11 +131,11 @@ func (h *Handler) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request
 	switch keyAction {
 	case "", "keep", "set", "clear", "reset":
 	default:
-		http.Error(w, fmt.Sprintf("unsupported masterDeepSeekApiKeyAction %q", req.MasterDeepSeekAPIKeyAction), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, fmt.Sprintf("unsupported masterDeepSeekApiKeyAction %q", req.MasterDeepSeekAPIKeyAction))
 		return
 	}
 	if keyAction == "set" && strings.TrimSpace(req.MasterDeepSeekAPIKey) == "" {
-		http.Error(w, "masterDeepSeekApiKey must be non-empty when action is set", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "masterDeepSeekApiKey must be non-empty when action is set")
 		return
 	}
 
@@ -164,7 +177,7 @@ func (h *Handler) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request
 		return next, nil
 	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeConfigStoreError(w, err)
 		return
 	}
 
@@ -175,7 +188,7 @@ func (h *Handler) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request
 func (h *Handler) handleAdminConfigReload(w http.ResponseWriter, _ *http.Request) {
 	before, after, err := h.runtimeCfg.ReloadFromDiskWithDiff()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeConfigStoreError(w, err)
 		return
 	}
 	affected := diffContainerFields(before.Effective, after.Effective)
@@ -185,7 +198,7 @@ func (h *Handler) handleAdminConfigReload(w http.ResponseWriter, _ *http.Request
 func (h *Handler) handleAdminConfigReset(w http.ResponseWriter, r *http.Request) {
 	var req resetConfigRequest
 	if err := httputil.DecodeJSON(w, r, 64<<10, &req); err != nil {
-		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
 		return
 	}
 
@@ -212,7 +225,7 @@ func (h *Handler) handleAdminConfigReset(w http.ResponseWriter, r *http.Request)
 		return next, nil
 	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeConfigStoreError(w, err)
 		return
 	}
 	affected := diffContainerFields(before.Effective, after.Effective)
@@ -298,6 +311,7 @@ func toDynamicConfigView(c config.Config) DynamicConfigView {
 		DefaultWorkspace:            c.DefaultWorkspace,
 		CubeSandboxTemplateID:       c.CubeSandboxTemplateID,
 		LLMProxyContainerHost:       c.LLMProxyContainerHost,
+		LLMProxyAllowAllPaths:       c.LLMProxyAllowAllPaths,
 		AllowSelfRegistration:       c.AllowSelfRegistration,
 		WorkspaceShellEnabled:       c.WorkspaceShellEnabled,
 		AllowUserLogs:               c.AllowUserLogs,
@@ -305,6 +319,7 @@ func toDynamicConfigView(c config.Config) DynamicConfigView {
 		RememberSessionTTL:          config.FormatDuration(c.RememberSessionTTL),
 		OIDCIssuer:                  c.OIDCIssuer,
 		OIDCJWKSURL:                 c.OIDCJWKSURL,
+		OIDCAudience:                c.OIDCAudience,
 		UpstreamLLMBaseURL:          c.UpstreamLLMBaseURL,
 		HasMasterDeepSeekAPIKey:     c.MasterDeepSeekAPIKey != "",
 		MasterDeepSeekAPIKeyPreview: maskAPIKey(c.MasterDeepSeekAPIKey),

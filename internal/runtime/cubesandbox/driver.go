@@ -27,10 +27,15 @@ const (
 	guestWorkspace  = "/workspace"
 	guestSecretPath = "/run/dsh-cloud/gateway-secret"
 	guestLLMPatch   = "/run/dsh-cloud-llm/cloud-llm.patch.yml"
-	guestPIDPath    = "/run/dsh-cloud/dsh.pid"
+	guestPIDDir     = "/run/dsh-cloud-ctrl"
+	guestPIDPath    = "/run/dsh-cloud-ctrl/dsh.pid"
 	guestLogPath    = "/tmp/dsh-cloud-guest.log"
 	guestEntrypoint = "/usr/local/bin/dsh-cloud-entrypoint"
 )
+
+type keepaliveEntry struct {
+	cancel context.CancelFunc
+}
 
 // Config configures the CubeSandbox RuntimeDriver.
 type Config struct {
@@ -62,7 +67,7 @@ type Driver struct {
 	defaultTemplateID        string
 	defaultLLMProxyBaseURL   string
 	defaultOutboundHTTPProxy string
-	keepalives               map[string]context.CancelFunc
+	keepalives               map[string]*keepaliveEntry
 }
 
 // NewDriver constructs a validated CubeSandbox RuntimeDriver.
@@ -115,7 +120,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		defaultTemplateID:        strings.TrimSpace(cfg.TemplateID),
 		defaultLLMProxyBaseURL:   strings.TrimSpace(cfg.LLMProxyBaseURL),
 		defaultOutboundHTTPProxy: strings.TrimSpace(cfg.OutboundHTTPProxy),
-		keepalives:               make(map[string]context.CancelFunc),
+		keepalives:               make(map[string]*keepaliveEntry),
 	}, nil
 }
 
@@ -196,20 +201,26 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 	envs := buildGuestEnvs(spec, domain, upstreamHost, hasLLMPatch)
 
 	// Launch standard dsh-cloud-entrypoint detached in its own session/process group (PGID == PID)
-	// as unprivileged user dsh (uid 1000) so envd exits cleanly while dsh keeps running, and Stop
-	// can cleanly signal the entire process group before pausing.
+	// as unprivileged user harness (uid 1000), returning the child PID on stdout so root records it
+	// inside root-owned /run/dsh-cloud-ctrl/dsh.pid (preventing uid 1000 from forging PID 1/envd).
 	launchCmd := fmt.Sprintf(
-		"rm -f %s && : > %s && if command -v setsid >/dev/null 2>&1; then setsid %s </dev/null >>%s 2>&1 & else nohup %s </dev/null >>%s 2>&1 & fi; echo $! > %s",
-		guestPIDPath, guestLogPath, guestEntrypoint, guestLogPath, guestEntrypoint, guestLogPath, guestPIDPath,
+		": > %s && if command -v setsid >/dev/null 2>&1; then setsid %s </dev/null >>%s 2>&1 & else nohup %s </dev/null >>%s 2>&1 & fi; echo $!",
+		guestLogPath, guestEntrypoint, guestLogPath, guestEntrypoint, guestLogPath,
 	)
-	if res, runErr := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
+	res, runErr := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
 		Cmd:  "/bin/sh",
 		Args: []string{"-c", launchCmd},
 		User: guestUser,
 		Cwd:  guestWorkspace + "/default",
 		Envs: envs,
-	}); runErr != nil || res.ExitCode != 0 {
+	})
+	if runErr != nil || res.ExitCode != 0 {
 		return nil, fmt.Errorf("cubesandbox: launch dsh failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
+	}
+	if pid, pErr := strconv.Atoi(strings.TrimSpace(res.Stdout)); pErr == nil && pid > 1 {
+		if wErr := d.envd.WriteFile(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, "root", guestPIDPath, []byte(strconv.Itoa(pid)+"\n")); wErr != nil {
+			return nil, fmt.Errorf("cubesandbox: record guest pid: %w", wErr)
+		}
 	}
 
 	started = true
@@ -218,13 +229,16 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 }
 
 func (d *Driver) prepareAndInjectSecrets(ctx context.Context, st TenantState, spec runtime.StartSpec) (bool, error) {
-	// Recreate /run/dsh-cloud and /run/dsh-cloud-llm cleanly to prevent symlink planting across boots.
-	prepCmd := `set -eu
-rm -rf /run/dsh-cloud /run/dsh-cloud-llm
-mkdir -p /run/dsh-cloud /run/dsh-cloud-llm /home/harness/.dsh /workspace/default
-chown 1000:1000 /run/dsh-cloud /run/dsh-cloud-llm /home/harness /home/harness/.dsh /workspace /workspace/default
+	// Recreate runtime secret and root-owned control directories cleanly; use `chown -h` so
+	// symlinks planted inside persistent tenant volumes cannot be followed to root-owned files.
+	prepCmd := fmt.Sprintf(`set -eu
+rm -rf /run/dsh-cloud /run/dsh-cloud-llm %s
+mkdir -p /run/dsh-cloud /run/dsh-cloud-llm %s /home/harness/.dsh /workspace/default
+chown -h 0:0 %s
+chmod 0700 %s
+chown -h 1000:1000 /run/dsh-cloud /run/dsh-cloud-llm /home/harness /home/harness/.dsh /workspace /workspace/default
 chmod 0700 /run/dsh-cloud /run/dsh-cloud-llm
-`
+`, guestPIDDir, guestPIDDir, guestPIDDir, guestPIDDir)
 	if res, runErr := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
 		Cmd:  "/bin/sh",
 		Args: []string{"-c", prepCmd},
@@ -250,10 +264,10 @@ chmod 0700 /run/dsh-cloud /run/dsh-cloud-llm
 		hasLLMPatch = true
 	}
 
-	// Tighten file permissions on injected secrets.
-	chmodCmd := fmt.Sprintf("chmod 0600 %s && chown 1000:1000 %s", guestSecretPath, guestSecretPath)
+	// Tighten file permissions on injected secrets without following symlinks.
+	chmodCmd := fmt.Sprintf("[ ! -L %s ] && chmod 0600 %s && chown -h 1000:1000 %s", guestSecretPath, guestSecretPath, guestSecretPath)
 	if hasLLMPatch {
-		chmodCmd += fmt.Sprintf(" && chmod 0600 %s && chown 1000:1000 %s", guestLLMPatch, guestLLMPatch)
+		chmodCmd += fmt.Sprintf(" && [ ! -L %s ] && chmod 0600 %s && chown -h 1000:1000 %s", guestLLMPatch, guestLLMPatch, guestLLMPatch)
 	}
 	if res, runErr := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
 		Cmd:  "/bin/sh",
@@ -329,7 +343,11 @@ func (d *Driver) Stop(ctx context.Context, tenantID string, runtimeID string, gr
 	}
 
 	// Best-effort graceful dsh teardown, secret wipe, and disk usage snapshot before pause.
-	if waitErr := d.envd.WaitReady(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken); waitErr == nil {
+	// Bound WaitReady tightly so a hung/unreachable guest envd cannot starve PauseSandbox.
+	waitCtx, waitCancel := context.WithTimeout(ctx, 3*time.Second)
+	waitErr := d.envd.WaitReady(waitCtx, st.SandboxID, st.Domain, st.EnvdAccessToken)
+	waitCancel()
+	if waitErr == nil {
 		_ = d.stopGuestDSH(ctx, st, grace)
 		if usage, uErr := d.measureLiveDiskUsage(ctx, st); uErr == nil {
 			d.saveDiskUsageCache(&st, usage)
@@ -503,7 +521,7 @@ func (d *Driver) resolveTenantState(ctx context.Context, tenantID, runtimeID str
 	// Fallback: rediscover existing running or paused sandbox by tenant metadata on CubeAPI.
 	sandboxes, listErr := d.api.ListSandboxes(ctx, []string{"running", "paused"})
 	if listErr != nil {
-		return TenantState{}, false, nil
+		return TenantState{}, false, fmt.Errorf("cubesandbox: list sandboxes: %w", listErr)
 	}
 	for _, sb := range sandboxes {
 		if sb.Metadata[metaManaged] != "true" || sb.Metadata[metaTenant] != tenantID {
@@ -535,10 +553,13 @@ func (d *Driver) stopGuestDSH(ctx context.Context, st TenantState, grace time.Du
 	}
 	stopScript := fmt.Sprintf(`set -u
 PID=""
-if [ -f %s ]; then
+if [ -f %s ] && [ ! -L %s ]; then
   PID=$(cat %s 2>/dev/null || true)
 fi
-if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+case "$PID" in
+  ''|*[!0-9]*) PID="" ;;
+esac
+if [ -n "$PID" ] && [ "$PID" -gt 1 ] && kill -0 "$PID" 2>/dev/null; then
   kill -TERM -- -"$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null || true
   i=0
   MAX=$((%d * 10))
@@ -553,8 +574,8 @@ if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
     kill -KILL -- -"$PID" 2>/dev/null || kill -KILL "$PID" 2>/dev/null || true
   fi
 fi
-rm -rf /run/dsh-cloud/* /run/dsh-cloud-llm/*
-`, guestPIDPath, guestPIDPath, graceSec)
+rm -rf /run/dsh-cloud/* /run/dsh-cloud-llm/* %s
+`, guestPIDPath, guestPIDPath, guestPIDPath, graceSec, guestPIDPath)
 
 	_, err := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
 		Cmd:  "/bin/sh",
@@ -565,12 +586,13 @@ rm -rf /run/dsh-cloud/* /run/dsh-cloud-llm/*
 }
 
 func (d *Driver) startKeepalive(tenantID, sandboxID string) {
+	kaCtx, cancel := context.WithCancel(context.Background())
+	entry := &keepaliveEntry{cancel: cancel}
 	d.mu.Lock()
 	if prev, exists := d.keepalives[tenantID]; exists {
-		prev()
+		prev.cancel()
 	}
-	kaCtx, cancel := context.WithCancel(context.Background())
-	d.keepalives[tenantID] = cancel
+	d.keepalives[tenantID] = entry
 	d.mu.Unlock()
 
 	interval := d.cfg.Timeout / 3
@@ -580,6 +602,14 @@ func (d *Driver) startKeepalive(tenantID, sandboxID string) {
 	timeoutSec := d.timeoutSeconds()
 
 	go func() {
+		defer func() {
+			cancel()
+			d.mu.Lock()
+			if d.keepalives[tenantID] == entry {
+				delete(d.keepalives, tenantID)
+			}
+			d.mu.Unlock()
+		}()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -600,8 +630,8 @@ func (d *Driver) startKeepalive(tenantID, sandboxID string) {
 
 func (d *Driver) stopKeepalive(tenantID string) {
 	d.mu.Lock()
-	if cancel, exists := d.keepalives[tenantID]; exists {
-		cancel()
+	if entry, exists := d.keepalives[tenantID]; exists {
+		entry.cancel()
 		delete(d.keepalives, tenantID)
 	}
 	d.mu.Unlock()

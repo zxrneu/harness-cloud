@@ -43,14 +43,14 @@ describe('fetchJSON 401 auth-expiry notification', () => {
     });
     try {
       globalThis.fetch = async () =>
-        new Response(JSON.stringify({ error: 'forbidden' }), {
+        new Response(JSON.stringify({ code: 'FORBIDDEN', error: 'forbidden' }), {
           status: 403,
           headers: { 'Content-Type': 'application/json' },
         });
 
       await assert.rejects(
         () => fetchJSON('/cloud-api/v1/admin/instances'),
-        (err) => err instanceof Error && err.status === 403 && err.message === 'forbidden',
+        (err) => err instanceof Error && err.status === 403 && err.code === 'FORBIDDEN' && err.message === 'forbidden',
       );
       assert.equal(calls, 0);
     } finally {

@@ -16,12 +16,15 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/zxrneu/harness-cloud/internal/config"
+	"github.com/zxrneu/harness-cloud/internal/httputil"
 	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
@@ -41,7 +44,7 @@ var tenantIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 // ErrUserDisabled indicates the authenticated user account has been disabled by an administrator.
 var ErrUserDisabled = errors.New("user account is disabled")
 
-// Principal represents an authenticated dsh-cloud user bound to one tenant ID.
+// Principal represents an authenticated harness-cloud user bound to one tenant ID.
 type Principal struct {
 	TenantID           string
 	Subject            string
@@ -60,7 +63,7 @@ func ValidateTenantID(id string) error {
 	return nil
 }
 
-// Authenticator verifies stateful SQLite user sessions, dedicated admin sessions, and Bearer JWTs (HS256/RS256 OIDC).
+// Authenticator verifies stateful SQLite user sessions, revocable admin sessions, and Bearer JWTs (HS256/RS256 OIDC).
 type Authenticator struct {
 	hmacSecret        []byte
 	store             *store.Store
@@ -73,7 +76,16 @@ type Authenticator struct {
 	adminTokenHash [32]byte
 	hasAdminToken  bool
 	secureCookie   bool
+	trustedProxies []netip.Prefix
 	httpClient     *http.Client
+
+	loginIPLimiter      *RateLimiter
+	loginUserLimiter    *RateLimiter
+	registerIPLimiter   *RateLimiter
+	adminLoginIPLimiter *RateLimiter
+
+	jwksRefreshMu   sync.Mutex
+	jwksLastAttempt time.Time
 
 	mu                 sync.RWMutex
 	allowSelfReg       bool
@@ -83,6 +95,7 @@ type Authenticator struct {
 	rememberSessionTTL time.Duration
 	oidcIssuer         string
 	jwksURL            string
+	oidcAudience       string
 	rsaKeys            map[string]*rsa.PublicKey
 	jwksAt             time.Time
 	jwksTTL            time.Duration
@@ -99,6 +112,8 @@ type Options struct {
 	AdminToken            string
 	OIDCIssuer            string
 	OIDCJWKSURL           string
+	OIDCAudience          string
+	TrustedProxies        []string
 	SecureCookie          bool
 	AllowSelfRegistration bool
 	PiEnabled             bool
@@ -130,28 +145,45 @@ func New(opts Options) *Authenticator {
 	if !opts.PiEnabled && defWS != store.WorkspaceDSH {
 		defWS = store.WorkspaceDSH
 	}
+	var prefixes []netip.Prefix
+	for _, raw := range opts.TrustedProxies {
+		if p, err := config.ParseTrustedProxyPrefix(raw); err == nil {
+			prefixes = append(prefixes, p)
+		}
+	}
 	return &Authenticator{
-		hmacSecret:         []byte(opts.SigningSecret),
-		store:              opts.Store,
-		buildTenantRecord:  opts.BuildTenantRecord,
-		adminUserName:      adminUser,
-		adminUserHash:      sha256.Sum256([]byte(adminUser)),
-		adminPassHash:      sha256.Sum256([]byte(adminPass)),
-		hasAdminPass:       adminPass != "",
-		adminTokenHash:     sha256.Sum256([]byte(adminTokStr)),
-		hasAdminToken:      adminTokStr != "",
-		secureCookie:       opts.SecureCookie,
-		allowSelfReg:       opts.AllowSelfRegistration,
-		piEnabled:          opts.PiEnabled,
-		defaultWorkspace:   defWS,
-		sessionTTL:         ttl,
-		rememberSessionTTL: remTTL,
-		oidcIssuer:         strings.TrimSpace(opts.OIDCIssuer),
-		jwksURL:            strings.TrimSpace(opts.OIDCJWKSURL),
-		httpClient:         &http.Client{Timeout: 5 * time.Second},
-		rsaKeys:            make(map[string]*rsa.PublicKey),
-		jwksTTL:            10 * time.Minute,
-		jwksMinRefresh:     30 * time.Second,
+		hmacSecret:          []byte(opts.SigningSecret),
+		store:               opts.Store,
+		buildTenantRecord:   opts.BuildTenantRecord,
+		adminUserName:       adminUser,
+		adminUserHash:       sha256.Sum256([]byte(adminUser)),
+		adminPassHash:       sha256.Sum256([]byte(adminPass)),
+		hasAdminPass:        adminPass != "",
+		adminTokenHash:      sha256.Sum256([]byte(adminTokStr)),
+		hasAdminToken:       adminTokStr != "",
+		secureCookie:        opts.SecureCookie,
+		trustedProxies:      prefixes,
+		allowSelfReg:        opts.AllowSelfRegistration,
+		piEnabled:           opts.PiEnabled,
+		defaultWorkspace:    defWS,
+		sessionTTL:          ttl,
+		rememberSessionTTL:  remTTL,
+		oidcIssuer:          strings.TrimSpace(opts.OIDCIssuer),
+		jwksURL:             strings.TrimSpace(opts.OIDCJWKSURL),
+		oidcAudience:        strings.TrimSpace(opts.OIDCAudience),
+		loginIPLimiter:      NewRateLimiter(30, 5*time.Minute, 4096),
+		loginUserLimiter:    NewRateLimiter(15, 5*time.Minute, 4096),
+		registerIPLimiter:   NewRateLimiter(15, 15*time.Minute, 4096),
+		adminLoginIPLimiter: NewRateLimiter(15, 15*time.Minute, 2048),
+		httpClient: &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		rsaKeys:        make(map[string]*rsa.PublicKey),
+		jwksTTL:        10 * time.Minute,
+		jwksMinRefresh: 30 * time.Second,
 	}
 }
 
@@ -221,11 +253,100 @@ func (a *Authenticator) UpdateDynamicAuth(allowSelfReg bool, sessionTTL, remembe
 	if jwksChanged {
 		a.rsaKeys = make(map[string]*rsa.PublicKey)
 		a.jwksAt = time.Time{}
+		a.jwksLastAttempt = time.Time{}
 	}
 	a.mu.Unlock()
 }
 
-// StartSessionCleanupLoop periodically purges expired rows from user_sessions until ctx is cancelled.
+// UpdateOIDCAudience hot-reloads the expected OIDC JWT audience claim.
+func (a *Authenticator) UpdateOIDCAudience(aud string) {
+	a.mu.Lock()
+	a.oidcAudience = strings.TrimSpace(aud)
+	a.mu.Unlock()
+}
+
+// ClientIP extracts the caller IP address, consulting X-Forwarded-For / X-Real-IP ONLY when
+// the immediate TCP peer (r.RemoteAddr) matches a configured TrustedProxies CIDR.
+func (a *Authenticator) ClientIP(r *http.Request) string {
+	peer := ClientIP(r)
+	if a == nil || len(a.trustedProxies) == 0 {
+		return peer
+	}
+	peerAddr, err := netip.ParseAddr(peer)
+	if err != nil {
+		return peer
+	}
+	peerAddr = peerAddr.Unmap()
+	if !a.isTrustedProxy(peerAddr) {
+		return peer
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		parts := strings.Split(xff, ",")
+		// Walk right-to-left skipping trusted proxy hops to find the rightmost untrusted client IP.
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.TrimSpace(parts[i])
+			if cand == "" {
+				continue
+			}
+			addr, err := netip.ParseAddr(cand)
+			if err != nil {
+				break
+			}
+			addr = addr.Unmap()
+			if !a.isTrustedProxy(addr) {
+				return addr.String()
+			}
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if addr, err := netip.ParseAddr(xri); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+	return peer
+}
+
+func (a *Authenticator) isTrustedProxy(addr netip.Addr) bool {
+	for _, p := range a.trustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowLoginAttempt applies per-IP and per-username rate limits to POST /auth/login.
+func (a *Authenticator) AllowLoginAttempt(r *http.Request, username string) (bool, time.Duration) {
+	ip := a.ClientIP(r)
+	if ok, retry := a.loginIPLimiter.Allow("ip:" + ip); !ok {
+		return false, retry
+	}
+	if username != "" {
+		if ok, retry := a.loginUserLimiter.Allow("user:" + username); !ok {
+			return false, retry
+		}
+	}
+	return true, 0
+}
+
+// AllowRegisterAttempt applies per-IP rate limits to POST /auth/register.
+func (a *Authenticator) AllowRegisterAttempt(r *http.Request) (bool, time.Duration) {
+	return a.registerIPLimiter.Allow("ip:" + a.ClientIP(r))
+}
+
+// AllowAdminLoginAttempt applies per-IP rate limits to POST /admin/login.
+func (a *Authenticator) AllowAdminLoginAttempt(r *http.Request) (bool, time.Duration) {
+	return a.adminLoginIPLimiter.Allow("ip:" + a.ClientIP(r))
+}
+
+// IsCrossSiteRequest validates Fetch Metadata, Origin, and Referer against the expected scheme
+// (enforcing https when secureCookie is enabled) and request Host.
+func (a *Authenticator) IsCrossSiteRequest(r *http.Request) bool {
+	expectHTTPS := a != nil && a.secureCookie
+	return isCrossSiteRequest(r, expectHTTPS)
+}
+
+// StartSessionCleanupLoop periodically purges expired rows from user_sessions and admin_sessions until ctx is cancelled.
 func (a *Authenticator) StartSessionCleanupLoop(ctx context.Context) {
 	if a.store == nil {
 		return
@@ -290,13 +411,48 @@ type jwtHeader struct {
 	Kid string `json:"kid,omitempty"`
 }
 
+// jwtAudience supports both RFC 7519 string and string-array "aud" claim encodings.
+type jwtAudience []string
+
+func (a *jwtAudience) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*a = nil
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		if single != "" {
+			*a = []string{single}
+		}
+		return nil
+	}
+	var multi []string
+	if err := json.Unmarshal(data, &multi); err != nil {
+		return err
+	}
+	*a = multi
+	return nil
+}
+
+func (a jwtAudience) Contains(target string) bool {
+	for _, v := range a {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
 type jwtClaims struct {
-	Sub      string `json:"sub"`
-	TenantID string `json:"tenant_id,omitempty"`
-	Role     string `json:"role,omitempty"`
-	Iss      string `json:"iss,omitempty"`
-	Exp      int64  `json:"exp"`
-	Iat      int64  `json:"iat,omitempty"`
+	Sub      string      `json:"sub"`
+	TenantID string      `json:"tenant_id,omitempty"`
+	Role     string      `json:"role,omitempty"`
+	Iss      string      `json:"iss,omitempty"`
+	Aud      jwtAudience `json:"aud,omitempty"`
+	Exp      int64       `json:"exp"`
+	Nbf      int64       `json:"nbf,omitempty"`
+	Iat      int64       `json:"iat,omitempty"`
 }
 
 // IssueSessionToken mints an HS256 JWT bound to tenantID and subject (for Bearer/programmatic API usage).
@@ -364,14 +520,59 @@ func (a *Authenticator) VerifyAdminCredentials(username, password string) bool {
 		return false
 	}
 	uHash := sha256.Sum256([]byte(strings.TrimSpace(username)))
-	pHash := sha256.Sum256([]byte(password))
+	pHash := sha256.Sum256([]byte(strings.TrimSpace(password)))
 	uOK := subtle.ConstantTimeCompare(uHash[:], a.adminUserHash[:]) == 1
 	pOK := subtle.ConstantTimeCompare(pHash[:], a.adminPassHash[:]) == 1
 	return uOK && pOK
 }
 
-// IssueAdminToken mints an HS256 JWT with role="admin" strictly for admin endpoints.
+// CreateAdminSession creates a revocable stateful admin session in SQLite when Store is configured,
+// falling back to an HS256 admin JWT only in stateless unit tests without a store.
+func (a *Authenticator) CreateAdminSession(ctx context.Context, username, userAgent, ipAddr string) (string, time.Time, error) {
+	if a.store == nil {
+		return a.issueStatelessAdminJWT(username)
+	}
+	rawToken, err := GenerateRandomToken(32)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("auth: generate admin session token: %w", err)
+	}
+	sidSuffix, err := GenerateRandomToken(12)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("auth: generate admin session id: %w", err)
+	}
+	ttl, _ := a.SessionTTLs()
+	now := time.Now().UTC()
+	exp := now.Add(ttl)
+	ua := strings.TrimSpace(userAgent)
+	if len(ua) > 256 {
+		ua = ua[:256]
+	}
+	rec := store.AdminSessionRecord{
+		SessionID:  "adm_" + sidSuffix,
+		TokenHash:  HashSessionToken(rawToken),
+		Username:   strings.TrimSpace(username),
+		UserAgent:  ua,
+		IPAddr:     strings.TrimSpace(ipAddr),
+		CreatedAt:  now,
+		LastSeenAt: now,
+		ExpiresAt:  exp,
+	}
+	if err := a.store.CreateAdminSession(ctx, rec); err != nil {
+		return "", time.Time{}, err
+	}
+	return rawToken, exp, nil
+}
+
+// IssueAdminToken creates an admin session token (stateful & revocable in SQLite when Store is configured,
+// or an HS256 admin JWT when Store is nil).
 func (a *Authenticator) IssueAdminToken(username string) (string, time.Time, error) {
+	if a.store != nil {
+		return a.CreateAdminSession(context.Background(), username, "", "")
+	}
+	return a.issueStatelessAdminJWT(username)
+}
+
+func (a *Authenticator) issueStatelessAdminJWT(username string) (string, time.Time, error) {
 	ttl, _ := a.SessionTTLs()
 	now := time.Now().UTC()
 	exp := now.Add(ttl)
@@ -388,6 +589,16 @@ func (a *Authenticator) IssueAdminToken(username string) (string, time.Time, err
 	mac.Write([]byte(signingInput))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return signingInput + "." + sig, exp, nil
+}
+
+// RevokeAdminSession deletes the active admin session cookie from SQLite when Store is configured.
+func (a *Authenticator) RevokeAdminSession(ctx context.Context, r *http.Request) {
+	if a.store == nil || r == nil {
+		return
+	}
+	if cookie, err := r.Cookie(AdminCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
+		_ = a.store.DeleteAdminSessionByHash(ctx, HashSessionToken(strings.TrimSpace(cookie.Value)))
+	}
 }
 
 // SetAdminCookie writes the dedicated administrator session cookie.
@@ -418,6 +629,15 @@ func (a *Authenticator) ClearAdminCookie(w http.ResponseWriter) {
 
 // AuthenticateAdmin validates either the static AdminToken bearer credential or a dedicated admin session cookie.
 func (a *Authenticator) AuthenticateAdmin(r *http.Request) (Principal, int, error) {
+	return a.authenticateAdmin(nil, r)
+}
+
+// AuthenticateAdminAndRenew validates admin credentials and performs sliding renewal for stateful admin sessions.
+func (a *Authenticator) AuthenticateAdminAndRenew(w http.ResponseWriter, r *http.Request) (Principal, int, error) {
+	return a.authenticateAdmin(w, r)
+}
+
+func (a *Authenticator) authenticateAdmin(w http.ResponseWriter, r *http.Request) (Principal, int, error) {
 	if a.hasAdminToken {
 		if authz := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authz), "bearer ") {
 			candHash := sha256.Sum256([]byte(strings.TrimSpace(authz[len("bearer "):])))
@@ -430,11 +650,49 @@ func (a *Authenticator) AuthenticateAdmin(r *http.Request) (Principal, int, erro
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
 		return Principal{}, http.StatusUnauthorized, errors.New("admin authentication required")
 	}
-	claims, err := a.verifyHS256Claims(cookie.Value)
-	if err != nil || claims.Role != "admin" || claims.Iss != "dsh-cloud-admin" {
+	rawToken := strings.TrimSpace(cookie.Value)
+	if a.store == nil {
+		claims, err := a.verifyHS256Claims(rawToken)
+		if err != nil || claims.Role != "admin" || claims.Iss != "dsh-cloud-admin" {
+			return Principal{}, http.StatusUnauthorized, errors.New("invalid or expired admin session")
+		}
+		return Principal{TenantID: "admin", Subject: claims.Sub, AuthViaCookie: true, Expires: time.Unix(claims.Exp, 0).UTC()}, http.StatusOK, nil
+	}
+
+	tokenHash := HashSessionToken(rawToken)
+	rec, err := a.store.LookupAdminSessionByTokenHash(r.Context(), tokenHash)
+	if err != nil {
 		return Principal{}, http.StatusUnauthorized, errors.New("invalid or expired admin session")
 	}
-	return Principal{TenantID: "admin", Subject: claims.Sub, Expires: time.Unix(claims.Exp, 0).UTC()}, http.StatusOK, nil
+	now := time.Now().UTC()
+	if !rec.ExpiresAt.After(now) {
+		_ = a.store.DeleteAdminSessionByHash(r.Context(), tokenHash)
+		return Principal{}, http.StatusUnauthorized, errors.New("admin session expired")
+	}
+
+	ttl, _ := a.SessionTTLs()
+	effExpires := rec.ExpiresAt
+	needSlide := w != nil && effExpires.Sub(now) < ttl/2
+	needTouch := now.Sub(rec.LastSeenAt) >= sessionTouchInterval
+	if needSlide || needTouch {
+		var nextExpPtr *time.Time
+		if needSlide {
+			nextExp := now.Add(ttl)
+			nextExpPtr = &nextExp
+			effExpires = nextExp
+		}
+		if err := a.store.TouchAdminSession(r.Context(), rec.SessionID, now, nextExpPtr); err == nil && nextExpPtr != nil {
+			a.SetAdminCookie(w, rawToken, *nextExpPtr)
+		}
+	}
+
+	return Principal{
+		TenantID:      "admin",
+		Subject:       rec.Username,
+		SessionID:     rec.SessionID,
+		AuthViaCookie: true,
+		Expires:       effExpires,
+	}, http.StatusOK, nil
 }
 
 func (a *Authenticator) verifyHS256Claims(token string) (jwtClaims, error) {
@@ -468,8 +726,12 @@ func (a *Authenticator) verifyHS256Claims(token string) (jwtClaims, error) {
 	if err := json.Unmarshal(claimsBytes, &claims); err != nil {
 		return jwtClaims{}, err
 	}
-	if claims.Exp <= time.Now().UTC().Unix() {
+	nowUnix := time.Now().UTC().Unix()
+	if claims.Exp <= nowUnix {
 		return jwtClaims{}, errors.New("token expired")
+	}
+	if claims.Nbf > 0 && claims.Nbf > nowUnix+30 {
+		return jwtClaims{}, errors.New("token not yet valid")
 	}
 	return claims, nil
 }
@@ -504,6 +766,17 @@ func (a *Authenticator) authenticateRequest(w http.ResponseWriter, r *http.Reque
 		token := strings.TrimSpace(authz[len("bearer "):])
 		principal, err := a.VerifyToken(token)
 		if err == nil {
+			if a.store != nil {
+				if user, uErr := a.store.GetUser(r.Context(), principal.TenantID); uErr == nil {
+					if user.Status != store.UserActive {
+						return Principal{}, ErrUserDisabled
+					}
+					principal.MustChangePassword = user.MustChangePassword
+					principal.DefaultWorkspace = store.NormalizeWorkspaceKindOrDefault(user.DefaultWorkspace)
+				} else if !errors.Is(uErr, sql.ErrNoRows) {
+					return Principal{}, uErr
+				}
+			}
 			return principal, nil
 		}
 		if !allowForeignBearer {
@@ -632,8 +905,12 @@ func (a *Authenticator) VerifyToken(token string) (Principal, error) {
 	if err := json.Unmarshal(claimsBytes, &claims); err != nil {
 		return Principal{}, errors.New("invalid jwt claims json")
 	}
-	if claims.Exp <= time.Now().UTC().Unix() {
+	nowUnix := time.Now().UTC().Unix()
+	if claims.Exp <= nowUnix {
 		return Principal{}, errors.New("token expired")
+	}
+	if claims.Nbf > 0 && claims.Nbf > nowUnix+30 {
+		return Principal{}, errors.New("token not yet valid")
 	}
 	if hdr.Alg == "HS256" {
 		if claims.Iss != "dsh-cloud" || claims.Role != "" {
@@ -642,9 +919,15 @@ func (a *Authenticator) VerifyToken(token string) (Principal, error) {
 	}
 	a.mu.RLock()
 	oidcIssuer := a.oidcIssuer
+	oidcAudience := a.oidcAudience
 	a.mu.RUnlock()
-	if hdr.Alg == "RS256" && oidcIssuer != "" && claims.Iss != oidcIssuer {
-		return Principal{}, errors.New("unexpected oidc issuer")
+	if hdr.Alg == "RS256" {
+		if oidcIssuer != "" && claims.Iss != oidcIssuer {
+			return Principal{}, errors.New("unexpected oidc issuer")
+		}
+		if oidcAudience != "" && !claims.Aud.Contains(oidcAudience) {
+			return Principal{}, errors.New("unexpected oidc audience")
+		}
 	}
 	tenantID := claims.TenantID
 	if tenantID == "" {
@@ -669,14 +952,23 @@ func ClientIP(r *http.Request) string {
 	return strings.TrimSpace(r.RemoteAddr)
 }
 
-// IsCrossSiteRequest reports whether a browser marked the request as cross-site via Fetch Metadata,
-// sent a cross-origin Origin header, or (when Origin is absent and Sec-Fetch-Site is absent or
-// same-site) sent a cross-origin Referer header.
+// IsCrossSiteRequest reports whether a browser marked the request as cross-site/same-site via Fetch Metadata,
+// sent a cross-origin Origin header, or (when Origin is absent) sent a cross-origin Referer header.
 func IsCrossSiteRequest(r *http.Request) bool {
+	return isCrossSiteRequest(r, r.TLS != nil)
+}
+
+func isCrossSiteRequest(r *http.Request, expectHTTPS bool) bool {
 	secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
-	if strings.EqualFold(secFetchSite, "cross-site") {
+	if strings.EqualFold(secFetchSite, "cross-site") || strings.EqualFold(secFetchSite, "same-site") {
 		return true
 	}
+	reqScheme := "http"
+	if expectHTTPS || r.TLS != nil {
+		reqScheme = "https"
+	}
+	reqHost := httputil.NormalizeOriginHost(reqScheme, r.Host)
+
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin != "" {
 		if strings.EqualFold(origin, "null") {
@@ -686,16 +978,23 @@ func IsCrossSiteRequest(r *http.Request) bool {
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return true
 		}
-		return !strings.EqualFold(u.Host, strings.TrimSpace(r.Host))
-	}
-	if secFetchSite == "" || strings.EqualFold(secFetchSite, "same-site") {
-		if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
-			u, err := url.Parse(ref)
-			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-				return true
-			}
-			return !strings.EqualFold(u.Host, strings.TrimSpace(r.Host))
+		if expectHTTPS && !strings.EqualFold(u.Scheme, "https") {
+			return true
 		}
+		return httputil.NormalizeOriginHost(u.Scheme, u.Host) != reqHost
+	}
+	if strings.EqualFold(secFetchSite, "same-origin") {
+		return false
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return true
+		}
+		if expectHTTPS && !strings.EqualFold(u.Scheme, "https") {
+			return true
+		}
+		return httputil.NormalizeOriginHost(u.Scheme, u.Host) != reqHost
 	}
 	return false
 }
@@ -710,24 +1009,35 @@ type jwksDocument struct {
 }
 
 func (a *Authenticator) lookupRSAKey(kid string) (*rsa.PublicKey, error) {
-	a.mu.RLock()
-	jwksURL := a.jwksURL
-	sinceFetch := time.Since(a.jwksAt)
-	if !a.jwksAt.IsZero() && sinceFetch < a.jwksTTL {
-		if key, ok := a.rsaKeys[kid]; ok {
-			a.mu.RUnlock()
-			return key, nil
-		}
-		if sinceFetch < a.jwksMinRefresh {
-			a.mu.RUnlock()
-			return nil, fmt.Errorf("jwks key %q not found", kid)
-		}
+	if key, found, blocked := a.lookupCachedRSAKey(kid); found {
+		return key, nil
+	} else if blocked {
+		return nil, fmt.Errorf("jwks key %q not found", kid)
 	}
-	a.mu.RUnlock()
 
+	// Singleflight refresh: serialize concurrent outbound JWKS fetches and throttle retries on failure.
+	a.jwksRefreshMu.Lock()
+	defer a.jwksRefreshMu.Unlock()
+
+	if key, found, blocked := a.lookupCachedRSAKey(kid); found {
+		return key, nil
+	} else if blocked {
+		return nil, fmt.Errorf("jwks key %q not found", kid)
+	}
+
+	a.mu.Lock()
+	jwksURL := a.jwksURL
+	if !a.jwksLastAttempt.IsZero() && time.Since(a.jwksLastAttempt) < a.jwksMinRefresh {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("jwks key %q not found (refresh throttled)", kid)
+	}
 	if jwksURL == "" {
+		a.mu.Unlock()
 		return nil, errors.New("rs256 rejected: oidc jwks not configured")
 	}
+	a.jwksLastAttempt = time.Now()
+	a.mu.Unlock()
+
 	resp, err := a.httpClient.Get(jwksURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetch jwks: %w", err)
@@ -774,4 +1084,19 @@ func (a *Authenticator) lookupRSAKey(kid string) (*rsa.PublicKey, error) {
 		return nil, fmt.Errorf("jwks key %q not found", kid)
 	}
 	return key, nil
+}
+
+func (a *Authenticator) lookupCachedRSAKey(kid string) (key *rsa.PublicKey, found bool, blocked bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.jwksAt.IsZero() || time.Since(a.jwksAt) >= a.jwksTTL {
+		return nil, false, false
+	}
+	if k, ok := a.rsaKeys[kid]; ok {
+		return k, true, false
+	}
+	if time.Since(a.jwksAt) < a.jwksMinRefresh {
+		return nil, false, true
+	}
+	return nil, false, false
 }

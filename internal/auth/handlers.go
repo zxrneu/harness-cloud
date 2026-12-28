@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,7 +26,7 @@ func (a *Authenticator) Register(mux *http.ServeMux) {
 
 func (a *Authenticator) requireSameOrigin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if IsCrossSiteRequest(r) {
+		if a.IsCrossSiteRequest(r) {
 			http.Error(w, "cross-site request rejected", http.StatusForbidden)
 			return
 		}
@@ -122,6 +124,12 @@ func (a *Authenticator) handleLoginSubmit(w http.ResponseWriter, r *http.Request
 		a.serveLoginPage(w, status, msg, username, nextURL)
 	}
 
+	if ok, retryAfter := a.AllowLoginAttempt(r, username); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		respondErr(http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
+		return
+	}
+
 	if username == "" || password == "" {
 		respondErr(http.StatusBadRequest, "请输入用户名和密码")
 		return
@@ -147,7 +155,7 @@ func (a *Authenticator) handleLoginSubmit(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	rawToken, sess, err := a.CreateUserSession(r.Context(), user.Username, r.UserAgent(), ClientIP(r), rememberMe)
+	rawToken, sess, err := a.CreateUserSession(r.Context(), user.Username, r.UserAgent(), a.ClientIP(r), rememberMe)
 	if err != nil {
 		respondErr(http.StatusInternalServerError, "创建登录会话失败")
 		return
@@ -275,6 +283,11 @@ func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Requ
 		respondErr(http.StatusForbidden, "当前已关闭自助注册，请联系管理员开通账号")
 		return
 	}
+	if ok, retryAfter := a.AllowRegisterAttempt(r); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		respondErr(http.StatusTooManyRequests, "注册请求过于频繁，请稍后再试")
+		return
+	}
 	if err := ValidateUsername(username); err != nil {
 		respondErr(http.StatusBadRequest, err.Error())
 		return
@@ -314,28 +327,38 @@ func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Requ
 
 	passwordHash, err := HashPassword(password)
 	if err != nil {
+		if errors.Is(err, ErrPasswordHashBusy) {
+			respondErr(http.StatusServiceUnavailable, "注册服务繁忙，请稍后重试")
+			return
+		}
 		respondErr(http.StatusInternalServerError, "密码加密失败，请稍后重试")
 		return
 	}
 
 	tenantRec := store.TenantRecord{TenantID: username}
+	var createdVolumePath string
 	if a.buildTenantRecord != nil {
 		tenantRec, err = a.buildTenantRecord(r.Context(), username)
 		if err != nil {
-			respondErr(http.StatusInternalServerError, "初始化租户空间失败："+err.Error())
+			respondErr(http.StatusInternalServerError, "初始化租户空间失败，请稍后重试")
 			return
 		}
+		createdVolumePath = strings.TrimSpace(tenantRec.VolumePath)
 	}
 
 	user, err := a.store.CreateUserWithTenant(r.Context(), store.UserRecord{
-		Username:         username,
-		DisplayName:      displayName,
-		Email:            email,
-		PasswordHash:     passwordHash,
-		DefaultWorkspace: string(chosenWS),
-		Status:           store.UserActive,
+		Username:             username,
+		DisplayName:          displayName,
+		Email:                email,
+		PasswordHash:         passwordHash,
+		DefaultWorkspace:     string(chosenWS),
+		PiRoamSharingEnabled: false,
+		Status:               store.UserActive,
 	}, tenantRec, false)
 	if err != nil {
+		if createdVolumePath != "" && !errors.Is(err, store.ErrTenantAlreadyExists) {
+			_ = os.RemoveAll(createdVolumePath)
+		}
 		if errors.Is(err, store.ErrUserAlreadyExists) {
 			respondErr(http.StatusConflict, "该用户名已被注册，请更换其他用户名")
 			return
@@ -348,7 +371,7 @@ func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	rawToken, sess, err := a.CreateUserSession(r.Context(), user.Username, r.UserAgent(), ClientIP(r), false)
+	rawToken, sess, err := a.CreateUserSession(r.Context(), user.Username, r.UserAgent(), a.ClientIP(r), false)
 	if err != nil {
 		respondErr(http.StatusInternalServerError, "注册成功但创建会话失败，请前往登录页登录")
 		return

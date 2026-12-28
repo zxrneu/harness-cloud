@@ -614,3 +614,90 @@ test('createShimServer runs first-boot Pi Roam bootstrap restart to replace init
   }
 });
 
+test('createShimServer caches pi-roam status probes with in-flight dedup, handles spawn ENOENT without crashing, and awaits stopBackendsAndWait', async () => {
+  const secret = 'c'.repeat(44);
+  let roamStatusCalls = 0;
+  let webStopped = false;
+  let roamStopped = false;
+
+  const { server, stopBackendsAndWait } = createShimServer({
+    expectedSecret: Buffer.from(secret, 'ascii'),
+    piWebBackend: {
+      port: 1,
+      isRunning: () => false,
+      ensureStarted: async () => {},
+      stop: () => { webStopped = true; },
+      stopAndWait: async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        webStopped = true;
+      },
+    },
+    piRoamBackend: {
+      port: 1,
+      isRunning: () => true,
+      ensureStarted: async () => {},
+      stop: () => { roamStopped = true; },
+      stopAndWait: async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        roamStopped = true;
+      },
+    },
+    roamActivityCacheMs: 3000,
+    execRoamStatus: async () => {
+      roamStatusCalls += 1;
+      await new Promise((r) => setTimeout(r, 30));
+      return 'running\n  workers 101 202\n';
+    },
+  });
+
+  const shimPort = await listen(server);
+  try {
+    const fetchStatus = async () => {
+      const res = await fetch(`http://127.0.0.1:${shimPort}/_dsh_cloud/status`, {
+        headers: { 'x-dsh-cloud-gateway-secret': secret },
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+
+    // Two concurrent probes must coalesce into a single execRoamStatus call.
+    const [s1, s2] = await Promise.all([fetchStatus(), fetchStatus()]);
+    assert.equal(s1.activity.runningAgents, 2);
+    assert.equal(s2.activity.runningAgents, 2);
+    assert.equal(roamStatusCalls, 1, 'concurrent status probes should dedup pi-roam status');
+
+    // Immediate subsequent probe hits the TTL cache.
+    const s3 = await fetchStatus();
+    assert.equal(s3.activity.runningAgents, 2);
+    assert.equal(roamStatusCalls, 1, 'cached status probe should not re-exec within TTL');
+
+    await stopBackendsAndWait(2000);
+    assert.equal(webStopped, true);
+    assert.equal(roamStopped, true);
+  } finally {
+    await close(server);
+  }
+
+  // Missing pi-roam binary must return 503 cleanly instead of crashing on unhandled spawn error.
+  const { server: enoentServer } = createShimServer({
+    expectedSecret: Buffer.from(secret, 'ascii'),
+    piRoamBin: '/nonexistent/path/to/pi-roam-binary-xyz',
+    piRoamPort: 19999,
+  });
+  const enoentPort = await listen(enoentServer);
+  try {
+    const res = await fetch(`http://127.0.0.1:${enoentPort}/v1/hello`, {
+      headers: {
+        'x-dsh-cloud-gateway-secret': secret,
+        'x-dsh-cloud-pi-ui': 'pi-roam',
+      },
+    });
+    assert.equal(res.status, 503);
+    const txt = await res.text();
+    assert.match(txt, /pi-roam backend failed to start/);
+  } finally {
+    await close(enoentServer);
+  }
+});
+
+

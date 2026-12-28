@@ -383,6 +383,7 @@ export function initInstancesModule(deps: InstancesDeps): InstancesController {
 
   const modals = createInstanceModals({
     getDefaults: () => ({ tokenQuota: defaultTokenQuota, diskQuotaBytes: defaultDiskQuotaBytes }),
+    isPiAvailable: () => Boolean(data?.piAvailable),
     onMutated: () => loadInstances({ silent: true }),
     onTenantDeleted: (tenantId) => {
       drawer.invalidateDiskCache(tenantId);

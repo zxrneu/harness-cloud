@@ -24,6 +24,7 @@ export interface QuotaBarState {
 
 export interface CreateTenantFormInput {
   tenantId: string;
+  agentType?: AgentType;
   tokenQuotaRaw: string;
   diskNumRaw: string;
   diskUnit: ByteUnit;
@@ -32,6 +33,7 @@ export interface CreateTenantFormInput {
 
 export interface CreateTenantPayload {
   tenantId: string;
+  agentType?: AgentType;
   llmTokenQuota?: number;
   diskQuotaBytes?: number;
   startNow: boolean;
@@ -114,6 +116,9 @@ export function validateCreateTenantInput(input: CreateTenantFormInput): CreateT
     tenantId,
     startNow: input.startNow,
   };
+  if (input.agentType) {
+    payload.agentType = normalizeAgentType(input.agentType);
+  }
 
   if (input.tokenQuotaRaw.trim() !== '') {
     const v = Number(input.tokenQuotaRaw);

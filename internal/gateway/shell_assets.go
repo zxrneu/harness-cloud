@@ -17,6 +17,8 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/zxrneu/harness-cloud/internal/store"
 	"github.com/zxrneu/harness-cloud/internal/webassets"
@@ -84,11 +86,11 @@ func composeWorkspaceShell(commonJS, cssRaw, htmlRaw, shellJS []byte) ([]byte, e
 }
 
 const (
-	workspaceShellAssetPath  = "/cloud-assets/workspace-shell.js"
-	workspaceShellScriptID   = "dsh-cloud-shell-script"
-	cryptoPolyfillAssetPath  = "/cloud-assets/http-crypto-polyfill.js"
-	cryptoPolyfillScriptID   = "dsh-cloud-crypto-polyfill"
-	maxHTMLInjectBytes       = 2 << 20 // 2 MiB safety cap for HTML buffering
+	workspaceShellAssetPath = "/cloud-assets/workspace-shell.js"
+	workspaceShellScriptID  = "dsh-cloud-shell-script"
+	cryptoPolyfillAssetPath = "/cloud-assets/http-crypto-polyfill.js"
+	cryptoPolyfillScriptID  = "dsh-cloud-crypto-polyfill"
+	maxHTMLInjectBytes      = 2 << 20 // 2 MiB safety cap for HTML buffering
 )
 
 var (
@@ -459,10 +461,31 @@ func indexFoldASCII(b []byte, lowerASCII string) int {
 	return -1
 }
 
+// indexHeadOpenTag finds an opening <head> or <head ...> tag without matching <header>.
+func indexHeadOpenTag(doc []byte) int {
+	offset := 0
+	for offset < len(doc) {
+		rel := indexFoldASCII(doc[offset:], "<head")
+		if rel < 0 {
+			return -1
+		}
+		idx := offset + rel
+		after := idx + len("<head")
+		if after < len(doc) {
+			c := doc[after]
+			if c == '>' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/' {
+				return idx
+			}
+		}
+		offset = idx + 1
+	}
+	return -1
+}
+
 // injectAtHeadStart inserts snippet right after <head...> (or before the first <script> / start of doc)
 // so synchronous polyfills execute before any inline or module scripts.
 func injectAtHeadStart(doc, snippet []byte) []byte {
-	if idx := indexFoldASCII(doc, "<head"); idx >= 0 {
+	if idx := indexHeadOpenTag(doc); idx >= 0 {
 		if closeIdx := bytes.IndexByte(doc[idx:], '>'); closeIdx >= 0 {
 			insertAt := idx + closeIdx + 1
 			out := make([]byte, 0, len(doc)+len(snippet)+2)
@@ -770,10 +793,14 @@ func isValidCSPNonceValue(val string) bool {
 	return true
 }
 
+var fallbackNonceCounter atomic.Uint64
+
 func generateCSPNonce() string {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return workspaceShellVersion
+		seq := fallbackNonceCounter.Add(1)
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s", time.Now().UnixNano(), seq, workspaceShellVersion)))
+		return base64.RawStdEncoding.EncodeToString(sum[:16])
 	}
 	return base64.RawStdEncoding.EncodeToString(raw[:])
 }

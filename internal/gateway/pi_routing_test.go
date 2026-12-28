@@ -544,8 +544,8 @@ func TestPiRoamSingleDomainMultiplayerAndAnonymousGuests(t *testing.T) {
 		t.Fatalf("HashPassword: %v", err)
 	}
 	for _, u := range []store.UserRecord{
-		{Username: "alice", DisplayName: "Alice Chen", PasswordHash: hash, Status: store.UserActive, DefaultWorkspace: "pi-roam"},
-		{Username: "bob", DisplayName: "Bob Li", PasswordHash: hash, Status: store.UserActive, DefaultWorkspace: "pi-roam"},
+		{Username: "alice", DisplayName: "Alice Chen", PasswordHash: hash, Status: store.UserActive, DefaultWorkspace: "pi-roam", PiRoamSharingEnabled: true},
+		{Username: "bob", DisplayName: "Bob Li", PasswordHash: hash, Status: store.UserActive, DefaultWorkspace: "pi-roam", PiRoamSharingEnabled: true},
 	} {
 		if _, err := st.CreateUserWithTenant(ctx, u, store.TenantRecord{TenantID: u.Username, NodeID: cfg.NodeID, Driver: "podman"}, true); err != nil {
 			t.Fatalf("CreateUserWithTenant %s: %v", u.Username, err)
@@ -585,19 +585,41 @@ func TestPiRoamSingleDomainMultiplayerAndAnonymousGuests(t *testing.T) {
 		t.Fatalf("expected 404 for uninitialized alice guest wake, got %d body=%s", rec404.Code, rec404.Body.String())
 	}
 
+	// 1b. Backslash Open Redirect /r/alice/%5cevil.com must be rejected with 404.
+	recOpenRedir := httptest.NewRecorder()
+	reqOpenRedir := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/%5cevil.com", nil)
+	mux.ServeHTTP(recOpenRedir, reqOpenRedir)
+	if recOpenRedir.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for backslash open redirect, got %d", recOpenRedir.Code)
+	}
+
 	// Start alice's Pi container (simulating alice has already opened Pi Roam).
 	if _, err := mgr.EnsureRunningForAgent(ctx, "alice", store.AgentPi); err != nil {
 		t.Fatalf("EnsureRunning alice pi: %v", err)
 	}
 
-	// 2. External anonymous guest opens /r/alice/_pi-roam/invite/tok123 -> sets dsh_cloud_roam_target=alice
-	//    + dsh_cloud_workspace=pi-roam and renders token handoff page pointing to /_pi-roam/invite/tok123.
+	// 2a. First-time GET /r/alice/_pi-roam/invite/tok123 serves a POST confirmation interstitial
+	//     without setting dsh_cloud_roam_target (preventing drive-by single-origin switching).
+	recConfirm := httptest.NewRecorder()
+	reqConfirm := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
+	reqConfirm.Header.Set("Accept", "text/html")
+	mux.ServeHTTP(recConfirm, reqConfirm)
+	if recConfirm.Code != http.StatusOK || !strings.Contains(recConfirm.Body.String(), `method="POST"`) || !strings.Contains(recConfirm.Body.String(), `/r/alice/_pi-roam/invite/tok123`) {
+		t.Fatalf("expected POST confirmation page on first GET /r/alice/..., got %d body=%s", recConfirm.Code, recConfirm.Body.String())
+	}
+	for _, c := range recConfirm.Result().Cookies() {
+		if c.Name == RoamTargetCookieName {
+			t.Fatalf("first GET /r/alice/... must not set %s before POST confirmation", RoamTargetCookieName)
+		}
+	}
+
+	// 2b. Confirming via POST sets dsh_cloud_roam_target=alice + dsh_cloud_workspace=pi-roam and renders handoff HTML.
 	recEntry := httptest.NewRecorder()
-	reqEntry := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
+	reqEntry := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
 	reqEntry.Header.Set("Accept", "text/html")
 	mux.ServeHTTP(recEntry, reqEntry)
 	if recEntry.Code != http.StatusOK {
-		t.Fatalf("GET /r/alice/_pi-roam/invite/tok123: got %d body=%s", recEntry.Code, recEntry.Body.String())
+		t.Fatalf("POST /r/alice/_pi-roam/invite/tok123: got %d body=%s", recEntry.Code, recEntry.Body.String())
 	}
 	if !strings.Contains(recEntry.Body.String(), `"/_pi-roam/invite/tok123"`) || !strings.Contains(recEntry.Body.String(), `dsh_cloud_roam_active_target`) {
 		t.Fatalf("expected handoff HTML targeting /_pi-roam/invite/tok123, got:\n%s", recEntry.Body.String())
@@ -653,7 +675,30 @@ func TestPiRoamSingleDomainMultiplayerAndAnonymousGuests(t *testing.T) {
 		t.Fatalf("unexpected guest /v1/me forwarded payload: %+v", payload)
 	}
 
-	// 4b. Post-invite redirect to Pi Roam workspace URL (/w/<uuid> and /w/<uuid>/t/<thing>) AND deep link /r/alice/w/<uuid> must NOT 404!
+	// 4a. Security boundary: valid platform Bearer JWT must NOT be leaked to another tenant's Pi container!
+	bobJWT, _, err := authenticator.IssueSessionToken("bob", "bob")
+	if err != nil {
+		t.Fatalf("IssueSessionToken bob: %v", err)
+	}
+	recLeakCheck := httptest.NewRecorder()
+	reqLeakCheck := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/v1/me", nil)
+	reqLeakCheck.Header.Set("Authorization", "Bearer "+bobJWT)
+	for _, c := range guestCookies {
+		reqLeakCheck.AddCookie(c)
+	}
+	mux.ServeHTTP(recLeakCheck, reqLeakCheck)
+	if recLeakCheck.Code != http.StatusOK {
+		t.Fatalf("bob platform JWT collab GET /v1/me: got %d body=%s", recLeakCheck.Code, recLeakCheck.Body.String())
+	}
+	var leakPayload map[string]string
+	if err := json.Unmarshal(recLeakCheck.Body.Bytes(), &leakPayload); err != nil {
+		t.Fatalf("decode leakPayload: %v", err)
+	}
+	if leakPayload["auth"] != "" {
+		t.Fatalf("platform Bearer JWT was leaked to foreign tenant container: auth=%q", leakPayload["auth"])
+	}
+
+	// 4b. Post-invite redirect to Pi Roam workspace URL (/w/<uuid> and /w/<uuid>/t/<thing>) AND already-confirmed deep link /r/alice/w/<uuid> must NOT 404!
 	for _, roamWSPath := range []string{"/w/01a2bb9d-064d-7425-9d24-d668610efe13", "/w/01a2bb9d/t/01a2bc15"} {
 		recWS := httptest.NewRecorder()
 		reqWS := httptest.NewRequest(http.MethodGet, "https://cloud.example.com"+roamWSPath, nil)
@@ -669,6 +714,9 @@ func TestPiRoamSingleDomainMultiplayerAndAnonymousGuests(t *testing.T) {
 	recDeepLink := httptest.NewRecorder()
 	reqDeepLink := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/w/01a2bb9d/t/01a2bc15", nil)
 	reqDeepLink.Header.Set("Accept", "text/html")
+	for _, c := range guestCookies {
+		reqDeepLink.AddCookie(c)
+	}
 	mux.ServeHTTP(recDeepLink, reqDeepLink)
 	if recDeepLink.Code != http.StatusOK || !strings.Contains(recDeepLink.Body.String(), `"/w/01a2bb9d/t/01a2bc15"`) {
 		t.Fatalf("GET /r/alice/w/01a2bb9d/t/01a2bc15 expected handoff to /w/..., got %d body=%s", recDeepLink.Code, recDeepLink.Body.String())
@@ -811,7 +859,7 @@ func TestPiRoamSingleDomainMultiplayerAndAnonymousGuests(t *testing.T) {
 
 	proxy.guestWakeLimiter = newGuestWakeLimiter(time.Minute, 1)
 	recWake1 := httptest.NewRecorder()
-	reqWake1 := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
+	reqWake1 := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
 	reqWake1.RemoteAddr = "203.0.113.9:12345"
 	reqWake1.Header.Set("Accept", "text/html")
 	mux.ServeHTTP(recWake1, reqWake1)
@@ -822,13 +870,20 @@ func TestPiRoamSingleDomainMultiplayerAndAnonymousGuests(t *testing.T) {
 		t.Fatalf("stop alice pi again: %v", err)
 	}
 	recWake2 := httptest.NewRecorder()
-	reqWake2 := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
+	reqWake2 := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
 	reqWake2.RemoteAddr = "203.0.113.9:12346"
 	reqWake2.Header.Set("Accept", "text/html")
 	mux.ServeHTTP(recWake2, reqWake2)
 	if recWake2.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 on second anonymous wake from same IP, got %d body=%s", recWake2.Code, recWake2.Body.String())
 	}
+	// Authenticated cross-tenant wake by bob from the same IP must ALSO be rate-limited (no bypass).
+	recWake3 := httptest.NewRecorder()
+	reqWake3 := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
+	reqWake3.RemoteAddr = "203.0.113.9:12347"
+	reqWake3.AddCookie(bobCookie)
+	mux.ServeHTTP(recWake3, reqWake3)
+	if recWake3.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on authenticated cross-tenant wake from rate-limited IP, got %d body=%s", recWake3.Code, recWake3.Body.String())
+	}
 }
-
-

@@ -64,7 +64,7 @@ type forceActionRequest struct {
 func (h *Handler) handleListInstances(w http.ResponseWriter, r *http.Request) {
 	items, err := h.manager.ListInstances(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	cfg := h.manager.ConfigSnapshot()
@@ -102,47 +102,47 @@ func (h *Handler) handleListInstances(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 	var req createTenantRequest
 	if err := httputil.DecodeJSON(w, r, 64<<10, &req); err != nil {
-		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
 		return
 	}
 	tenantID := strings.TrimSpace(req.TenantID)
 	if err := auth.ValidateTenantID(tenantID); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 	agent := store.AgentDSH
 	if strings.TrimSpace(req.AgentType) != "" {
 		parsedAgent, err := store.NormalizeAgentType(req.AgentType)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 			return
 		}
 		agent = parsedAgent
 	}
 	if req.LLMTokenQuota != nil && *req.LLMTokenQuota < 0 {
-		http.Error(w, "llmTokenQuota must be >= 0", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "llmTokenQuota must be >= 0")
 		return
 	}
 	if req.DiskQuotaBytes != nil && *req.DiskQuotaBytes < 0 {
-		http.Error(w, "diskQuotaBytes must be >= 0", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "diskQuotaBytes must be >= 0")
 		return
 	}
 
 	view, err := h.manager.ProvisionTenantForAgent(r.Context(), tenantID, agent, req.LLMTokenQuota, req.DiskQuotaBytes, req.StartNow)
 	if err != nil {
 		if errors.Is(err, orchestrator.ErrTenantAlreadyExists) {
-			http.Error(w, err.Error(), http.StatusConflict)
+			httputil.WriteAPIError(w, http.StatusConflict, httputil.ErrCodeConflict, err.Error())
 			return
 		}
 		if errors.Is(err, orchestrator.ErrPiDisabled) || errors.Is(err, orchestrator.ErrPiUnsupportedByDriver) {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodePiUnavailable, err.Error())
 			return
 		}
 		if req.StartNow {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusCreated, map[string]any{"instance": view})
@@ -151,16 +151,16 @@ func (h *Handler) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleGetInstance(w http.ResponseWriter, r *http.Request, tenantID string) {
 	agent, err := parseAdminAgentQuery(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 	view, err := h.manager.GetInstanceDetailForAgent(r.Context(), tenantID, agent)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "tenant not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
@@ -169,16 +169,20 @@ func (h *Handler) handleGetInstance(w http.ResponseWriter, r *http.Request, tena
 func (h *Handler) handleStartInstance(w http.ResponseWriter, r *http.Request, tenantID string) {
 	agent, err := parseAdminAgentQuery(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 	view, err := h.manager.StartExistingInstanceForAgent(r.Context(), tenantID, agent)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "tenant not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		if errors.Is(err, orchestrator.ErrPiDisabled) || errors.Is(err, orchestrator.ErrPiUnsupportedByDriver) {
+			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, err.Error())
+			return
+		}
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
@@ -187,21 +191,25 @@ func (h *Handler) handleStartInstance(w http.ResponseWriter, r *http.Request, te
 func (h *Handler) handleStopInstance(w http.ResponseWriter, r *http.Request, tenantID string) {
 	agent, err := parseAdminAgentQuery(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
-	force := parseForceFlag(w, r)
+	force, err := parseForceFlag(w, r)
+	if err != nil {
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
+		return
+	}
 	view, err := h.manager.StopExistingInstanceForAgent(r.Context(), tenantID, agent, force)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "tenant not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
 			return
 		}
 		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
-			http.Error(w, err.Error(), http.StatusConflict)
+			httputil.WriteAPIError(w, http.StatusConflict, httputil.ErrCodeConflict, err.Error())
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
@@ -210,21 +218,25 @@ func (h *Handler) handleStopInstance(w http.ResponseWriter, r *http.Request, ten
 func (h *Handler) handleRestartInstance(w http.ResponseWriter, r *http.Request, tenantID string) {
 	agent, err := parseAdminAgentQuery(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
-	force := parseForceFlag(w, r)
+	force, err := parseForceFlag(w, r)
+	if err != nil {
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
+		return
+	}
 	view, err := h.manager.RestartInstanceForAgent(r.Context(), tenantID, agent, force)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "tenant not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
 			return
 		}
 		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
-			http.Error(w, err.Error(), http.StatusConflict)
+			httputil.WriteAPIError(w, http.StatusConflict, httputil.ErrCodeConflict, err.Error())
 			return
 		}
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
@@ -233,16 +245,16 @@ func (h *Handler) handleRestartInstance(w http.ResponseWriter, r *http.Request, 
 func (h *Handler) handleInstanceDiskUsage(w http.ResponseWriter, r *http.Request, tenantID string) {
 	agent, err := parseAdminAgentQuery(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 	usage, err := h.manager.ComputeDiskUsageForAgent(r.Context(), tenantID, string(agent))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "tenant not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, usage)
@@ -251,14 +263,14 @@ func (h *Handler) handleInstanceDiskUsage(w http.ResponseWriter, r *http.Request
 func (h *Handler) handleInstanceLogs(w http.ResponseWriter, r *http.Request, tenantID string) {
 	agent, err := parseAdminAgentQuery(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 	tail := 200
 	if raw := strings.TrimSpace(r.URL.Query().Get("tail")); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n <= 0 {
-			http.Error(w, "tail must be a positive integer", http.StatusBadRequest)
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "tail must be a positive integer")
 			return
 		}
 		tail = n
@@ -266,10 +278,10 @@ func (h *Handler) handleInstanceLogs(w http.ResponseWriter, r *http.Request, ten
 	logs, err := h.manager.ReadInstanceLogsForAgent(r.Context(), tenantID, agent, tail)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "tenant not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	if logs.Logs != "" {
@@ -281,33 +293,33 @@ func (h *Handler) handleInstanceLogs(w http.ResponseWriter, r *http.Request, ten
 func (h *Handler) handleUpdateTenantQuotas(w http.ResponseWriter, r *http.Request, tenantID string) {
 	agent, err := parseAdminAgentQuery(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
 	var req updateQuotasRequest
 	if err := httputil.DecodeJSON(w, r, 32<<10, &req); err != nil {
-		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
 		return
 	}
 	if req.LLMTokenQuota == nil && req.DiskQuotaBytes == nil && !req.ResetUsedTokens {
-		http.Error(w, "specify at least one quota update or resetUsedTokens=true", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "specify at least one quota update or resetUsedTokens=true")
 		return
 	}
 	if req.LLMTokenQuota != nil && *req.LLMTokenQuota < 0 {
-		http.Error(w, "llmTokenQuota must be >= 0", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "llmTokenQuota must be >= 0")
 		return
 	}
 	if req.DiskQuotaBytes != nil && *req.DiskQuotaBytes < 0 {
-		http.Error(w, "diskQuotaBytes must be >= 0", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "diskQuotaBytes must be >= 0")
 		return
 	}
 	view, err := h.manager.UpdateTenantQuotasForAgent(r.Context(), tenantID, agent, req.LLMTokenQuota, req.DiskQuotaBytes, req.ResetUsedTokens)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "tenant not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"instance": view})
@@ -322,7 +334,7 @@ func (h *Handler) handleDeleteTenant(w http.ResponseWriter, r *http.Request, ten
 	var body deleteTenantRequest
 	decoded, err := httputil.DecodeOptionalJSON(w, r, 16<<10, &body)
 	if err != nil {
-		http.Error(w, "invalid json payload: "+err.Error(), http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid json payload: "+err.Error())
 		return
 	}
 	if decoded {
@@ -338,20 +350,24 @@ func (h *Handler) handleDeleteTenant(w http.ResponseWriter, r *http.Request, ten
 	}
 
 	if req.DeleteVolume && req.ConfirmTenantID != tenantID {
-		http.Error(w, "deleting host volume requires confirmTenantId matching tenantId", http.StatusBadRequest)
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "deleting host volume requires confirmTenantId matching tenantId")
 		return
 	}
 
 	if err := h.manager.DeleteTenant(r.Context(), tenantID, req.Force, req.DeleteVolume); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "tenant not found", http.StatusNotFound)
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
 			return
 		}
-		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) || errors.Is(err, orchestrator.ErrTenantMaintenanceBusy) {
-			http.Error(w, err.Error(), http.StatusConflict)
+		if errors.Is(err, orchestrator.ErrActiveTasksBlockStop) {
+			httputil.WriteAPIError(w, http.StatusConflict, httputil.ErrCodeConflict, err.Error())
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, orchestrator.ErrTenantMaintenanceBusy) {
+			httputil.WriteAPIError(w, http.StatusConflict, httputil.ErrCodeMaintenanceInProgress, err.Error())
+			return
+		}
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
@@ -361,13 +377,15 @@ func (h *Handler) handleDeleteTenant(w http.ResponseWriter, r *http.Request, ten
 	})
 }
 
-func parseForceFlag(w http.ResponseWriter, r *http.Request) bool {
-	if r.URL.Query().Get("force") == "1" {
-		return true
-	}
+func parseForceFlag(w http.ResponseWriter, r *http.Request) (bool, error) {
+	force := r.URL.Query().Get("force") == "1"
 	var body forceActionRequest
-	if decoded, err := httputil.DecodeOptionalJSON(w, r, 8<<10, &body); err == nil && decoded {
-		return body.Force
+	decoded, err := httputil.DecodeOptionalJSON(w, r, 8<<10, &body)
+	if err != nil {
+		return false, err
 	}
-	return false
+	if decoded && body.Force {
+		force = true
+	}
+	return force, nil
 }
