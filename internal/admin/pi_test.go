@@ -39,8 +39,9 @@ func (d *multiAgentAdminDriver) EnsureAgentVolume(_ context.Context, tenantID, a
 	return p, nil
 }
 
-func (d *multiAgentAdminDriver) StopForAgent(ctx context.Context, tenantID, _, runtimeID string, grace time.Duration) error {
-	return d.Stop(ctx, tenantID, runtimeID, grace)
+func (d *multiAgentAdminDriver) StopForAgent(_ context.Context, tenantID, agentType, _ string, _ time.Duration) error {
+	d.stopServer(tenantID, agentType)
+	return nil
 }
 
 func (d *multiAgentAdminDriver) ReadLogsForAgent(_ context.Context, tenantID, agentType, _ string, _ int) (string, error) {

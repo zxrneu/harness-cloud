@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -516,7 +517,15 @@ func TestAdminDynamicConfigAPIAndEmbeddedAssets(t *testing.T) {
 type adminTestDriver struct {
 	dataDir     string
 	activeTasks atomic.Bool
+	mu          sync.Mutex
 	servers     map[string]*httptest.Server
+}
+
+func adminTestServerKey(tenantID, agentType string) string {
+	if agentType == "" {
+		agentType = "dsh"
+	}
+	return tenantID + ":" + agentType
 }
 
 func (d *adminTestDriver) Name() string { return "local" }
@@ -547,13 +556,24 @@ func (d *adminTestDriver) Start(_ context.Context, spec runtime.StartSpec) (*run
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
+	key := adminTestServerKey(spec.TenantID, spec.AgentType)
+	d.mu.Lock()
 	if d.servers == nil {
 		d.servers = make(map[string]*httptest.Server)
 	}
-	d.servers[spec.TenantID] = srv
+	prev := d.servers[key]
+	d.servers[key] = srv
+	d.mu.Unlock()
+	if prev != nil {
+		prev.Close()
+	}
 	addr := srv.Listener.Addr().String()
+	runtimeID := "test-" + spec.TenantID
+	if spec.AgentType != "" && spec.AgentType != "dsh" {
+		runtimeID += "-" + spec.AgentType
+	}
 	return &runtime.InstanceHandle{
-		RuntimeID: "test-" + spec.TenantID,
+		RuntimeID: runtimeID,
 		Endpoint:  srv.URL,
 		Transport: srv.Client().Transport,
 		DialRaw: func(ctx context.Context) (net.Conn, error) {
@@ -562,11 +582,19 @@ func (d *adminTestDriver) Start(_ context.Context, spec runtime.StartSpec) (*run
 	}, nil
 }
 
-func (d *adminTestDriver) Stop(_ context.Context, tenantID, _ string, _ time.Duration) error {
-	if srv := d.servers[tenantID]; srv != nil {
+func (d *adminTestDriver) stopServer(tenantID, agentType string) {
+	key := adminTestServerKey(tenantID, agentType)
+	d.mu.Lock()
+	srv := d.servers[key]
+	delete(d.servers, key)
+	d.mu.Unlock()
+	if srv != nil {
 		srv.Close()
-		delete(d.servers, tenantID)
 	}
+}
+
+func (d *adminTestDriver) Stop(_ context.Context, tenantID, _ string, _ time.Duration) error {
+	d.stopServer(tenantID, "")
 	return nil
 }
 
