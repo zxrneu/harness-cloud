@@ -71,6 +71,10 @@ type DynamicConfigView struct {
 	AllowSelfRegistration       bool   `json:"allowSelfRegistration"`
 	WorkspaceShellEnabled       bool   `json:"workspaceShellEnabled"`
 	AllowUserLogs               bool   `json:"allowUserLogs"`
+	PreviewBaseDomain           string `json:"previewBaseDomain"`
+	PreviewPathFallbackEnabled  bool   `json:"previewPathFallbackEnabled"`
+	PreviewSharingEnabled       bool   `json:"previewSharingEnabled"`
+	MaxWorkspaceUploadBytes     int64  `json:"maxWorkspaceUploadBytes"`
 	SessionTTL                  string `json:"sessionTtl"`
 	RememberSessionTTL          string `json:"rememberSessionTtl"`
 	OIDCIssuer                  string `json:"oidcIssuer"`
@@ -315,6 +319,10 @@ func toDynamicConfigView(c config.Config) DynamicConfigView {
 		AllowSelfRegistration:       c.AllowSelfRegistration,
 		WorkspaceShellEnabled:       c.WorkspaceShellEnabled,
 		AllowUserLogs:               c.AllowUserLogs,
+		PreviewBaseDomain:           c.PreviewBaseDomain,
+		PreviewPathFallbackEnabled:  c.PreviewPathFallbackEnabled,
+		PreviewSharingEnabled:       c.PreviewSharingEnabled,
+		MaxWorkspaceUploadBytes:     c.MaxWorkspaceUploadBytes,
 		SessionTTL:                  config.FormatDuration(c.SessionTTL),
 		RememberSessionTTL:          config.FormatDuration(c.RememberSessionTTL),
 		OIDCIssuer:                  c.OIDCIssuer,

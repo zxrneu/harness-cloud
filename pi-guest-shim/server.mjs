@@ -31,6 +31,17 @@ import {
   syncRoamOwnerName,
   syncRoamPublicBasePlugin,
 } from './sync-roam-owner.mjs';
+import {
+  PORTS_PATH,
+  PORT_PROXY_PREFIX,
+  PORT_WS_PATH,
+  PREVIEW_PATH_HEADER,
+  PREVIEW_PORT_HEADER,
+  discoverListeningPorts,
+  parsePortProxyPath,
+  proxyPortHttp,
+  proxyPortUpgrade,
+} from './port-proxy.mjs';
 
 const SECRET_HEADER = 'x-dsh-cloud-gateway-secret';
 const PI_UI_HEADER = 'x-dsh-cloud-pi-ui';
@@ -821,6 +832,36 @@ export function createShimServer(options = {}) {
         return;
       }
 
+      if (pathname === PORTS_PATH) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          res.writeHead(405, { allow: 'GET, HEAD', 'cache-control': 'no-store' });
+          res.end();
+          return;
+        }
+        const extraBlocked = new Set([piWebBackend.port, piRoamBackend.port]);
+        const addr = server.address();
+        if (addr && typeof addr === 'object' && addr.port) extraBlocked.add(addr.port);
+        const ports = await discoverListeningPorts({ extraBlockedPorts: extraBlocked });
+        const body = JSON.stringify({ ports });
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': String(Buffer.byteLength(body)),
+          'cache-control': 'no-store',
+        });
+        if (req.method === 'HEAD') res.end();
+        else res.end(body);
+        return;
+      }
+
+      if (pathname.startsWith(PORT_PROXY_PREFIX)) {
+        const extraBlocked = new Set([piWebBackend.port, piRoamBackend.port]);
+        const addr = server.address();
+        if (addr && typeof addr === 'object' && addr.port) extraBlocked.add(addr.port);
+        const parsed = parsePortProxyPath(req.url || '/', extraBlocked);
+        proxyPortHttp(req, res, parsed?.port, parsed?.forwardPath || '/', { extraBlockedPorts: extraBlocked });
+        return;
+      }
+
       const backendUI = resolveBackendUI(req);
 
       // Neutralize pi-web root-scoped PWA Service Worker so it cannot hijack dsh-cloud routes.
@@ -931,6 +972,25 @@ export function createShimServer(options = {}) {
       if (!matchesSecret(candidate, expectedSecret)) {
         clientSocket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         clientSocket.destroy();
+        return;
+      }
+
+      const upgradePathname = (req.url || '/').split('?')[0];
+      if (upgradePathname === PORT_WS_PATH || upgradePathname.startsWith(PORT_PROXY_PREFIX)) {
+        const extraBlocked = new Set([piWebBackend.port, piRoamBackend.port]);
+        const addr = server.address();
+        if (addr && typeof addr === 'object' && addr.port) extraBlocked.add(addr.port);
+        let targetPort = null;
+        let forwardPath = '/';
+        if (upgradePathname === PORT_WS_PATH) {
+          targetPort = readSingleHeader(req.headers, PREVIEW_PORT_HEADER);
+          forwardPath = readSingleHeader(req.headers, PREVIEW_PATH_HEADER) || '/';
+        } else {
+          const parsed = parsePortProxyPath(req.url || '/', extraBlocked);
+          targetPort = parsed?.port;
+          forwardPath = parsed?.forwardPath || '/';
+        }
+        proxyPortUpgrade(req, clientSocket, head, targetPort, forwardPath, { extraBlockedPorts: extraBlocked });
         return;
       }
 

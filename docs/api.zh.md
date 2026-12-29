@@ -15,10 +15,13 @@
 | `GET` / `POST` | `/auth/login` | 用户名 + 密码登录页及接口（Argon2id 校验 + SQLite 有状态会话 Cookie + 按 IP/账号限流） |
 | `GET` / `POST` | `/auth/register` | 开放自助注册页及接口（受 `allowSelfRegistration` 动态配置控制） |
 | `GET` / `POST` | `/auth/logout` | 退出确认页（`GET`）与带 CSRF 防护的会话吊销接口（`POST`） |
-| `GET` | `/account` | 个人账户自服务页面（个人资料、修改密码、活跃登录设备管理、工作区状态） |
+| `GET` | `/account` | 个人账户自服务页面（个人资料、修改密码、活跃登录设备管理、工作区状态与 `/files` 直达入口） |
+| `GET` | `/files` | 独立宽屏 `/workspace` 项目文件管理器（Podman/Local 下休眠态也可免唤醒读写） |
+| `GET` | `/preview/open` | 应用端口预览统一打开入口（签发 30s 一次性 SSO 票据跳转至独立子域 `p<port>-<agent>-<slug>.*`，或回退至路径前缀） |
 | `GET` | `/w/{dsh\|pi-web\|pi-roam}` | 一键切换工作区引擎（`/w/pi-roam` 自动触发 Owner SSO） |
 | `GET` / `POST` | `/r/<tenant>/*` | 按需开启的 Pi Roam 邀请协作入口（首次 `GET` 展示显式 `POST` 确认页，确认后再切换 `dsh_cloud_roam_target`） |
 | `ANY` | `/u/<tenant>` | `302` 重定向至 `/u/<tenant>/` |
+| `ANY` | `/u/<tenant>/p/[pi/]<port>/*` | 同域路径前缀应用端口预览（默认开启，未配泛域名时自动作为主路由；可通过 `previewPathFallbackEnabled` 热关闭） |
 | `ANY` | `/u/<tenant>/*` | 经鉴权的租户 HTTP 与 WebSocket 反向代理 |
 
 ## 租户自助 Portal API
@@ -35,6 +38,18 @@
 | `POST` | `/cloud-api/v1/me/restart` | 重启实例（支持 `?force=1`） |
 | `GET` | `/cloud-api/v1/me/dsh-home/export` | 静默停机（支持 `?force=1`）并流式导出与桌面端兼容的 `.dsh` `.tar.gz` 归档（同时支持 `/pi-home/export`） |
 | `POST` | `/cloud-api/v1/me/dsh-home/import` | 静默停机（支持 `?force=1`）、校验磁盘配额（超限返回 `DISK_QUOTA_EXCEEDED`）并原子替换 `.dsh`（同时支持 `/pi-home/import`） |
+| `GET` | `/cloud-api/v1/me/ports` | 查询当前预览模式、自动探测运行中实例的监听端口列表（`?agent=dsh\|pi`）及有效分享列表（不唤醒休眠实例） |
+| `POST` | `/cloud-api/v1/me/ports/resolve` | 校验手动输入端口号 `{agent, port}` 并返回预览打开 URL |
+| `GET` / `POST` | `/cloud-api/v1/me/preview-shares` | 查询或创建可撤销的临时预览分享链接 `{agent, port, ttl: "1h"\|"24h"\|"7d", label?}`（需开启 `previewSharingEnabled`） |
+| `DELETE` | `/cloud-api/v1/me/preview-shares/{shareId}` | 立即撤销指定临时预览分享链接 |
+| `GET` | `/cloud-api/v1/me/files` | 列出 `/workspace` 指定目录条目（`?path=/default&showHidden=0`）、磁盘用量与单文件上传上限 |
+| `POST` | `/cloud-api/v1/me/files/mkdir` | 在 `/workspace` 内新建文件夹 `{path}` |
+| `POST` | `/cloud-api/v1/me/files/upload` | 流式 `multipart/form-data` 多文件/文件夹上传（`?path=/default&conflict=fail\|overwrite\|rename`，实时校验配额） |
+| `GET` | `/cloud-api/v1/me/files/download` | 单文件流式下载（强制 `Content-Disposition: attachment` 与 `nosniff`） |
+| `GET` / `POST` | `/cloud-api/v1/me/files/download-zip` | 单目录（`?path=...`）或多选路径 `{paths:[...]}` 流式 `.zip` 打包下载 |
+| `POST` | `/cloud-api/v1/me/files/extract` | 安全在线解压工作区内 `.zip` / `.tar.gz` / `.tgz`（拦截 ZipSlip、符号链接与超配额） |
+| `POST` | `/cloud-api/v1/me/files/rename` | 重命名或移动工作区内文件/文件夹 `{from, to}` |
+| `POST` | `/cloud-api/v1/me/files/delete` | 批量或单个永久删除工作区内文件/文件夹 `{paths:[...]}`（保护 `/` 与 `/default`） |
 
 ## 管理控制台、实例与 LLM 管理 API
 

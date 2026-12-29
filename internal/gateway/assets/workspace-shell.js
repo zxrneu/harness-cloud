@@ -1,7 +1,7 @@
 // Composed into /cloud-assets/workspace-shell.js by internal/gateway/shell_assets.go.
-// Receives private (Common, STYLES, TEMPLATE_HTML) inside an outer IIFE so zero globals
+// Receives private (Common, STYLES, TEMPLATE_HTML, FilesUI) inside an outer IIFE so zero globals
 // leak onto the upstream host page's window/globalThis.
-function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
+function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
   'use strict';
 
   if (window.__dshCloudShellMounted) return;
@@ -587,7 +587,53 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
 
       // Tabs
       this.$('tab-overview').addEventListener('click', () => this.switchTab('overview'));
+      this.$('tab-ports').addEventListener('click', () => this.switchTab('ports'));
+      this.$('tab-files').addEventListener('click', () => this.switchTab('files'));
       this.$('tab-logs').addEventListener('click', () => this.switchTab('logs'));
+
+      // Ports & Preview Shares
+      this.$('btn-refresh-ports').addEventListener('click', () => this.loadPorts());
+      this.$('btn-open-manual-port').addEventListener('click', () => this.openManualPort());
+      this.$('btn-share-manual-port').addEventListener('click', () => this.shareManualPort());
+      this.$('manual-port-input').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          this.openManualPort();
+        }
+      });
+      this.$('ports-list').addEventListener('click', (e) => {
+        const openBtn = e.target.closest('[data-port-open]');
+        if (openBtn) {
+          const href = openBtn.getAttribute('data-port-open');
+          if (href) window.open(href, '_blank', 'noopener');
+          return;
+        }
+        const shareBtn = e.target.closest('[data-port-share]');
+        if (shareBtn) {
+          const p = Number(shareBtn.getAttribute('data-port-share'));
+          if (p) this.openShareCreator(p);
+        }
+      });
+      this.$('btn-share-cancel').addEventListener('click', () => {
+        this.$('share-create-section').hidden = true;
+        this.$('share-created-box').hidden = true;
+        this.pendingSharePort = 0;
+      });
+      this.$('btn-share-submit').addEventListener('click', () => this.submitPreviewShare());
+      this.$('btn-share-copy').addEventListener('click', async () => {
+        const val = this.$('share-created-url').value;
+        if (val) {
+          await Common.copyToClipboard(val);
+          this.showToast('ok', '已复制分享链接', '');
+        }
+      });
+      this.$('shares-list').addEventListener('click', (e) => {
+        const revBtn = e.target.closest('[data-revoke-share]');
+        if (revBtn) {
+          const id = revBtn.getAttribute('data-revoke-share');
+          if (id) this.revokePreviewShare(id);
+        }
+      });
 
       // Actions
       this.$('btn-refresh-status').addEventListener('click', () => this.pollStatus(true));
@@ -676,13 +722,291 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
     }
 
     switchTab(tab) {
-      const isOverview = tab === 'overview';
-      this.$('tab-overview').setAttribute('aria-selected', String(isOverview));
-      this.$('tab-logs').setAttribute('aria-selected', String(!isOverview));
-      this.$('panel-overview').hidden = !isOverview;
-      this.$('panel-logs').hidden = isOverview;
-      if (!isOverview && !this.logsLoaded) {
+      const tabs = ['overview', 'ports', 'files', 'logs'];
+      for (const name of tabs) {
+        const active = tab === name;
+        const btn = this.$('tab-' + name);
+        const panel = this.$('panel-' + name);
+        if (btn) btn.setAttribute('aria-selected', String(active));
+        if (panel) panel.hidden = !active;
+      }
+      if (tab === 'ports') {
+        this.loadPorts();
+      } else if (tab === 'files') {
+        this.ensureFilesWidget();
+      } else if (tab === 'logs' && !this.logsLoaded) {
         this.loadLogs();
+      }
+    }
+
+    ensureFilesWidget() {
+      if (!this.filesWidget && FilesUI && typeof FilesUI.mount === 'function') {
+        const mountEl = this.$('shell-files-mount');
+        if (mountEl) {
+          this.filesWidget = FilesUI.mount(mountEl, {
+            compact: true,
+            initialPath: '/default',
+            onToast: (msg, kind) => this.showToast(kind === 'error' ? 'danger' : 'ok', msg, ''),
+          });
+        }
+      }
+      if (this.filesWidget) {
+        this.filesWidget.refresh();
+      }
+    }
+
+    async loadPorts() {
+      const listEl = this.$('ports-list');
+      const modeNote = this.$('ports-mode-note');
+      const errEl = this.$('ports-err');
+      const shareManualBtn = this.$('btn-share-manual-port');
+      const sharesSec = this.$('shares-section');
+      const sharesList = this.$('shares-list');
+      errEl.hidden = true;
+      listEl.innerHTML = '<div class="note note-flush">正在扫描容器内监听端口…</div>';
+      try {
+        const res = await fetch('/cloud-api/v1/me/ports?' + AGENT_QUERY, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        });
+        if (!res.ok) {
+          const parsed = await Common.parseApiError(res, '获取端口列表失败');
+          errEl.textContent = parsed.error || '获取端口列表失败';
+          errEl.hidden = false;
+          listEl.innerHTML = '';
+          return;
+        }
+        const data = await res.json();
+        this.portsData = data;
+        shareManualBtn.hidden = !data.sharingEnabled;
+
+        if (data.mode === 'subdomain' || data.mode === 'local_subdomain') {
+          modeNote.className = 'note';
+          modeNote.textContent = '独立子域安全隔离模式（*.' + (data.previewBaseDomain || 'localhost') + '），完整支持 Vite/Next.js 根路径与 HMR。';
+          modeNote.hidden = false;
+        } else if (data.mode === 'path_fallback') {
+          modeNote.className = 'note warn';
+          modeNote.textContent = '当前为同域路径回退模式：若前端应用使用绝对路径（如 /assets/）导致 404，建议由管理员配置 --preview-base-domain 切换为独立子域。';
+          modeNote.hidden = false;
+        } else {
+          modeNote.className = 'note warn';
+          modeNote.textContent = '尚未配置预览泛域名（--preview-base-domain），且未开启同域路径回退。请联系管理员在 /admin#config 配置。';
+          modeNote.hidden = false;
+        }
+
+        if (!data.running) {
+          listEl.innerHTML = '<div class="note note-flush">实例当前未运行，无法扫描监听端口；也可在上方手动输入端口号（本人打开将自动唤醒实例）。</div>';
+        } else if (!Array.isArray(data.ports) || data.ports.length === 0) {
+          listEl.innerHTML = '<div class="note note-flush">暂未检测到用户应用监听端口（1024–65535）。在终端启动服务后点击「重新扫描」，或在上方手动输入端口号。</div>';
+        } else {
+          listEl.innerHTML = '';
+          for (const p of data.ports) {
+            const card = document.createElement('div');
+            card.className = 'port-card';
+            const meta = document.createElement('div');
+            meta.className = 'port-meta';
+            const num = document.createElement('div');
+            num.className = 'port-num';
+            num.textContent = ':' + p.port + (p.process ? ' · ' + p.process : '');
+            meta.appendChild(num);
+            if (p.command || p.address) {
+              const cmd = document.createElement('div');
+              cmd.className = 'port-cmd';
+              cmd.textContent = p.command || p.address;
+              cmd.title = p.command || p.address;
+              meta.appendChild(cmd);
+            }
+            const actions = document.createElement('div');
+            actions.className = 'port-actions';
+            if (p.openUrl) {
+              const openBtn = document.createElement('button');
+              openBtn.type = 'button';
+              openBtn.className = 'btn btn-sm btn-primary';
+              openBtn.setAttribute('data-port-open', p.openUrl);
+              openBtn.textContent = '打开 ↗';
+              actions.appendChild(openBtn);
+            }
+            if (data.mode !== 'path_fallback' && p.pathFallbackUrl) {
+              const pathBtn = document.createElement('button');
+              pathBtn.type = 'button';
+              pathBtn.className = 'btn btn-sm';
+              pathBtn.setAttribute('data-port-open', p.pathFallbackUrl);
+              pathBtn.title = '使用同域路径前缀直接打开';
+              pathBtn.textContent = '路径 ↗';
+              actions.appendChild(pathBtn);
+            }
+            if (data.sharingEnabled && data.mode !== 'unconfigured') {
+              const sBtn = document.createElement('button');
+              sBtn.type = 'button';
+              sBtn.className = 'btn btn-sm';
+              sBtn.setAttribute('data-port-share', String(p.port));
+              sBtn.textContent = '分享';
+              actions.appendChild(sBtn);
+            }
+            card.appendChild(meta);
+            card.appendChild(actions);
+            listEl.appendChild(card);
+          }
+        }
+
+        const shares = Array.isArray(data.shares) ? data.shares : [];
+        if (shares.length > 0) {
+          sharesSec.hidden = false;
+          sharesList.innerHTML = '';
+          for (const s of shares) {
+            const card = document.createElement('div');
+            card.className = 'share-card';
+            const meta = document.createElement('div');
+            meta.className = 'share-meta';
+            const title = document.createElement('div');
+            title.className = 'port-num';
+            title.textContent = ':' + s.port + (s.label ? ' · ' + s.label : '');
+            const exp = document.createElement('div');
+            exp.className = 'share-exp';
+            exp.textContent = '到期：' + new Date(s.expiresAt).toLocaleString();
+            meta.appendChild(title);
+            meta.appendChild(exp);
+            const revBtn = document.createElement('button');
+            revBtn.type = 'button';
+            revBtn.className = 'btn btn-sm btn-danger';
+            revBtn.setAttribute('data-revoke-share', s.shareId);
+            revBtn.textContent = '撤销';
+            card.appendChild(meta);
+            card.appendChild(revBtn);
+            sharesList.appendChild(card);
+          }
+        } else {
+          sharesSec.hidden = true;
+          sharesList.innerHTML = '';
+        }
+      } catch (e) {
+        errEl.textContent = '端口探测异常：' + (e && e.message ? e.message : String(e));
+        errEl.hidden = false;
+        listEl.innerHTML = '';
+      }
+    }
+
+    parseManualPortInput() {
+      const raw = (this.$('manual-port-input').value || '').trim();
+      const port = Number(raw);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+        this.$('ports-err').textContent = '请输入 1024–65535 之间的合法端口号';
+        this.$('ports-err').hidden = false;
+        return null;
+      }
+      if (port === 3080 || port === 30141 || port === 8799 || port === 49983) {
+        this.$('ports-err').textContent = '端口 :' + port + ' 为平台内部保留端口，不可直接预览';
+        this.$('ports-err').hidden = false;
+        return null;
+      }
+      this.$('ports-err').hidden = true;
+      return port;
+    }
+
+    async openManualPort() {
+      const port = this.parseManualPortInput();
+      if (!port) return;
+      if (this.portsData && (this.portsData.mode === 'subdomain' || this.portsData.mode === 'local_subdomain')) {
+        window.open('/preview/open?' + AGENT_QUERY + '&port=' + encodeURIComponent(String(port)), '_blank', 'noopener');
+        return;
+      }
+      if (this.portsData && this.portsData.mode === 'path_fallback') {
+        const prefix = AGENT_TYPE === 'pi'
+          ? '/u/' + encodeURIComponent(TENANT_ID) + '/p/pi/' + encodeURIComponent(String(port)) + '/'
+          : '/u/' + encodeURIComponent(TENANT_ID) + '/p/' + encodeURIComponent(String(port)) + '/';
+        window.open(prefix, '_blank', 'noopener');
+        return;
+      }
+      if (this.portsData && this.portsData.mode === 'unconfigured') {
+        this.$('ports-err').textContent = '当前节点未配置预览域名，且未启用同域路径回退';
+        this.$('ports-err').hidden = false;
+        return;
+      }
+      try {
+        const res = await fetch('/cloud-api/v1/me/ports/resolve', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ agent: AGENT_TYPE, port }),
+        });
+        if (!res.ok) {
+          const parsed = await Common.parseApiError(res, '解析端口预览地址失败');
+          this.$('ports-err').textContent = parsed.error || '解析失败';
+          this.$('ports-err').hidden = false;
+          return;
+        }
+        const data = await res.json();
+        if (!data.openUrl) {
+          this.$('ports-err').textContent = '当前节点未配置预览域名，且未启用同域路径回退';
+          this.$('ports-err').hidden = false;
+          return;
+        }
+        window.open(data.openUrl, '_blank', 'noopener');
+      } catch (e) {
+        this.$('ports-err').textContent = '打开失败：' + (e && e.message ? e.message : String(e));
+        this.$('ports-err').hidden = false;
+      }
+    }
+
+    shareManualPort() {
+      const port = this.parseManualPortInput();
+      if (port) this.openShareCreator(port);
+    }
+
+    openShareCreator(port) {
+      this.pendingSharePort = port;
+      this.$('share-create-title').textContent = '为端口 :' + port + ' 生成临时分享链接';
+      this.$('share-label-input').value = '';
+      this.$('share-created-box').hidden = true;
+      this.$('share-create-section').hidden = false;
+    }
+
+    async submitPreviewShare() {
+      const port = this.pendingSharePort;
+      if (!port) return;
+      const ttl = this.$('share-ttl-select').value || '24h';
+      const label = (this.$('share-label-input').value || '').trim();
+      const errEl = this.$('ports-err');
+      errEl.hidden = true;
+      try {
+        const res = await fetch('/cloud-api/v1/me/preview-shares', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ agent: AGENT_TYPE, port, ttl, label }),
+        });
+        if (!res.ok) {
+          const parsed = await Common.parseApiError(res, '生成分享链接失败');
+          errEl.textContent = parsed.error || '生成分享链接失败';
+          errEl.hidden = false;
+          return;
+        }
+        const data = await res.json();
+        this.$('share-created-url').value = data.shareUrl || '';
+        this.$('share-created-box').hidden = false;
+        this.showToast('ok', '临时分享链接已生成', '端口 :' + port + '（' + ttl + '）');
+        this.loadPorts();
+      } catch (e) {
+        errEl.textContent = '生成分享失败：' + (e && e.message ? e.message : String(e));
+        errEl.hidden = false;
+      }
+    }
+
+    async revokePreviewShare(shareId) {
+      try {
+        const res = await fetch('/cloud-api/v1/me/preview-shares/' + encodeURIComponent(shareId), {
+          method: 'DELETE',
+          credentials: 'same-origin',
+        });
+        if (!res.ok) {
+          const parsed = await Common.parseApiError(res, '撤销失败');
+          this.showToast('danger', '撤销失败', parsed.error || '');
+          return;
+        }
+        this.showToast('ok', '已撤销临时分享链接', '访客会话将立即失效');
+        this.loadPorts();
+      } catch (e) {
+        this.showToast('danger', '撤销请求异常', e && e.message ? e.message : String(e));
       }
     }
 

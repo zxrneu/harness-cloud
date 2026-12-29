@@ -1,0 +1,89 @@
+/* Standalone widescreen /files styles + shared workspace-files-ui styles */
+
+.files-shell { max-width: 1160px; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
+.files-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1.25rem; }
+.files-title { display: flex; align-items: center; gap: 0.85rem; }
+.files-title h1 { margin: 0 0 0.2rem; font-size: 1.22rem; }
+.files-sub { font-size: 0.84rem; color: var(--text-secondary); }
+.files-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.theme-switch { display: inline-flex; gap: 0.25rem; }
+.theme-btn.active { border-color: var(--accent); color: var(--accent); }
+.files-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 1.25rem; }
+.btn-sm { padding: 0.36rem 0.68rem; font-size: 0.8rem; }
+
+.wf-root { display: flex; flex-direction: column; gap: 0.75rem; }
+.wf-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.65rem; }
+.wf-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem; font-size: 0.88rem; }
+.wf-crumb { background: transparent; border: 1px solid transparent; color: var(--text-secondary); padding: 0.22rem 0.45rem; border-radius: var(--radius-sm); cursor: pointer; font: inherit; }
+.wf-crumb:hover { background: var(--surface-hover); color: var(--text); }
+.wf-crumb.active { color: var(--text); font-weight: 600; }
+.wf-crumb-sep { color: var(--text-muted, var(--text-secondary)); }
+.wf-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
+.wf-toggle { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer; user-select: none; }
+
+.wf-dropzone {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem;
+  border: 1.5px dashed var(--border-strong); border-radius: var(--radius-md);
+  padding: 0.75rem 0.95rem; background: var(--surface-raised); font-size: 0.82rem; color: var(--text-secondary);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.wf-dropzone.wf-drag-over { border-color: var(--accent); background: var(--accent-soft, var(--surface-hover)); color: var(--text); }
+.wf-quota-text { font-size: 0.78rem; color: var(--text-secondary); }
+
+.wf-progress { padding: 0.6rem 0.8rem; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface-raised); }
+.wf-progress-head { display: flex; justify-content: space-between; font-size: 0.8rem; margin-bottom: 0.35rem; }
+.wf-progress-track { height: 7px; border-radius: 999px; background: var(--surface-hover); overflow: hidden; }
+.wf-progress-bar { height: 100%; width: 0%; background: var(--accent); transition: width 0.12s linear; }
+
+.wf-dialog-box {
+  padding: 0.8rem 0.95rem; border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong); background: var(--surface-raised);
+  display: flex; flex-direction: column; gap: 0.55rem;
+}
+.wf-dialog-title { font-weight: 600; font-size: 0.88rem; }
+.wf-dialog-msg { font-size: 0.82rem; color: var(--text-secondary); }
+.wf-dialog-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
+.wf-dialog-input {
+  flex: 1 1 220px; min-width: 160px; padding: 0.42rem 0.6rem;
+  border-radius: var(--radius-sm); border: 1px solid var(--border-strong);
+  background: var(--surface); color: var(--text); font: inherit; font-size: 0.85rem;
+}
+
+.wf-bulk-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem;
+  padding: 0.55rem 0.85rem; border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong); background: var(--surface-raised); font-size: 0.82rem;
+}
+.wf-bulk-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+
+.wf-status { padding: 0.5rem 0.75rem; border-radius: var(--radius-sm); font-size: 0.82rem; background: var(--surface-raised); border: 1px solid var(--border); }
+.wf-status.wf-status-error { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+
+.wf-list-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius-md); }
+.wf-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+.wf-table th, .wf-table td { padding: 0.58rem 0.7rem; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+.wf-table thead th { background: var(--surface-raised); font-size: 0.78rem; font-weight: 600; color: var(--text-secondary); }
+.wf-table tbody tr:last-child td { border-bottom: 0; }
+.wf-table tbody tr:hover { background: var(--surface-hover); }
+.wf-col-check { width: 32px; text-align: center; }
+.wf-col-size { width: 96px; white-space: nowrap; color: var(--text-secondary); font-size: 0.82rem; }
+.wf-col-time { width: 145px; white-space: nowrap; color: var(--text-secondary); font-size: 0.82rem; }
+.wf-col-ops { white-space: nowrap; text-align: right; }
+.wf-name-btn {
+  background: transparent; border: 0; padding: 0; color: var(--text); font: inherit; font-weight: 500;
+  cursor: pointer; text-align: left; word-break: break-word;
+}
+.wf-name-btn:hover { color: var(--accent); text-decoration: underline; }
+.wf-name-text { word-break: break-word; }
+.wf-tag { font-style: normal; font-size: 0.72rem; padding: 0.1rem 0.35rem; border-radius: 999px; border: 1px solid var(--border-strong); color: var(--text-secondary); margin-left: 0.3rem; }
+.wf-op {
+  background: transparent; border: 1px solid var(--border-strong); color: var(--text);
+  border-radius: var(--radius-sm); padding: 0.18rem 0.48rem; font-size: 0.76rem; cursor: pointer;
+}
+.wf-op:hover { background: var(--surface-raised); border-color: var(--accent); color: var(--accent); }
+.wf-op-danger:hover { border-color: var(--danger); color: var(--danger); }
+.wf-empty { text-align: center; color: var(--text-secondary); padding: 2rem 1rem !important; }
+
+.files-toast-stack { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 999; }
+.files-toast { padding: 0.55rem 0.85rem; border-radius: var(--radius-md); background: var(--surface); border: 1px solid var(--border-strong); box-shadow: 0 8px 24px rgba(0,0,0,.2); font-size: 0.84rem; }
+.files-toast.error { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }

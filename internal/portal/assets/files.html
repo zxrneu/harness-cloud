@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>工作区文件管理 - Harness Cloud</title>
+<link rel="stylesheet" href="/auth/assets/auth.css">
+<link rel="stylesheet" href="/files/assets/files.css">
+</head>
+<body>
+  <main class="files-shell">
+    <header class="files-header">
+      <div class="files-title">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          </svg>
+        </div>
+        <div>
+          <h1>工作区文件管理</h1>
+          <div class="files-sub">当前租户：<strong>{{USERNAME}}</strong> · 共享目录 <code>/workspace</code>（休眠态也可免唤醒读写）</div>
+        </div>
+      </div>
+      <div class="files-nav">
+        <div class="theme-switch" role="group" aria-label="主题切换">
+          <button type="button" class="btn btn-sm theme-btn" data-theme="light">浅色</button>
+          <button type="button" class="btn btn-sm theme-btn" data-theme="dark">深色</button>
+          <button type="button" class="btn btn-sm theme-btn" data-theme="system">系统</button>
+        </div>
+        <a href="/w/dsh" class="btn btn-sm">返回 DSH</a>
+        <a href="/account" class="btn btn-sm">个人工作台</a>
+      </div>
+    </header>
+
+    <section class="files-card">
+      <div id="files-mount"></div>
+    </section>
+  </main>
+
+  <div class="files-toast-stack" id="files-toast-stack" aria-live="polite"></div>
+
+  <script src="/files/assets/cloud-common.js"></script>
+  <script src="/files/assets/workspace-files-ui.js"></script>
+  <script src="/files/assets/files.js"></script>
+</body>
+</html>

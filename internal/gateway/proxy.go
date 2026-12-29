@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,7 +27,7 @@ const (
 	PiUIHeader = "x-dsh-cloud-pi-ui"
 )
 
-// Proxy handles authenticated /u/{tenant}/..., /w/{workspace}, /r/{tenant}/..., and root-mounted Pi HTTP and WebSocket routing.
+// Proxy handles authenticated /u/{tenant}/..., /w/{workspace}, /r/{tenant}/..., preview subdomains, and root-mounted Pi HTTP and WebSocket routing.
 type Proxy struct {
 	auth                  *auth.Authenticator
 	manager               *orchestrator.Manager
@@ -35,6 +36,10 @@ type Proxy struct {
 	workspaceShellEnabled atomic.Bool
 	guestWakeLimiter      *guestWakeLimiter
 	bridgeLimiter         *auth.RateLimiter
+
+	previewMu           sync.Mutex
+	previewTickets      map[[32]byte]previewTicket
+	previewShareTouched map[string]time.Time
 }
 
 // NewProxy constructs a multi-tenant, multi-workspace reverse proxy.
@@ -43,11 +48,13 @@ func NewProxy(a *auth.Authenticator, m *orchestrator.Manager, isPublicHTTPS bool
 		wakeHoldTimeout = 25 * time.Second
 	}
 	p := &Proxy{
-		auth:             a,
-		manager:          m,
-		isPublicHTTPS:    isPublicHTTPS,
-		guestWakeLimiter: newGuestWakeLimiter(guestWakeWindow, guestWakeLimit),
-		bridgeLimiter:    auth.NewRateLimiter(60, time.Minute, 4096),
+		auth:                a,
+		manager:             m,
+		isPublicHTTPS:       isPublicHTTPS,
+		guestWakeLimiter:    newGuestWakeLimiter(guestWakeWindow, guestWakeLimit),
+		bridgeLimiter:       auth.NewRateLimiter(60, time.Minute, 4096),
+		previewTickets:      make(map[[32]byte]previewTicket),
+		previewShareTouched: make(map[string]time.Time),
 	}
 	p.wakeHoldTimeoutNs.Store(int64(wakeHoldTimeout))
 	p.workspaceShellEnabled.Store(true)
@@ -109,6 +116,9 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 	wsUpgrade := isWebSocketUpgrade(r)
 	if slash >= 0 && isBrowserBridgeRoute(cleanPath, wsUpgrade) {
 		p.serveBrowserBridge(w, r, tenantID, cleanPath, forwardPath, wsUpgrade)
+		return
+	}
+	if slash >= 0 && p.tryServePathFallbackPreview(w, r, tenantID, forwardPath, wsUpgrade) {
 		return
 	}
 	passivePoll := !wsUpgrade && slash >= 0 && isPassiveBackgroundPoll(r, cleanPath)
@@ -776,7 +786,7 @@ func stripCloudCookies(h http.Header) {
 			}
 			name, _, _ := strings.Cut(trimmed, "=")
 			name = strings.TrimSpace(name)
-			if name == auth.SessionCookieName || name == auth.AdminCookieName || name == WorkspaceCookieName || name == RoamTargetCookieName {
+			if name == auth.SessionCookieName || name == auth.AdminCookieName || name == WorkspaceCookieName || name == RoamTargetCookieName || name == PreviewOwnerCookieName || name == PreviewShareCookieName {
 				continue
 			}
 			kept = append(kept, trimmed)
@@ -800,8 +810,9 @@ func rewriteLocationHeader(h http.Header, tenantPrefix string) {
 	h.Set("Location", trimmedPrefix+loc)
 }
 
-// rewriteSetCookies drops platform session/workspace cookies, strips Domain attributes (preventing subdomain
-// cookie tossing, including RFC 6265 whitespace around '='), scopes Path to tenantPrefix, and enforces Secure on HTTPS.
+// rewriteSetCookies drops platform session/workspace/preview cookies, strips Domain attributes (preventing
+// subdomain cookie tossing, including RFC 6265 whitespace around '='), scopes Path to tenantPrefix when non-empty,
+// and enforces Secure on HTTPS.
 func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
 	raw := h.Values("Set-Cookie")
 	if len(raw) == 0 {
@@ -815,7 +826,13 @@ func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
 		}
 		cookieName, _, _ := strings.Cut(strings.TrimSpace(parts[0]), "=")
 		cookieName = strings.TrimSpace(cookieName)
-		if cookieName == "" || cookieName == auth.SessionCookieName || cookieName == auth.AdminCookieName || cookieName == WorkspaceCookieName || cookieName == RoamTargetCookieName {
+		if cookieName == "" ||
+			cookieName == auth.SessionCookieName ||
+			cookieName == auth.AdminCookieName ||
+			cookieName == WorkspaceCookieName ||
+			cookieName == RoamTargetCookieName ||
+			cookieName == PreviewOwnerCookieName ||
+			cookieName == PreviewShareCookieName {
 			continue
 		}
 		filtered := make([]string, 0, len(parts)+2)
@@ -829,7 +846,7 @@ func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
 			if hasEq && attrName == "domain" {
 				continue
 			}
-			if hasEq && attrName == "path" {
+			if hasEq && attrName == "path" && tenantPrefix != "" {
 				if !hasPath {
 					filtered = append(filtered, " Path="+tenantPrefix)
 					hasPath = true
@@ -841,7 +858,7 @@ func rewriteSetCookies(h http.Header, tenantPrefix string, secure bool) {
 			}
 			filtered = append(filtered, parts[i])
 		}
-		if !hasPath {
+		if tenantPrefix != "" && !hasPath {
 			filtered = append(filtered, " Path="+tenantPrefix)
 		}
 		if secure && !hasSecure {

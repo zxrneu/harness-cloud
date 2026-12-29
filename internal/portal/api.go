@@ -24,10 +24,11 @@ import (
 
 // Handler exposes authenticated per-tenant lifecycle controls and Desktop-compatible $DSH_HOME / Pi Home export/import.
 type Handler struct {
-	auth           *auth.Authenticator
-	manager        *orchestrator.Manager
-	maxImportBytes atomic.Int64
-	allowUserLogs  atomic.Bool
+	auth                    *auth.Authenticator
+	manager                 *orchestrator.Manager
+	maxImportBytes          atomic.Int64
+	maxWorkspaceUploadBytes atomic.Int64
+	allowUserLogs           atomic.Bool
 }
 
 // NewHandler creates the self-service /cloud-api/v1/me/* HTTP handler.
@@ -40,6 +41,7 @@ func NewHandler(a *auth.Authenticator, m *orchestrator.Manager, maxImportBytes i
 		manager: m,
 	}
 	h.maxImportBytes.Store(maxImportBytes)
+	h.maxWorkspaceUploadBytes.Store(defaultWorkspaceUploadLimitBytes)
 	h.allowUserLogs.Store(true)
 	return h
 }
@@ -48,6 +50,13 @@ func NewHandler(a *auth.Authenticator, m *orchestrator.Manager, maxImportBytes i
 func (h *Handler) SetMaxImportBytes(limit int64) {
 	if limit > 0 {
 		h.maxImportBytes.Store(limit)
+	}
+}
+
+// SetMaxWorkspaceUploadBytes hot-updates the maximum per-file workspace upload size.
+func (h *Handler) SetMaxWorkspaceUploadBytes(limit int64) {
+	if limit > 0 {
+		h.maxWorkspaceUploadBytes.Store(limit)
 	}
 }
 
@@ -149,6 +158,28 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /cloud-api/v1/me/pi-home/export", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleExportPiHome))
 	mux.HandleFunc("HEAD /cloud-api/v1/me/pi-home/export", methodNotAllowed(http.MethodGet))
 	mux.HandleFunc("POST /cloud-api/v1/me/pi-home/import", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleImportPiHome))
+
+	// Standalone widescreen workspace file manager UI and public static assets.
+	mux.HandleFunc("GET /files", h.handleFilesPage)
+	mux.HandleFunc("GET /files/assets/{name}", h.handleFilesAsset)
+
+	// App Port Preview discovery, URL resolution, and revocable share links.
+	mux.HandleFunc("GET /cloud-api/v1/me/ports", h.withUser(authOpts{blockMustChangePassword: true}, h.handleListPorts))
+	mux.HandleFunc("POST /cloud-api/v1/me/ports/resolve", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleResolvePort))
+	mux.HandleFunc("GET /cloud-api/v1/me/preview-shares", h.withUser(authOpts{blockMustChangePassword: true}, h.handleListPreviewShares))
+	mux.HandleFunc("POST /cloud-api/v1/me/preview-shares", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleCreatePreviewShare))
+	mux.HandleFunc("DELETE /cloud-api/v1/me/preview-shares/{shareId}", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleRevokePreviewShare))
+
+	// Sleep-safe /workspace file manager APIs.
+	mux.HandleFunc("GET /cloud-api/v1/me/files", h.withUser(authOpts{renew: true, blockMustChangePassword: true}, h.handleListWorkspaceFiles))
+	mux.HandleFunc("POST /cloud-api/v1/me/files/mkdir", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleMkdirWorkspaceFile))
+	mux.HandleFunc("POST /cloud-api/v1/me/files/upload", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleUploadWorkspaceFiles))
+	mux.HandleFunc("GET /cloud-api/v1/me/files/download", h.withUser(authOpts{renew: true, blockMustChangePassword: true}, h.handleDownloadWorkspaceFile))
+	mux.HandleFunc("GET /cloud-api/v1/me/files/download-zip", h.withUser(authOpts{renew: true, blockMustChangePassword: true}, h.handleDownloadWorkspaceZip))
+	mux.HandleFunc("POST /cloud-api/v1/me/files/download-zip", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleDownloadWorkspaceZip))
+	mux.HandleFunc("POST /cloud-api/v1/me/files/extract", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleExtractWorkspaceArchive))
+	mux.HandleFunc("POST /cloud-api/v1/me/files/rename", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleRenameWorkspaceFile))
+	mux.HandleFunc("POST /cloud-api/v1/me/files/delete", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleDeleteWorkspaceFiles))
 }
 
 type meStatusView struct {

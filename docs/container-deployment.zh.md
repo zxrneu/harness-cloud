@@ -189,3 +189,18 @@ podman run -d --name harness-cloud \
 3. **LLM Proxy 监听安全**：镜像默认 `HARNESS_CLOUD_LLM_PROXY_LISTEN=127.0.0.1:18091` 且默认仅放行推理端点白名单（`HARNESS_CLOUD_LLM_PROXY_ALLOW_ALL_PATHS=false`）；在 `--network=host` 下绝不暴露至外部网卡；在共享网桥模式下需显式设为 `0.0.0.0:18091`，并切勿将该端口映射到宿主机。
 4. **反向代理与限流**：前置 Nginx/Caddy/Traefik 时务必配置 `HARNESS_CLOUD_TRUSTED_PROXIES`（例如 `127.0.0.1/32`）以准确识别客户端 IP；未配置时自动忽略外部伪造的 `X-Forwarded-For`。
 5. **租户降权保护**：当控制面容器以 `uid 0`（如 Docker socket 模式）运行时，`PodmanDriver` 会自动以 `--user 1000:1000` 启动租户容器并对新建租户/密钥目录执行 `chown 1000:1000`，绝不会以 `0:0` 运行租户进程。
+
+---
+
+## 7. 生产环境配置应用端口预览（独立通配子域 vs 纯 IP 路径回退）
+
+应用端口预览完全复用控制面已有的单 IP 与容器 `:3080` 通道，**不需要**为容器分配额外 IP、划分新网段或开放额外 `-p` 端口段：
+
+- **有域名环境（推荐：独立通配子域隔离）**：
+  1. 在 DNS 服务商添加 **1 条静态泛解析** 指向现有控制面服务器的同一个 IP：`*.preview.example.com -> <服务器 IP>`；
+  2. 在前置反代（Caddy / Nginx / Traefik）挂载单级通配 TLS 证书（`*.preview.example.com`），并将 `Host` 原样反代至 `harness-cloud`（`proxy_set_header Host $host;`），同时放行 WebSocket 升级头（`Upgrade` / `Connection`）；
+  3. 通过环境变量 `HARNESS_CLOUD_PREVIEW_BASE_DOMAIN=preview.example.com` 或直接在 `/admin#config` 热配置 `previewBaseDomain`。
+- **无域名 / 纯 IP / 内网环境（默认开箱即用：同域路径回退）**：
+  - `HARNESS_CLOUD_PREVIEW_PATH_FALLBACK_ENABLED` 默认即为 `true`：未配置泛域名时无需任何额外 DNS 或证书，直接通过 `/u/<tenant>/p/<port>/`（DSH）或 `/u/<tenant>/p/pi/<port>/`（Pi）开箱访问应用端口；若生产已启用泛域名并希望强制仅允许独立子域，可在 `/admin#config` 热关闭此项。
+- **镜像更新提示**：升级到包含应用端口预览的版本后，请重建 DSH（`images/Containerfile`）与 Pi（`images/Containerfile.pi`）租户镜像，以启用容器内 `:3080` 端口探测与 HTTP/WS 代理能力。
+

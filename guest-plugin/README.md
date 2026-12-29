@@ -43,6 +43,8 @@ At activation, `apply()` reads `secretFile`, unlinks it when `unlinkSecretFile` 
 
 The plugin also registers `statusPath` on `ctx.webServer` with `auth: 'anonymous'` so the host orchestrator can poll loopback or container endpoints without browser cookies, while enforcing the same constant-time gateway secret check inside the handler (returning `401` on mismatch and `405` for methods other than `GET`/`HEAD`). `inspectCloudGuestStatus()` inspects `ctx.agents`, `ctx.jobs`, `ctx.terminalController` (across live agents and loaded sessions), and the earliest active task in `ctx.schedule` to report `{ ready: true, activeTasks, activity, nextScheduledAt }`.
 
+For **App Port Preview**, the plugin prepends a `webserver/authorize` listener and mounts three additional secret-authenticated routes on the same `:3080` channel: `GET /_dsh_cloud/ports` (reads `/proc/net/tcp{,6}` on Linux or `lsof` fallback, filtering `<1024` and reserved platform ports `3080, 30141, 8799, 49983`), `ANY /_dsh_cloud/port/<port>/*` (streaming loopback HTTP proxy with `Host`/`Origin` rewriting for Vite 6+ compatibility and `X-Harness-Preview-Error: upstream_refused` on `ECONNREFUSED`), and `UPGRADE /_dsh_cloud/port-ws` (bidirectional WebSocket tunnel using `x-dsh-cloud-preview-port` and `x-dsh-cloud-preview-path`).
+
 -----
 
 <a id="model-experience"></a>

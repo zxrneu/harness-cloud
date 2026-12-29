@@ -152,6 +152,7 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			"cube-api-url", "cube-proxy-url",
 			"cube-template-id", "max-running-instances", "cloud-root", "dev-repo-mount",
 			"idle-timeout", "allow-self-registration", "workspace-shell", "allow-user-logs",
+			"preview-base-domain", "preview-path-fallback", "preview-sharing",
 			"admin-username", "admin-password", "admin-token",
 			"trusted-proxies", "log-level", "oidc-audience", "llm-proxy-allow-all-paths",
 		}
@@ -159,8 +160,8 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 		fs.VisitAll(func(f *flag.Flag) {
 			seen[f.Name] = true
 		})
-		if len(seen) != 29 {
-			t.Fatalf("expected 29 registered CLI flags, got %d", len(seen))
+		if len(seen) != 32 {
+			t.Fatalf("expected 32 registered CLI flags, got %d", len(seen))
 		}
 		for _, name := range expectedNames {
 			if !seen[name] {
@@ -181,6 +182,9 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			cfg.AllowSelfRegistration != wantDefault.AllowSelfRegistration ||
 			cfg.WorkspaceShellEnabled != wantDefault.WorkspaceShellEnabled ||
 			cfg.AllowUserLogs != wantDefault.AllowUserLogs ||
+			cfg.PreviewBaseDomain != wantDefault.PreviewBaseDomain ||
+			cfg.PreviewPathFallbackEnabled != wantDefault.PreviewPathFallbackEnabled ||
+			cfg.PreviewSharingEnabled != wantDefault.PreviewSharingEnabled ||
 			cfg.AdminUsername != wantDefault.AdminUsername ||
 			cfg.LogLevel != wantDefault.LogLevel ||
 			cfg.OIDCAudience != wantDefault.OIDCAudience ||

@@ -280,7 +280,7 @@ func TestComposedWorkspaceShellBundle(t *testing.T) {
 	for _, want := range []string{
 		"(function () {",
 		"const module = { exports: {} };",
-		"initDshCloudShell(__common, __styles, __templateHTML);",
+		"initDshCloudShell(__common, __styles, __templateHTML, __filesUI);",
 		":host",
 		".pill-wrap",
 		"dialog.drawer",
@@ -305,24 +305,25 @@ func TestComposedWorkspaceShellBundle(t *testing.T) {
 		}
 	}
 
-	// Mutating any of the 4 inputs individually must bust the SHA-256 cache hash.
-	base, err := composeWorkspaceShell([]byte("module.exports = {};"), []byte(":host{}"), []byte("<div/>"), []byte("function initDshCloudShell(){}"))
+	// Mutating any of the 5 inputs individually must bust the SHA-256 cache hash.
+	base, err := composeWorkspaceShell([]byte("module.exports = {};"), []byte("module.exports = {};"), []byte(":host{}"), []byte("<div/>"), []byte("function initDshCloudShell(){}"))
 	if err != nil {
 		t.Fatalf("composeWorkspaceShell baseline: %v", err)
 	}
 	baseSum := sha256.Sum256(base)
 	variants := []struct {
-		name                             string
-		commonJS, cssRaw, htmlRaw, shell []byte
+		name                                        string
+		commonJS, filesUIJS, cssRaw, htmlRaw, shell []byte
 	}{
-		{"commonJS", []byte("module.exports = {a:1};"), []byte(":host{}"), []byte("<div/>"), []byte("function initDshCloudShell(){}")},
-		{"cssRaw", []byte("module.exports = {};"), []byte(":host{color:red}"), []byte("<div/>"), []byte("function initDshCloudShell(){}")},
-		{"htmlRaw", []byte("module.exports = {};"), []byte(":host{}"), []byte("<span></span>"), []byte("function initDshCloudShell(){}")},
-		{"shellJS", []byte("module.exports = {};"), []byte(":host{}"), []byte("<div/>"), []byte("function initDshCloudShell(){return 1;}")},
+		{"commonJS", []byte("module.exports = {a:1};"), []byte("module.exports = {};"), []byte(":host{}"), []byte("<div/>"), []byte("function initDshCloudShell(){}")},
+		{"filesUIJS", []byte("module.exports = {};"), []byte("module.exports = {b:2};"), []byte(":host{}"), []byte("<div/>"), []byte("function initDshCloudShell(){}")},
+		{"cssRaw", []byte("module.exports = {};"), []byte("module.exports = {};"), []byte(":host{color:red}"), []byte("<div/>"), []byte("function initDshCloudShell(){}")},
+		{"htmlRaw", []byte("module.exports = {};"), []byte("module.exports = {};"), []byte(":host{}"), []byte("<span></span>"), []byte("function initDshCloudShell(){}")},
+		{"shellJS", []byte("module.exports = {};"), []byte("module.exports = {};"), []byte(":host{}"), []byte("<div/>"), []byte("function initDshCloudShell(){return 1;}")},
 	}
 	seen := map[[32]byte]string{baseSum: "base"}
 	for _, tc := range variants {
-		out, err := composeWorkspaceShell(tc.commonJS, tc.cssRaw, tc.htmlRaw, tc.shell)
+		out, err := composeWorkspaceShell(tc.commonJS, tc.filesUIJS, tc.cssRaw, tc.htmlRaw, tc.shell)
 		if err != nil {
 			t.Fatalf("composeWorkspaceShell(%s): %v", tc.name, err)
 		}

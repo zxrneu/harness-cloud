@@ -38,8 +38,10 @@
 
         <div class="drawer-toolbar">
           <div class="tabs" role="tablist" aria-label="控制面板视图">
-            <button type="button" class="tab-btn" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview">概览与控制</button>
-            <button type="button" class="tab-btn" id="tab-logs" role="tab" aria-selected="false" aria-controls="panel-logs">日志与诊断</button>
+            <button type="button" class="tab-btn" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview">概览</button>
+            <button type="button" class="tab-btn" id="tab-ports" role="tab" aria-selected="false" aria-controls="panel-ports">端口</button>
+            <button type="button" class="tab-btn" id="tab-files" role="tab" aria-selected="false" aria-controls="panel-files">文件</button>
+            <button type="button" class="tab-btn" id="tab-logs" role="tab" aria-selected="false" aria-controls="panel-logs">日志</button>
           </div>
           <div class="theme-group" role="group" aria-label="主题切换">
             <button type="button" class="theme-btn" data-theme="light" aria-pressed="false">浅色</button>
@@ -111,6 +113,61 @@
             </section>
 
             <div class="shortcut-hint">快捷键 <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd> 可随时开关本面板</div>
+          </div>
+
+          <div id="panel-ports" role="tabpanel" aria-labelledby="tab-ports" hidden>
+            <section class="section">
+              <div class="section-head">
+                <h2 class="section-title">应用端口预览</h2>
+                <button type="button" class="btn btn-sm" id="btn-refresh-ports">重新扫描</button>
+              </div>
+              <div class="note" id="ports-mode-note" hidden></div>
+              <div class="manual-port-row">
+                <input type="number" class="port-input" id="manual-port-input" min="1024" max="65535" placeholder="手动输入端口号（如 3000 / 5173）">
+                <button type="button" class="btn btn-sm btn-primary" id="btn-open-manual-port">打开</button>
+                <button type="button" class="btn btn-sm" id="btn-share-manual-port" hidden>分享</button>
+              </div>
+              <div class="note danger" id="ports-err" hidden></div>
+              <div class="ports-list" id="ports-list">
+                <div class="note note-flush">切换到此标签页后自动扫描容器内监听端口…</div>
+              </div>
+            </section>
+
+            <section class="section" id="share-create-section" hidden>
+              <div class="section-head">
+                <h2 class="section-title" id="share-create-title">生成临时分享链接</h2>
+                <button type="button" class="btn btn-sm" id="btn-share-cancel">关闭</button>
+              </div>
+              <div class="share-form">
+                <div class="manual-port-row">
+                  <select class="select" id="share-ttl-select" aria-label="有效期">
+                    <option value="1h">1 小时</option>
+                    <option value="24h" selected>24 小时</option>
+                    <option value="7d">7 天</option>
+                  </select>
+                  <input type="text" class="port-input" id="share-label-input" maxlength="64" placeholder="备注名称（可选，如 演示链接）">
+                  <button type="button" class="btn btn-sm btn-primary" id="btn-share-submit">生成</button>
+                </div>
+                <div class="note warn" id="share-created-box" hidden>
+                  <div class="share-created-label">分享链接已生成（仅显示一次，请及时复制）：</div>
+                  <div class="manual-port-row share-created-row">
+                    <input type="text" class="port-input" id="share-created-url" readonly>
+                    <button type="button" class="btn btn-sm btn-primary" id="btn-share-copy">复制</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="section" id="shares-section" hidden>
+              <div class="section-head">
+                <h2 class="section-title">有效临时分享链接</h2>
+              </div>
+              <div class="shares-list" id="shares-list"></div>
+            </section>
+          </div>
+
+          <div id="panel-files" role="tabpanel" aria-labelledby="tab-files" hidden>
+            <div id="shell-files-mount"></div>
           </div>
 
           <div id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" hidden>

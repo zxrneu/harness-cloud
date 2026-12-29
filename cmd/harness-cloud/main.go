@@ -152,6 +152,7 @@ func run(progName string, args []string) error {
 	proxy := gateway.NewProxy(authenticator, manager, effective.IsPublicHTTPS(), effective.WakeHoldTimeout)
 	proxy.SetWorkspaceShellEnabled(effective.WorkspaceShellEnabled)
 	portalHandler := portal.NewHandler(authenticator, manager, effective.MaxImportArchiveBytes)
+	portalHandler.SetMaxWorkspaceUploadBytes(effective.MaxWorkspaceUploadBytes)
 	portalHandler.SetAllowUserLogs(effective.AllowUserLogs)
 	adminHandler := admin.NewHandler(authenticator, st, llmProxy, manager)
 	adminHandler.SetRuntimeConfig(runtimeCfg)
@@ -203,6 +204,9 @@ func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
 	fs.BoolVar(&cfg.AllowSelfRegistration, "allow-self-registration", cfg.AllowSelfRegistration, "Allow public user self-registration at /auth/register")
 	fs.BoolVar(&cfg.WorkspaceShellEnabled, "workspace-shell", cfg.WorkspaceShellEnabled, "Inject unobtrusive cloud workspace shell into workspace HTML pages")
 	fs.BoolVar(&cfg.AllowUserLogs, "allow-user-logs", cfg.AllowUserLogs, "Allow end users to inspect their own redacted instance logs")
+	fs.StringVar(&cfg.PreviewBaseDomain, "preview-base-domain", cfg.PreviewBaseDomain, "Optional wildcard DNS base domain for isolated app port preview subdomains (e.g. preview.example.com)")
+	fs.BoolVar(&cfg.PreviewPathFallbackEnabled, "preview-path-fallback", cfg.PreviewPathFallbackEnabled, "Allow same-origin /u/<tenant>/p/[pi/]<port>/ path-prefix preview fallback when no wildcard preview domain is configured")
+	fs.BoolVar(&cfg.PreviewSharingEnabled, "preview-sharing", cfg.PreviewSharingEnabled, "Allow tenants to mint revocable time-limited external preview share links")
 	fs.StringVar(&cfg.AdminUsername, "admin-username", cfg.AdminUsername, "Administrator username for /admin/login")
 	fs.StringVar(&cfg.AdminPassword, "admin-password", cfg.AdminPassword, "Administrator password for /admin/login")
 	fs.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "Optional bearer token for headless admin API automation")
@@ -329,6 +333,7 @@ func subscribeRuntimeConfig(
 		proxy.SetWakeHoldTimeout(newCfg.WakeHoldTimeout)
 		proxy.SetWorkspaceShellEnabled(newCfg.WorkspaceShellEnabled)
 		portalHandler.SetMaxImportBytes(newCfg.MaxImportArchiveBytes)
+		portalHandler.SetMaxWorkspaceUploadBytes(newCfg.MaxWorkspaceUploadBytes)
 		portalHandler.SetAllowUserLogs(newCfg.AllowUserLogs)
 		authenticator.UpdateDynamicAuth(newCfg.AllowSelfRegistration, newCfg.SessionTTL, newCfg.RememberSessionTTL, newCfg.OIDCIssuer, newCfg.OIDCJWKSURL)
 		authenticator.UpdateOIDCAudience(newCfg.OIDCAudience)
@@ -358,6 +363,7 @@ func buildPublicMux(
 	adminHandler.Register(mux)
 	portalHandler.Register(mux)
 	proxy.RegisterAssets(mux)
+	mux.HandleFunc("GET /preview/open", proxy.ServePreviewOpen)
 	mux.HandleFunc("/u/", proxy.ServeTenant)
 	mux.HandleFunc("GET /r/{tenant}/_status", proxy.ServeRoamGuestStatus)
 	mux.HandleFunc("/r/", proxy.ServeRoamCollaborateEntry)
@@ -365,6 +371,10 @@ func buildPublicMux(
 	mux.HandleFunc("GET /w/pi-web", proxy.ServeWorkspaceSwitch)
 	mux.HandleFunc("GET /w/pi-roam", proxy.ServeWorkspaceSwitch)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if match, ok := proxy.MatchPreviewSubdomain(r.Host); ok {
+			proxy.ServePreviewSubdomain(w, r, match)
+			return
+		}
 		if isReservedPlatformPath(r.URL.Path) {
 			mux.ServeHTTP(w, r)
 			return
@@ -381,6 +391,8 @@ func isReservedPlatformPath(p string) bool {
 		"/auth",
 		"/admin",
 		"/account",
+		"/files",
+		"/preview",
 		"/cloud-api",
 		"/cloud-assets",
 		"/u",

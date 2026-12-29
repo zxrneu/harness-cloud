@@ -25,7 +25,7 @@
 管理员可通过 `/admin` 的「动态配置中心」或 `/cloud-api/v1/admin/config*` REST 接口在运行期热更新控制面配置，无需重启 `harness-cloud`：
 
 - **覆盖模型与优先级**：启动期 CLI 参数与环境变量作为不可变基线，界面修改的覆盖项以 `0600` 权限原子写入 `<data-dir>/runtime-config.json`（仅记录被覆盖字段，重启自动保持），优先级为：`runtime-config.json` > CLI 参数 > 环境变量 > 内置默认值。
-- **33 项热更新配置与生效时机**：完整字段清单与生效分类（立即生效 / 下次启动或停机生效 / 新租户生效）见 [`configuration.zh.md`](configuration.zh.md#动态热更新配置33-项)。修改容器启动参数且存在运行中实例时，控制台会提示一键滚动刷新运行中实例。
+- **37 项热更新配置与生效时机**：完整字段清单与生效分类（立即生效 / 下次启动或停机生效 / 新租户生效）见 [`configuration.zh.md`](configuration.zh.md#动态热更新配置37-项)。包含应用预览泛域名（`previewBaseDomain`）、同域路径回退（`previewPathFallbackEnabled`）、临时预览分享（`previewSharingEnabled`）及工作区单文件上传上限（`maxWorkspaceUploadBytes`）。修改容器启动参数且存在运行中实例时，控制台会提示一键滚动刷新运行中实例。
 - **宿主机手工编辑与一键恢复**：可直接在宿主机编辑 `<data-dir>/runtime-config.json`，随后点击控制台「从磁盘重载」或调用 `POST /cloud-api/v1/admin/config/reload` 校验并热加载（坏 JSON 会被拒绝且不影响当前运行态）；也可通过界面或 `POST /cloud-api/v1/admin/config/reset` 单项或全部恢复为启动默认值。
 - **只读节点概览**：监听地址、公网地址、驱动类型、数据目录、Firecracker 路径与管理员凭据状态（仅展示是否已配置）在「节点与静态环境」模块中以只读方式展示。
 
@@ -39,11 +39,10 @@
 - **连通性测试与自动发现**：支持在界面测试单个提供商的 `<baseUrl>/models` 连通性与凭证，并支持一键拉取上游模型列表自动填充规格。
 - **即时生效与实例刷新**：新增、修改或删除提供商后会立即热重载宿主机 LLM 代理缓存。调用 `POST /cloud-api/v1/admin/llm/refresh-instances`（或在 `/admin` 点击「应用到运行中实例」）可重启运行中的租户实例以同步最新模型目录；传入 `?force=1` 可强制中断活跃任务。
 
-## 4. 租户自助工作台（`/account`）
+## 4. 租户自助工作台（`/account`、`/files` 与悬浮云控抽屉）
 
-终端用户登录工作区后，可通过 `/w/dsh`、`/w/pi-web`、`/w/pi-roam` 或工作区右上角悬浮胶囊一键切换引擎，并可在 `/account` 自助管理：
+终端用户登录工作区后，可通过 `/w/dsh`、`/w/pi-web`、`/w/pi-roam` 或工作区右上角悬浮胶囊（4 Tab：**概览 / 端口 / 文件 / 日志**）一键管理：
 
-- 查看当前实例运行状态、Token/磁盘配额、脱敏运行日志（受 `allowUserLogs` 热开关控制）
-- 手动启动、停止、重启个人实例
-- 一键导出 / 导入桌面端兼容的 `.dsh` 与 Pi `.pi` 归档备份
-- 管理个人资料、密码、活跃登录设备会话，以及按需开启 Pi Roam 邀请协作（需全局启用 `HARNESS_CLOUD_PI_ROAM_SHARING_ENABLED=true`）
+- **应用端口预览（悬浮抽屉「端口」Tab）**：自动扫描容器内监听的用户应用端口或手动输入端口号，一键打开独立子域预览（支持 HTTP/SSE/WebSocket/HMR）；管理员开启 `previewSharingEnabled` 后可生成 `1h`/`24h`/`7d` 可撤销临时分享链接。
+- **工作区文件传输（悬浮抽屉「文件」Tab & 独立宽屏页 `/files`）**：浏览 `/workspace` 目录、拖拽上传多文件/文件夹、打包下载 `.zip`、安全解压 `.zip`/`.tar.gz`、新建/重命名/删除；Podman/Local 下即使实例休眠也可免唤醒直接读写。
+- **个人自助台（`/account`）**：查看当前实例运行状态、Token/磁盘配额、脱敏运行日志（受 `allowUserLogs` 热开关控制）、手动启停/重启实例、一键导出/导入 `.dsh` 与 `.pi` 归档备份，以及管理个人资料、密码、活跃登录设备会话与 Pi Roam 邀请协作。

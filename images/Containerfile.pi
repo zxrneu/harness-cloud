@@ -141,7 +141,7 @@ RUN if [ "${INSTALL_PI_ROAM}" = "1" ]; then \
 COPY pi-guest-shim /opt/dsh-cloud/pi-guest-shim
 COPY images/pi-entrypoint.sh /usr/local/bin/pi-cloud-entrypoint
 
-RUN chmod 0755 /usr/local/bin/pi-cloud-entrypoint /opt/dsh-cloud/pi-guest-shim/server.mjs /opt/dsh-cloud/pi-guest-shim/merge-models.mjs /opt/dsh-cloud/pi-guest-shim/sync-roam-owner.mjs \
+RUN chmod 0755 /usr/local/bin/pi-cloud-entrypoint /opt/dsh-cloud/pi-guest-shim/server.mjs /opt/dsh-cloud/pi-guest-shim/port-proxy.mjs /opt/dsh-cloud/pi-guest-shim/merge-models.mjs /opt/dsh-cloud/pi-guest-shim/sync-roam-owner.mjs \
     && printf 'if [ -r /run/dsh-cloud/llm-env ]; then . /run/dsh-cloud/llm-env; fi\n' > /etc/profile.d/dsh-cloud-llm.sh \
     && chmod 0644 /etc/profile.d/dsh-cloud-llm.sh
 

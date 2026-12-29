@@ -21,66 +21,70 @@ const DefaultLLMProxyContainerHost = "host.containers.internal"
 
 // Config holds validated runtime configuration for one harness-cloud node.
 type Config struct {
-	ListenAddr             string
-	LLMProxyListenAddr     string
-	LLMProxyContainerHost  string
-	LLMProxyAllowAllPaths  bool
-	PublicBaseURL          string
-	TrustedProxies         []string // optional CIDR/IP list of trusted reverse proxies for ClientIP resolution
-	LogLevel               string   // "debug", "info", "warn", or "error"
-	DataDir                string
-	NodeID                 string
-	Driver                 string // "podman", "firecracker", "local", or "cubesandbox"
-	PodmanBinary           string
-	ContainerImage         string
-	PiEnabled              bool
-	PiRoamSharingEnabled   bool
-	PiContainerImage       string
-	DefaultWorkspace       string // "dsh", "pi-web", or "pi-roam"
-	HostDataDir            string // optional host path mapped to DataDir when harness-cloud runs inside a container
-	ContainerNetwork       string // optional shared container network for sibling containers (skips loopback -p)
-	CloudRoot              string // standalone harness-cloud root containing images/ and guest-plugin/
-	DevRepoMount           string // optional read-only host deepseek-harness repo root for fast local dev
-	AuthSigningSecret      string
-	AdminUsername          string
-	AdminPassword          string
-	AdminToken             string
-	OIDCIssuer             string
-	OIDCJWKSURL            string
-	OIDCAudience           string
-	AllowSelfRegistration  bool
-	WorkspaceShellEnabled  bool
-	AllowUserLogs          bool
-	SessionTTL             time.Duration
-	RememberSessionTTL     time.Duration
-	UpstreamLLMBaseURL     string
-	MasterDeepSeekAPIKey   string
-	OutboundHTTPProxy      string
-	IdleTimeout            time.Duration
-	IdleCheckInterval      time.Duration
-	ScheduleWakeLead       time.Duration
-	ScheduleMinAwake       time.Duration
-	BootTimeout            time.Duration
-	WakeHoldTimeout        time.Duration
-	StopGracePeriod        time.Duration
-	DefaultCPUMilli        int
-	DefaultMemoryBytes     int64
-	NodeMaxOldSpacePercent int
-	DefaultDiskQuotaBytes  int64
-	DefaultLLMTokenQuota   int64
-	MaxRunningInstances    int
-	MaxImportArchiveBytes  int64
-	FirecrackerKernelPath  string
-	FirecrackerRootfsPath  string
-	FirecrackerJailerPath  string
-	FirecrackerEnableSnap  bool
-	CubeSandboxAPIURL      string
-	CubeSandboxProxyURL    string
-	CubeSandboxAPIKey      string
-	CubeSandboxTemplateID  string
-	CubeSandboxDomain      string
-	CubeSandboxCACertPath  string
-	CubeSandboxTimeout     time.Duration
+	ListenAddr                 string
+	LLMProxyListenAddr         string
+	LLMProxyContainerHost      string
+	LLMProxyAllowAllPaths      bool
+	PublicBaseURL              string
+	TrustedProxies             []string // optional CIDR/IP list of trusted reverse proxies for ClientIP resolution
+	LogLevel                   string   // "debug", "info", "warn", or "error"
+	DataDir                    string
+	NodeID                     string
+	Driver                     string // "podman", "firecracker", "local", or "cubesandbox"
+	PodmanBinary               string
+	ContainerImage             string
+	PiEnabled                  bool
+	PiRoamSharingEnabled       bool
+	PiContainerImage           string
+	DefaultWorkspace           string // "dsh", "pi-web", or "pi-roam"
+	HostDataDir                string // optional host path mapped to DataDir when harness-cloud runs inside a container
+	ContainerNetwork           string // optional shared container network for sibling containers (skips loopback -p)
+	CloudRoot                  string // standalone harness-cloud root containing images/ and guest-plugin/
+	DevRepoMount               string // optional read-only host deepseek-harness repo root for fast local dev
+	AuthSigningSecret          string
+	AdminUsername              string
+	AdminPassword              string
+	AdminToken                 string
+	OIDCIssuer                 string
+	OIDCJWKSURL                string
+	OIDCAudience               string
+	AllowSelfRegistration      bool
+	WorkspaceShellEnabled      bool
+	AllowUserLogs              bool
+	PreviewBaseDomain          string // optional wildcard preview base domain (e.g. preview.example.com)
+	PreviewPathFallbackEnabled bool   // same-origin /u/<tenant>/p/[pi/]<port>/ fallback when no wildcard domain is configured (default true)
+	PreviewSharingEnabled      bool   // allow tenants to mint time-limited preview share links (default false)
+	MaxWorkspaceUploadBytes    int64  // per-file upload size cap for /cloud-api/v1/me/files/upload (default 256 MiB)
+	SessionTTL                 time.Duration
+	RememberSessionTTL         time.Duration
+	UpstreamLLMBaseURL         string
+	MasterDeepSeekAPIKey       string
+	OutboundHTTPProxy          string
+	IdleTimeout                time.Duration
+	IdleCheckInterval          time.Duration
+	ScheduleWakeLead           time.Duration
+	ScheduleMinAwake           time.Duration
+	BootTimeout                time.Duration
+	WakeHoldTimeout            time.Duration
+	StopGracePeriod            time.Duration
+	DefaultCPUMilli            int
+	DefaultMemoryBytes         int64
+	NodeMaxOldSpacePercent     int
+	DefaultDiskQuotaBytes      int64
+	DefaultLLMTokenQuota       int64
+	MaxRunningInstances        int
+	MaxImportArchiveBytes      int64
+	FirecrackerKernelPath      string
+	FirecrackerRootfsPath      string
+	FirecrackerJailerPath      string
+	FirecrackerEnableSnap      bool
+	CubeSandboxAPIURL          string
+	CubeSandboxProxyURL        string
+	CubeSandboxAPIKey          string
+	CubeSandboxTemplateID      string
+	CubeSandboxDomain          string
+	CubeSandboxCACertPath      string
+	CubeSandboxTimeout         time.Duration
 
 	// envParseErrors collects any malformed HARNESS_CLOUD_* / DSH_CLOUD_* environment variables
 	// seen during Default() so Validate() fails fast instead of silently falling back.
@@ -97,67 +101,71 @@ func Default() Config {
 		}
 	}
 	return Config{
-		ListenAddr:             cloudEnvOr("LISTEN", "127.0.0.1:8090"),
-		LLMProxyListenAddr:     cloudEnvOr("LLM_PROXY_LISTEN", "127.0.0.1:18091"),
-		LLMProxyContainerHost:  cloudEnvOr("LLM_PROXY_CONTAINER_HOST", DefaultLLMProxyContainerHost),
-		LLMProxyAllowAllPaths:  cloudEnvBool("LLM_PROXY_ALLOW_ALL_PATHS", false, recordErr),
-		PublicBaseURL:          cloudEnvOr("PUBLIC_URL", "http://127.0.0.1:8090"),
-		TrustedProxies:         parseCSVEnv(cloudEnv("TRUSTED_PROXIES")),
-		LogLevel:               cloudEnvOr("LOG_LEVEL", "info"),
-		DataDir:                cloudEnvOr("DATA_DIR", defaultDataDir),
-		NodeID:                 cloudEnvOr("NODE_ID", "node-local-1"),
-		Driver:                 cloudEnvOr("DRIVER", "podman"),
-		PodmanBinary:           cloudEnvOr("PODMAN_BIN", "podman"),
-		ContainerImage:         cloudEnvOr("IMAGE", "localhost/harness-cloud-dsh:latest"),
-		PiEnabled:              cloudEnvBool("PI_ENABLED", true, recordErr),
-		PiRoamSharingEnabled:   cloudEnvBool("PI_ROAM_SHARING_ENABLED", false, recordErr),
-		PiContainerImage:       cloudEnvOr("PI_IMAGE", "localhost/harness-cloud-pi:latest"),
-		DefaultWorkspace:       cloudEnvOr("DEFAULT_WORKSPACE", "dsh"),
-		HostDataDir:            strings.TrimSpace(cloudEnv("HOST_DATA_DIR")),
-		ContainerNetwork:       strings.TrimSpace(cloudEnv("CONTAINER_NETWORK")),
-		CloudRoot:              cloudEnv("ROOT"),
-		DevRepoMount:           cloudEnv("DEV_REPO_MOUNT"),
-		AuthSigningSecret:      cloudEnv("AUTH_SECRET"),
-		AdminUsername:          cloudEnvOr("ADMIN_USERNAME", "admin"),
-		AdminPassword:          strings.TrimSpace(cloudEnv("ADMIN_PASSWORD")),
-		AdminToken:             strings.TrimSpace(cloudEnv("ADMIN_TOKEN")),
-		OIDCIssuer:             cloudEnv("OIDC_ISSUER"),
-		OIDCJWKSURL:            cloudEnv("OIDC_JWKS_URL"),
-		OIDCAudience:           strings.TrimSpace(cloudEnv("OIDC_AUDIENCE")),
-		AllowSelfRegistration:  cloudEnvBool("ALLOW_SELF_REGISTRATION", true, recordErr),
-		WorkspaceShellEnabled:  cloudEnvBool("WORKSPACE_SHELL_ENABLED", true, recordErr),
-		AllowUserLogs:          cloudEnvBool("ALLOW_USER_LOGS", true, recordErr),
-		SessionTTL:             cloudEnvDuration("SESSION_TTL", 24*time.Hour, recordErr),
-		RememberSessionTTL:     cloudEnvDuration("REMEMBER_SESSION_TTL", 168*time.Hour, recordErr),
-		UpstreamLLMBaseURL:     cloudEnvOr("UPSTREAM_LLM_URL", "https://api.deepseek.com"),
-		MasterDeepSeekAPIKey:   os.Getenv("DEEPSEEK_API_KEY"),
-		OutboundHTTPProxy:      cloudEnv("OUTBOUND_HTTP_PROXY"),
-		IdleTimeout:            cloudEnvDuration("IDLE_TIMEOUT", 10*time.Minute, recordErr),
-		IdleCheckInterval:      cloudEnvDuration("IDLE_CHECK_INTERVAL", 15*time.Second, recordErr),
-		ScheduleWakeLead:       cloudEnvDuration("SCHEDULE_WAKE_LEAD", 15*time.Second, recordErr),
-		ScheduleMinAwake:       cloudEnvDuration("SCHEDULE_MIN_AWAKE", 2*time.Minute, recordErr),
-		BootTimeout:            cloudEnvDuration("BOOT_TIMEOUT", 45*time.Second, recordErr),
-		WakeHoldTimeout:        cloudEnvDuration("WAKE_HOLD_TIMEOUT", 25*time.Second, recordErr),
-		StopGracePeriod:        cloudEnvDuration("STOP_GRACE", 10*time.Second, recordErr),
-		DefaultCPUMilli:        cloudEnvInt("CPU_MILLI", 2000, recordErr),
-		DefaultMemoryBytes:     cloudEnvInt64("MEMORY_BYTES", 2*1024*1024*1024, recordErr),
-		NodeMaxOldSpacePercent: cloudEnvInt("NODE_MAX_OLD_SPACE_PERCENT", 50, recordErr),
-		DefaultDiskQuotaBytes:  cloudEnvInt64("DISK_QUOTA_BYTES", 20*1024*1024*1024, recordErr),
-		DefaultLLMTokenQuota:   cloudEnvInt64("LLM_TOKEN_QUOTA", 0, recordErr), // 0 = unlimited unless configured
-		MaxRunningInstances:    cloudEnvInt("MAX_RUNNING_INSTANCES", 0, recordErr),
-		MaxImportArchiveBytes:  cloudEnvInt64("MAX_IMPORT_BYTES", 512*1024*1024, recordErr),
-		FirecrackerKernelPath:  cloudEnv("FC_KERNEL"),
-		FirecrackerRootfsPath:  cloudEnv("FC_ROOTFS"),
-		FirecrackerJailerPath:  cloudEnv("FC_JAILER"),
-		FirecrackerEnableSnap:  cloudEnvBool("FC_SNAPSHOT", false, recordErr),
-		CubeSandboxAPIURL:      strings.TrimSpace(cloudEnv("CUBE_API_URL")),
-		CubeSandboxProxyURL:    strings.TrimSpace(cloudEnv("CUBE_PROXY_URL")),
-		CubeSandboxAPIKey:      cloudEnvOr("CUBE_API_KEY", "e2b_000000"),
-		CubeSandboxTemplateID:  strings.TrimSpace(cloudEnv("CUBE_TEMPLATE_ID")),
-		CubeSandboxDomain:      cloudEnvOr("CUBE_DOMAIN", "cube.app"),
-		CubeSandboxCACertPath:  strings.TrimSpace(cloudEnv("CUBE_CA_CERT")),
-		CubeSandboxTimeout:     cloudEnvDuration("CUBE_TIMEOUT", 30*time.Minute, recordErr),
-		envParseErrors:         parseErrs,
+		ListenAddr:                 cloudEnvOr("LISTEN", "127.0.0.1:8090"),
+		LLMProxyListenAddr:         cloudEnvOr("LLM_PROXY_LISTEN", "127.0.0.1:18091"),
+		LLMProxyContainerHost:      cloudEnvOr("LLM_PROXY_CONTAINER_HOST", DefaultLLMProxyContainerHost),
+		LLMProxyAllowAllPaths:      cloudEnvBool("LLM_PROXY_ALLOW_ALL_PATHS", false, recordErr),
+		PublicBaseURL:              cloudEnvOr("PUBLIC_URL", "http://127.0.0.1:8090"),
+		TrustedProxies:             parseCSVEnv(cloudEnv("TRUSTED_PROXIES")),
+		LogLevel:                   cloudEnvOr("LOG_LEVEL", "info"),
+		DataDir:                    cloudEnvOr("DATA_DIR", defaultDataDir),
+		NodeID:                     cloudEnvOr("NODE_ID", "node-local-1"),
+		Driver:                     cloudEnvOr("DRIVER", "podman"),
+		PodmanBinary:               cloudEnvOr("PODMAN_BIN", "podman"),
+		ContainerImage:             cloudEnvOr("IMAGE", "localhost/harness-cloud-dsh:latest"),
+		PiEnabled:                  cloudEnvBool("PI_ENABLED", true, recordErr),
+		PiRoamSharingEnabled:       cloudEnvBool("PI_ROAM_SHARING_ENABLED", false, recordErr),
+		PiContainerImage:           cloudEnvOr("PI_IMAGE", "localhost/harness-cloud-pi:latest"),
+		DefaultWorkspace:           cloudEnvOr("DEFAULT_WORKSPACE", "dsh"),
+		HostDataDir:                strings.TrimSpace(cloudEnv("HOST_DATA_DIR")),
+		ContainerNetwork:           strings.TrimSpace(cloudEnv("CONTAINER_NETWORK")),
+		CloudRoot:                  cloudEnv("ROOT"),
+		DevRepoMount:               cloudEnv("DEV_REPO_MOUNT"),
+		AuthSigningSecret:          cloudEnv("AUTH_SECRET"),
+		AdminUsername:              cloudEnvOr("ADMIN_USERNAME", "admin"),
+		AdminPassword:              strings.TrimSpace(cloudEnv("ADMIN_PASSWORD")),
+		AdminToken:                 strings.TrimSpace(cloudEnv("ADMIN_TOKEN")),
+		OIDCIssuer:                 cloudEnv("OIDC_ISSUER"),
+		OIDCJWKSURL:                cloudEnv("OIDC_JWKS_URL"),
+		OIDCAudience:               strings.TrimSpace(cloudEnv("OIDC_AUDIENCE")),
+		AllowSelfRegistration:      cloudEnvBool("ALLOW_SELF_REGISTRATION", true, recordErr),
+		WorkspaceShellEnabled:      cloudEnvBool("WORKSPACE_SHELL_ENABLED", true, recordErr),
+		AllowUserLogs:              cloudEnvBool("ALLOW_USER_LOGS", true, recordErr),
+		PreviewBaseDomain:          strings.TrimSpace(cloudEnv("PREVIEW_BASE_DOMAIN")),
+		PreviewPathFallbackEnabled: cloudEnvBool("PREVIEW_PATH_FALLBACK_ENABLED", true, recordErr),
+		PreviewSharingEnabled:      cloudEnvBool("PREVIEW_SHARING_ENABLED", false, recordErr),
+		MaxWorkspaceUploadBytes:    cloudEnvInt64("MAX_WORKSPACE_UPLOAD_BYTES", 256*1024*1024, recordErr),
+		SessionTTL:                 cloudEnvDuration("SESSION_TTL", 24*time.Hour, recordErr),
+		RememberSessionTTL:         cloudEnvDuration("REMEMBER_SESSION_TTL", 168*time.Hour, recordErr),
+		UpstreamLLMBaseURL:         cloudEnvOr("UPSTREAM_LLM_URL", "https://api.deepseek.com"),
+		MasterDeepSeekAPIKey:       os.Getenv("DEEPSEEK_API_KEY"),
+		OutboundHTTPProxy:          cloudEnv("OUTBOUND_HTTP_PROXY"),
+		IdleTimeout:                cloudEnvDuration("IDLE_TIMEOUT", 10*time.Minute, recordErr),
+		IdleCheckInterval:          cloudEnvDuration("IDLE_CHECK_INTERVAL", 15*time.Second, recordErr),
+		ScheduleWakeLead:           cloudEnvDuration("SCHEDULE_WAKE_LEAD", 15*time.Second, recordErr),
+		ScheduleMinAwake:           cloudEnvDuration("SCHEDULE_MIN_AWAKE", 2*time.Minute, recordErr),
+		BootTimeout:                cloudEnvDuration("BOOT_TIMEOUT", 45*time.Second, recordErr),
+		WakeHoldTimeout:            cloudEnvDuration("WAKE_HOLD_TIMEOUT", 25*time.Second, recordErr),
+		StopGracePeriod:            cloudEnvDuration("STOP_GRACE", 10*time.Second, recordErr),
+		DefaultCPUMilli:            cloudEnvInt("CPU_MILLI", 2000, recordErr),
+		DefaultMemoryBytes:         cloudEnvInt64("MEMORY_BYTES", 2*1024*1024*1024, recordErr),
+		NodeMaxOldSpacePercent:     cloudEnvInt("NODE_MAX_OLD_SPACE_PERCENT", 50, recordErr),
+		DefaultDiskQuotaBytes:      cloudEnvInt64("DISK_QUOTA_BYTES", 20*1024*1024*1024, recordErr),
+		DefaultLLMTokenQuota:       cloudEnvInt64("LLM_TOKEN_QUOTA", 0, recordErr), // 0 = unlimited unless configured
+		MaxRunningInstances:        cloudEnvInt("MAX_RUNNING_INSTANCES", 0, recordErr),
+		MaxImportArchiveBytes:      cloudEnvInt64("MAX_IMPORT_BYTES", 512*1024*1024, recordErr),
+		FirecrackerKernelPath:      cloudEnv("FC_KERNEL"),
+		FirecrackerRootfsPath:      cloudEnv("FC_ROOTFS"),
+		FirecrackerJailerPath:      cloudEnv("FC_JAILER"),
+		FirecrackerEnableSnap:      cloudEnvBool("FC_SNAPSHOT", false, recordErr),
+		CubeSandboxAPIURL:          strings.TrimSpace(cloudEnv("CUBE_API_URL")),
+		CubeSandboxProxyURL:        strings.TrimSpace(cloudEnv("CUBE_PROXY_URL")),
+		CubeSandboxAPIKey:          cloudEnvOr("CUBE_API_KEY", "e2b_000000"),
+		CubeSandboxTemplateID:      strings.TrimSpace(cloudEnv("CUBE_TEMPLATE_ID")),
+		CubeSandboxDomain:          cloudEnvOr("CUBE_DOMAIN", "cube.app"),
+		CubeSandboxCACertPath:      strings.TrimSpace(cloudEnv("CUBE_CA_CERT")),
+		CubeSandboxTimeout:         cloudEnvDuration("CUBE_TIMEOUT", 30*time.Minute, recordErr),
+		envParseErrors:             parseErrs,
 	}
 }
 
@@ -392,10 +400,59 @@ func (c *Config) Validate() error {
 	if c.MaxImportArchiveBytes != 0 && c.MaxImportArchiveBytes < 1*1024*1024 {
 		return errors.New("config: MaxImportArchiveBytes must be at least 1 MiB")
 	}
+	if c.MaxWorkspaceUploadBytes == 0 {
+		c.MaxWorkspaceUploadBytes = 256 * 1024 * 1024
+	}
+	if c.MaxWorkspaceUploadBytes < 1*1024*1024 || c.MaxWorkspaceUploadBytes > 2*1024*1024*1024 {
+		return errors.New("config: MaxWorkspaceUploadBytes must be between 1 MiB and 2 GiB")
+	}
+	normPreviewDomain, err := NormalizePreviewBaseDomain(c.PreviewBaseDomain)
+	if err != nil {
+		return fmt.Errorf("config: invalid PreviewBaseDomain %q: %w", c.PreviewBaseDomain, err)
+	}
+	c.PreviewBaseDomain = normPreviewDomain
 	if c.NodeMaxOldSpacePercent != 0 && (c.NodeMaxOldSpacePercent < 10 || c.NodeMaxOldSpacePercent > 90) {
 		return errors.New("config: NodeMaxOldSpacePercent must be 0 (auto) or between 10 and 90")
 	}
 	return nil
+}
+
+// NormalizePreviewBaseDomain validates and normalizes an optional DNS suffix used for wildcard
+// preview subdomains (e.g. "preview.example.com" or "localhost"). Empty input returns "", nil.
+func NormalizePreviewBaseDomain(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimSuffix(s, ".")
+	if s == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(s, " \t\r\n/:*?@") || strings.HasPrefix(s, ".") {
+		return "", errors.New("must be a bare DNS domain without scheme, port, path, or wildcard")
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return "", errors.New("IP addresses cannot be used as a wildcard preview domain")
+	}
+	if len(s) > 200 {
+		return "", errors.New("domain is too long")
+	}
+	labels := strings.Split(s, ".")
+	if len(labels) == 1 && labels[0] != "localhost" {
+		return "", errors.New("must contain at least two DNS labels (or be \"localhost\")")
+	}
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return "", fmt.Errorf("invalid DNS label %q", lbl)
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return "", fmt.Errorf("invalid DNS label %q", lbl)
+		}
+		for i := 0; i < len(lbl); i++ {
+			ch := lbl[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+				return "", fmt.Errorf("invalid character %q in DNS label %q", ch, lbl)
+			}
+		}
+	}
+	return s, nil
 }
 
 // ParseTrustedProxyPrefix parses a single IP address (converted to /32 or /128) or CIDR prefix.

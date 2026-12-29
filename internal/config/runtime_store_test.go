@@ -689,18 +689,75 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 				}
 			},
 		},
+		{
+			key:          "previewBaseDomain",
+			validJSON:    `"preview.example.com"`,
+			altValidJSON: `""`,
+			badTypeJSONs: []string{`123`, `true`},
+			wantTypeErr:  "previewBaseDomain must be a string",
+			invalidCases: []invalidCase{
+				{raw: `"https://preview.example.com"`, wantErr: "previewBaseDomain: must be a bare DNS domain without scheme, port, path, or wildcard"},
+				{raw: `"*.preview.example.com"`, wantErr: "previewBaseDomain: must be a bare DNS domain without scheme, port, path, or wildcard"},
+				{raw: `"127.0.0.1"`, wantErr: "previewBaseDomain: IP addresses cannot be used as a wildcard preview domain"},
+			},
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.PreviewBaseDomain != "preview.example.com" {
+					t.Fatalf("PreviewBaseDomain = %q, want preview.example.com", m.PreviewBaseDomain)
+				}
+			},
+		},
+		{
+			key:          "previewPathFallbackEnabled",
+			validJSON:    `false`,
+			altValidJSON: `true`,
+			badTypeJSONs: []string{`"true"`, `1`},
+			wantTypeErr:  "previewPathFallbackEnabled must be a boolean",
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.PreviewPathFallbackEnabled {
+					t.Fatalf("PreviewPathFallbackEnabled = true, want false")
+				}
+			},
+		},
+		{
+			key:          "previewSharingEnabled",
+			validJSON:    `true`,
+			altValidJSON: `false`,
+			badTypeJSONs: []string{`"true"`, `1`},
+			wantTypeErr:  "previewSharingEnabled must be a boolean",
+			verifyMerged: func(t *testing.T, m Config) {
+				if !m.PreviewSharingEnabled {
+					t.Fatalf("PreviewSharingEnabled = false, want true")
+				}
+			},
+		},
+		{
+			key:          "maxWorkspaceUploadBytes",
+			validJSON:    `134217728`,
+			altValidJSON: `536870912`,
+			badTypeJSONs: []string{`"256"`, `true`},
+			wantTypeErr:  "maxWorkspaceUploadBytes must be an integer",
+			invalidCases: []invalidCase{
+				{raw: `1024`, wantErr: "maxWorkspaceUploadBytes must be between 1 MiB and 2 GiB"},
+				{raw: `4294967296`, wantErr: "maxWorkspaceUploadBytes must be between 1 MiB and 2 GiB"},
+			},
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.MaxWorkspaceUploadBytes != 134217728 {
+					t.Fatalf("MaxWorkspaceUploadBytes = %d, want 134217728", m.MaxWorkspaceUploadBytes)
+				}
+			},
+		},
 	}
 
 	// 1. Field-count & metadata sync guard.
-	if got := reflect.TypeOf(DynamicOverrides{}).NumField(); got != 33 {
-		t.Fatalf("DynamicOverrides field count = %d, want 33", got)
+	if got := reflect.TypeOf(DynamicOverrides{}).NumField(); got != 37 {
+		t.Fatalf("DynamicOverrides field count = %d, want 37", got)
 	}
-	if len(specs) != 33 {
-		t.Fatalf("contract spec count = %d, want 33", len(specs))
+	if len(specs) != 37 {
+		t.Fatalf("contract spec count = %d, want 37", len(specs))
 	}
 	emptyMap := (DynamicOverrides{}).OverriddenMap()
-	if len(emptyMap) != 33 {
-		t.Fatalf("OverriddenMap() length = %d, want 33", len(emptyMap))
+	if len(emptyMap) != 37 {
+		t.Fatalf("OverriddenMap() length = %d, want 37", len(emptyMap))
 	}
 	seenKeys := make(map[string]bool, len(specs))
 	for _, sp := range specs {
@@ -856,8 +913,8 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 				t.Fatalf("set %q: %v", sp.key, err)
 			}
 		}
-		if all.Count() != 33 {
-			t.Fatalf("Count() = %d, want 33", all.Count())
+		if all.Count() != 37 {
+			t.Fatalf("Count() = %d, want 37", all.Count())
 		}
 		for k, v := range all.OverriddenMap() {
 			if !v {
@@ -893,8 +950,8 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 			t.Fatalf("reopen NewRuntimeStore: %v", err)
 		}
 		snap := reopened.Snapshot()
-		if snap.Overrides.Count() != 33 {
-			t.Fatalf("reopened Count() = %d, want 33", snap.Overrides.Count())
+		if snap.Overrides.Count() != 37 {
+			t.Fatalf("reopened Count() = %d, want 37", snap.Overrides.Count())
 		}
 		for _, sp := range specs {
 			sp.verifyMerged(t, snap.Effective)

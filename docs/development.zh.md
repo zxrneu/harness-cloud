@@ -9,25 +9,28 @@
 - **统一鉴权与上游私有凭证直通**：网关校验 HS256 网关会话 Cookie 或 RS256 OIDC JWT（经 JWKS 验签），跨租户访问直接返回 `403`，清洗外部伪造的 `x-dsh-cloud-*` 头后注入每次启动随机生成的 256-bit 私有密钥，分别由 DSH [`@deepseek-ai/dsh-cloud-guest`](../guest-plugin/README.zh.md) 与 Pi [`pi-guest-shim`](../pi-guest-shim/server.mjs) 做常量时间校验。
 - **宿主侧 LLM 出口代理与统一模型管理**：按 `(tenant, agentType)` 签发每启动周期的 `dsh_vt_*` 虚拟 Token。支持单上游回退（`DEEPSEEK_API_KEY` + `HARNESS_CLOUD_UPSTREAM_LLM_URL`）及 `/admin` 统一配置的多厂商模型目录（自动分别渲染 DSH `cloud-llm.patch.yml` 与 Pi `models.json`，使用 `$DEEPSEEK_API_KEY` 环境变量插值且保留用户 BYOK 配置）。
 - **空闲 Scale-to-Zero 与定时唤醒**：仅在网关无流量且 `/_dsh_cloud/status` 确认 `activeTasks: false` 时优雅停机，持久化 `nextScheduledAt` 至 SQLite，并在任务到期前自动拉起休眠实例。
+- **应用端口预览与安全路由**：DSH `guest-plugin` 与 Pi `pi-guest-shim` 在 `:3080` 通道内置受 `x-dsh-cloud-gateway-secret` 保护的 `/_dsh_cloud/ports`、HTTP `/_dsh_cloud/port/<port>/*` 与 WebSocket `/_dsh_cloud/port-ws` 代理。网关顶层按 `Host` 拦截单级子域 `p<port>-<agent>-<preview_slug>.<base>`（本地 `localhost` 自动启用 `*.localhost`），通过 `/preview/open` 30s 一次性票据签发 Host-only `dsh_preview_session` Cookie 并强制剥离上游 `Set-Cookie` 的 `Domain` 属性防跨租户 Cookie Tossing；访客分享链接（`preview_shares` 表）永不唤醒休眠实例。
+- **休眠免唤醒工作区文件层（`WorkspaceFS`）**：`internal/runtime/workspace_fs.go` 基于 Go `os.OpenRoot` 实现内核级路径与符号链接沙箱隔离，Podman 与 Local 通过 `WorkspaceRootResolver` 直接读写宿主机 `workspaces/` 目录（无需唤醒容器），提供流式上传、冲突处理、实时磁盘配额扣减、流式 `.zip` 打包与安全解压。
 - **数据备份与迁移**：支持 `$DSH_HOME`（`/cloud-api/v1/me/dsh-home/export|import`）与 Pi `.pi` 目录（`/cloud-api/v1/me/pi-home/export|import`）静默导出/安全导入。
 
 ## 仓库目录结构
 
 ```text
 .
-├── cmd/harness-cloud/      # CLI 入口与 HTTP 服务装配
+├── cmd/harness-cloud/      # CLI 入口、顶层预览子域分发与 HTTP 服务装配
 ├── internal/
 │   ├── admin/              # /admin 管理控制台（TypeScript 源码 frontend/src/ -> go:embed assets/）与 instances*/config*/llm/* 接口
-│   ├── auth/               # HS256 会话 Cookie、RS256 OIDC JWKS、默认工作区偏好与独立管理员鉴权
-│   ├── config/             # CLI 参数、HARNESS_CLOUD_*（兼容 DSH_CLOUD_*）环境变量与 runtime-config.json 动态覆盖
-│   ├── gateway/            # /u/<tenant>/、/w/{workspace}、根路径 Pi 路由、WebSocket 隧道、悬浮壳层与唤醒页
+│   ├── auth/               # HS256 会话 Cookie、RS256 OIDC JWKS、域分离作用域签名、默认工作区偏好与独立管理员鉴权
+│   ├── config/             # CLI 参数、HARNESS_CLOUD_*（兼容 DSH_CLOUD_*）环境变量与 37 项 runtime-config.json 动态覆盖
+│   ├── gateway/            # /u/<tenant>/、/w/{workspace}、预览子域/路径回退路由、WebSocket 隧道、4-Tab 悬浮壳层与唤醒页
 │   ├── llmproxy/           # 宿主侧多引擎虚拟 Token LLM 出口代理与租户共享 Token 计量
-│   ├── orchestrator/       # 多引擎实例生命周期、单飞冷启动、空闲回收、定时唤醒、DSH/Pi LLM 配置渲染
-│   ├── portal/             # /account 个人工作台、/cloud-api/v1/me/* 生命周期与 .dsh / .pi 备份恢复
-│   ├── runtime/            # RuntimeDriver / MultiAgentDriver 抽象：podman、firecracker、cubesandbox、local
-│   └── store/              # SQLite WAL 持久化（tenants、复合主键 instances、users、llm_providers）
-├── guest-plugin/           # @deepseek-ai/dsh-cloud-guest Cordis 插件（鉴权 + /_dsh_cloud/status）
-├── pi-guest-shim/          # Pi Agent 容器内轻量网关层（:3080 鉴权、懒启动 pi-web/pi-roam、Roam SSO、models.json 合并）
+│   ├── orchestrator/       # 多引擎实例生命周期、单飞冷启动、空闲回收、定时唤醒、端口探测/分享、WorkspaceFS 桥接
+│   ├── portal/             # /account、独立宽屏 /files、/cloud-api/v1/me/{ports,preview-shares,files,dsh-home,pi-home}*
+│   ├── runtime/            # RuntimeDriver / MultiAgentDriver / WorkspaceRootResolver / LocalWorkspaceFS（podman、firecracker、cubesandbox、local）
+│   ├── store/              # SQLite WAL 持久化（Schema v5：tenants.preview_slug、instances、users、preview_shares、llm_providers）
+│   └── webassets/          # 共享零依赖 UMD 前端组件（cloud-common.js、workspace-files-ui.js）
+├── guest-plugin/           # @deepseek-ai/dsh-cloud-guest Cordis 插件（鉴权 + /_dsh_cloud/status + 端口探测/HTTP/WS 代理）
+├── pi-guest-shim/          # Pi Agent 容器内轻量网关层（:3080 鉴权、懒启动 pi-web/pi-roam、Roam SSO、端口探测/代理、models.json 合并）
 ├── dsh-browser-bridge/     # Chrome 扩展 + DSH Cordis 插件（本地浏览器安全桥接）
 ├── images/                 # DSH Containerfile、Pi Containerfile.pi、控制面 Containerfile.cloud 与入口脚本
 ├── deploy/                 # Compose 部署模板（podman-socket / docker-socket）与环境变量样例
@@ -53,9 +56,11 @@ go run ./cmd/harness-cloud \
   --data-dir /tmp/harness-cloud-data
 ```
 
+> **本地端口预览与文件传输调试提示**：使用 `http://localhost:8090` 访问时，浏览器会自动将 `*.localhost` 解析至 `127.0.0.1`，无需修改 `/etc/hosts` 即可在悬浮抽屉「端口」Tab 直接打开 `http://p<port>-dsh-<slug>.localhost:8090/` 联调；工作区文件管理器 `/files` 在实例停止状态下也可直接测试读写。
+
 ## 测试与质量检查
 
-一键运行全部 Go 格式检查、`go vet`、竞态测试、JS/TS 测试与 Shell 语法检查（与 CI 保持一致）：
+一键运行全部 Go 格式检查、`go vet`、竞态测试、JS/TS 测试（含 `pi-guest-shim` 端口代理、`dsh-browser-bridge` 与 `/admin` 前端单测）与 Shell 语法检查（与 CI 保持一致）：
 
 ```sh
 make check
@@ -67,7 +72,7 @@ make check
 go test -v -race -count=1 ./...
 ```
 
-Guest 插件单元测试位于 [`guest-plugin/tests/cloud-guest.spec.ts`](../guest-plugin/tests/cloud-guest.spec.ts)，在 `deepseek-harness` 工作区测试框架下运行。
+Guest 插件单元测试位于 [`guest-plugin/tests/cloud-guest.spec.ts`](../guest-plugin/tests/cloud-guest.spec.ts)（在 `deepseek-harness` 工作区测试框架下运行）；Pi Guest Shim 端口代理测试位于 [`pi-guest-shim/tests/port-proxy.test.mjs`](../pi-guest-shim/tests/port-proxy.test.mjs)（已纳入 `make test-js`）。
 
 ## Phase 2（Firecracker MicroVM）
 

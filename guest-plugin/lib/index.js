@@ -7,6 +7,17 @@
 import { timingSafeEqual } from 'node:crypto';
 import { readFileSync, unlinkSync } from 'node:fs';
 import { inspectCloudGuestStatus } from './activity.js';
+import {
+    DEFAULT_PORTS_PATH,
+    DEFAULT_PORT_PROXY_PREFIX,
+    DEFAULT_PORT_WS_PATH,
+    PREVIEW_PATH_HEADER,
+    PREVIEW_PORT_HEADER,
+    discoverListeningPorts,
+    parsePortProxyPath,
+    proxyPortHttp,
+    proxyPortUpgrade,
+} from './port-proxy.js';
 /** Stable Cordis plugin name. */
 export const name = 'cloud-guest';
 /** Required Host services: Connection owns Peer creation and verifiers; WebServer hosts the status probe. */
@@ -75,9 +86,21 @@ function matchesSecret(actualValue, expected) {
     const actual = Buffer.from(actualValue, 'ascii');
     return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
+function resolveSelfListenPorts(ctx) {
+    const blocked = new Set();
+    const webServer = ctx?.webServer;
+    if (typeof webServer?.port === 'number' && Number.isInteger(webServer.port) && webServer.port > 0) {
+        blocked.add(webServer.port);
+    }
+    const envPort = Number(process.env.PORT || 0);
+    if (Number.isInteger(envPort) && envPort > 0) {
+        blocked.add(envPort);
+    }
+    return blocked;
+}
 /**
- * Mount the cloud gateway authentication provider and the orchestrator status probe on the Host.
- * @param ctx - Plugin scope owning the owner Peer, authentication provider, and status route.
+ * Mount the cloud gateway authentication provider, orchestrator status probe, and port preview tunnel on the Host.
+ * @param ctx - Plugin scope owning the owner Peer, authentication provider, and status/preview routes.
  * @param config - Validated secret file path, header name, and status route pathname.
  */
 export function apply(ctx, config) {
@@ -91,6 +114,18 @@ export function apply(ctx, config) {
             return matchesSecret(candidate, expectedSecret) ? peer : undefined;
         },
     });
+    if (typeof ctx.on === 'function') {
+        ctx.on('webserver/authorize', (request) => {
+            const pathname = request?.url?.pathname || '';
+            if (pathname !== DEFAULT_PORTS_PATH &&
+                pathname !== DEFAULT_PORT_WS_PATH &&
+                !pathname.startsWith(DEFAULT_PORT_PROXY_PREFIX)) {
+                return undefined;
+            }
+            const candidate = request?.headers ? readSingleHeader(request.headers, headerName) : undefined;
+            return matchesSecret(candidate, expectedSecret) ? { kind: 'allow' } : { kind: 'deny', status: 401 };
+        }, { prepend: true });
+    }
     ctx.webServer.register({
         kind: 'exact',
         path: resolved.statusPath,
@@ -137,5 +172,71 @@ export function apply(ctx, config) {
             res.end(body);
         },
     });
+    ctx.webServer.register({
+        kind: 'exact',
+        path: DEFAULT_PORTS_PATH,
+        auth: 'anonymous',
+        handler: async (req, res) => {
+            if (req.method !== 'GET' && req.method !== 'HEAD') {
+                res.writeHead(405, { allow: 'GET, HEAD', 'cache-control': 'no-store' });
+                res.end();
+                return;
+            }
+            const candidate = readSingleHeader(req.headers, headerName);
+            if (!matchesSecret(candidate, expectedSecret)) {
+                res.writeHead(401, { 'cache-control': 'no-store' });
+                res.end();
+                return;
+            }
+            const ports = await discoverListeningPorts(resolveSelfListenPorts(ctx));
+            const body = JSON.stringify({ ports });
+            res.writeHead(200, {
+                'content-type': 'application/json; charset=utf-8',
+                'content-length': String(Buffer.byteLength(body)),
+                'cache-control': 'no-store',
+            });
+            if (req.method === 'HEAD') {
+                res.end();
+                return;
+            }
+            res.end(body);
+        },
+    });
+    ctx.webServer.register({
+        kind: 'prefix',
+        path: DEFAULT_PORT_PROXY_PREFIX,
+        auth: 'anonymous',
+        handler: (req, res) => {
+            const candidate = readSingleHeader(req.headers, headerName);
+            if (!matchesSecret(candidate, expectedSecret)) {
+                res.writeHead(401, { 'cache-control': 'no-store' });
+                res.end();
+                return;
+            }
+            const blocked = resolveSelfListenPorts(ctx);
+            const parsed = parsePortProxyPath(req.url, blocked);
+            proxyPortHttp(req, res, parsed?.port, parsed?.forwardPath || '/', blocked);
+        },
+    });
+    if (typeof ctx.webServer?.registerUpgrade === 'function') {
+        ctx.webServer.registerUpgrade({
+            path: DEFAULT_PORT_WS_PATH,
+            auth: 'anonymous',
+            handler: (req, socket, head) => {
+                const candidate = readSingleHeader(req.headers, headerName);
+                if (!matchesSecret(candidate, expectedSecret)) {
+                    if (!socket.destroyed) {
+                        socket.write('HTTP/1.1 401 Unauthorized\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n');
+                        socket.destroy();
+                    }
+                    return;
+                }
+                const blocked = resolveSelfListenPorts(ctx);
+                const targetPort = readSingleHeader(req.headers, PREVIEW_PORT_HEADER);
+                const forwardPath = readSingleHeader(req.headers, PREVIEW_PATH_HEADER) || '/';
+                proxyPortUpgrade(req, socket, head, targetPort, forwardPath, blocked);
+            },
+        });
+    }
 }
 //# sourceMappingURL=index.js.map

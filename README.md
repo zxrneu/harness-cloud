@@ -14,6 +14,8 @@ English | [中文](README.zh.md)
 - **Centralized LLM Gateway & Key Isolation**: Configure OpenAI, Anthropic, Google, or DeepSeek providers once in `/admin`. Real API keys stay on the host and never enter user containers, with per-tenant token quotas and optional user BYOK.
 - **Single Binary, Zero External Dependencies**: Ships with SQLite persistence, user authentication (built-in accounts or OIDC), a self-service `/account` portal, and a full `/admin` console supporting live configuration hot-reload.
 - **Local Browser Bridge**: Connect authorized tabs in your local Chrome browser to cloud agents via [**DSH Browser Bridge**](dsh-browser-bridge/README.md) so agents can work with your logged-in sessions and internal web apps under explicit permission controls.
+- **App Port Preview & Temporary Sharing**: Auto-discover and preview listening HTTP/WebSocket apps inside running DSH or Pi instances over the existing `:3080` guest channel (zero extra container ports or extra IPs required). Works out of the box via path prefix (`/u/<tenant>/p/<port>/`) on pure-IP/single-domain hosts, automatically uses `*.localhost` locally, upgrades to isolated wildcard subdomains when `--preview-base-domain` is configured, and supports admin-controlled `1h / 24h / 7d` revocable share links.
+- **Sleep-Safe Workspace File Manager (`/files`)**: Browse `/workspace`, drag-and-drop upload files and nested folders with conflict handling, download single files or streamed `.zip` archives, and safely extract `.zip` / `.tar.gz` archives directly from the 4-tab floating drawer or widescreen `/files` page — even while instances are sleeping.
 - **Portable Backups**: Export and import `.dsh` or `.pi` workspace state in one click, compatible with local desktop setups.
 
 ## How It Works
@@ -102,7 +104,7 @@ Most detailed operator and engineering guides are currently maintained in Chines
 | **Deployment** | [Runtime Drivers Deep Dive](docs/runtime-drivers.zh.md) | Comparison and internals of `local`, `podman`, and `firecracker` drivers |
 | **Deployment** | [CubeSandbox MicroVM Driver](docs/cubesandbox-driver.zh.md) | Building templates, firewall guardrails, and operating remote MicroVMs |
 | **Operations** | [Admin Console & LLM Guide](docs/admin-guide.zh.md) | Managing instances, dynamic config hot-reload, unified LLM catalog, and `/account` |
-| **Configuration** | [Configuration & Production Checklist](docs/configuration.zh.md) | All CLI flags, env vars, 33 hot-reloadable fields, data layout, checklist & `dsh-cloud` upgrade notes |
+| **Configuration** | [Configuration & Production Checklist](docs/configuration.zh.md) | All CLI flags, env vars, 37 hot-reloadable fields, data layout, checklist & `dsh-cloud` upgrade notes |
 | **Reference** | [HTTP Routes & API Reference](docs/api.zh.md) | Gateway routes, tenant portal API (`/cloud-api/v1/me/*`), and admin REST API |
 | **Development** | [Architecture & Local Development](docs/development.zh.md) | System internals, repository layout, `--driver local`, `make check`, and Firecracker rootfs build |
 | **Extensions** | [DSH Browser Bridge](dsh-browser-bridge/README.md) | Chrome extension & plugin for safe local browser automation from cloud workspaces |

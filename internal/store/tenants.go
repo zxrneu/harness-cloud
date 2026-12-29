@@ -2,9 +2,13 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -27,8 +31,67 @@ type TenantRecord struct {
 	DiskQuotaBytes int64
 	LLMTokenQuota  int64
 	LLMTokensUsed  int64
+	PreviewSlug    string
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+}
+
+// GeneratePreviewSlug deterministically derives a compact, DNS-RFC-1123-safe single-label slug
+// (at most 29 lowercase alphanumeric/hyphen characters) for tenantID so preview subdomains
+// `p<port>-<agent>-<slug>.<base>` always fit within the 63-byte DNS label limit even when
+// tenantID contains underscores or is 63 characters long.
+func GeneratePreviewSlug(tenantID string, salt int) string {
+	var b strings.Builder
+	b.Grow(20)
+	prevHyphen := true
+	for i := 0; i < len(tenantID) && b.Len() < 20; i++ {
+		ch := tenantID[i]
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+			b.WriteByte(ch)
+			prevHyphen = false
+		} else if !prevHyphen && b.Len() < 19 {
+			b.WriteByte('-')
+			prevHyphen = true
+		}
+	}
+	prefix := strings.Trim(b.String(), "-")
+	if prefix == "" {
+		prefix = "t"
+	}
+	seed := tenantID
+	if salt > 0 {
+		seed += "#" + strconv.Itoa(salt)
+	}
+	sum := sha256.Sum256([]byte(seed))
+	return prefix + "-" + hex.EncodeToString(sum[:4])
+}
+
+func allocatePreviewSlugTx(ctx context.Context, tx *sql.Tx, tenantID, preferred string) (string, error) {
+	if s := strings.TrimSpace(preferred); s != "" {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM tenants WHERE preview_slug = ? AND tenant_id != ?`, s, tenantID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return s, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	for salt := 0; salt < 32; salt++ {
+		slug := GeneratePreviewSlug(tenantID, salt)
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM tenants WHERE preview_slug = ? AND tenant_id != ?`, slug, tenantID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return slug, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("store: unable to allocate unique preview_slug for %s", tenantID)
 }
 
 // InstanceRecord stores durable runtime state and next scheduled wake instant for one tenant + agent engine.
@@ -67,11 +130,16 @@ func (s *Store) EnsureTenantForAgent(ctx context.Context, rec TenantRecord, agen
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	slug, err := allocatePreviewSlugTx(ctx, tx, rec.TenantID, rec.PreviewSlug)
+	if err != nil {
+		return TenantRecord{}, fmt.Errorf("store: allocate preview slug: %w", err)
+	}
+
 	_, err = tx.ExecContext(ctx, `
-INSERT INTO tenants (tenant_id, node_id, driver, volume_path, disk_quota_bytes, llm_token_quota, llm_tokens_used, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+INSERT INTO tenants (tenant_id, node_id, driver, volume_path, disk_quota_bytes, llm_token_quota, llm_tokens_used, preview_slug, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
 ON CONFLICT(tenant_id) DO NOTHING
-`, rec.TenantID, rec.NodeID, rec.Driver, rec.VolumePath, rec.DiskQuotaBytes, rec.LLMTokenQuota, now, now)
+`, rec.TenantID, rec.NodeID, rec.Driver, rec.VolumePath, rec.DiskQuotaBytes, rec.LLMTokenQuota, slug, now, now)
 	if err != nil {
 		return TenantRecord{}, fmt.Errorf("store: upsert tenant: %w", err)
 	}
@@ -125,11 +193,16 @@ func (s *Store) CreateTenantForAgent(ctx context.Context, rec TenantRecord, agen
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	slug, err := allocatePreviewSlugTx(ctx, tx, rec.TenantID, rec.PreviewSlug)
+	if err != nil {
+		return TenantRecord{}, fmt.Errorf("store: allocate preview slug: %w", err)
+	}
+
 	res, err := tx.ExecContext(ctx, `
-INSERT INTO tenants (tenant_id, node_id, driver, volume_path, disk_quota_bytes, llm_token_quota, llm_tokens_used, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+INSERT INTO tenants (tenant_id, node_id, driver, volume_path, disk_quota_bytes, llm_token_quota, llm_tokens_used, preview_slug, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
 ON CONFLICT(tenant_id) DO NOTHING
-`, rec.TenantID, rec.NodeID, rec.Driver, rec.VolumePath, rec.DiskQuotaBytes, rec.LLMTokenQuota, now, now)
+`, rec.TenantID, rec.NodeID, rec.Driver, rec.VolumePath, rec.DiskQuotaBytes, rec.LLMTokenQuota, slug, now, now)
 	if err != nil {
 		return TenantRecord{}, fmt.Errorf("store: create tenant: %w", err)
 	}
@@ -163,6 +236,26 @@ func (s *Store) GetTenant(ctx context.Context, tenantID string) (TenantRecord, e
 	return getTenantQuery(ctx, s.reader(), tenantID)
 }
 
+// GetTenantByPreviewSlug resolves a preview subdomain slug back to its owning tenant record.
+func (s *Store) GetTenantByPreviewSlug(ctx context.Context, slug string) (TenantRecord, error) {
+	var rec TenantRecord
+	var createdStr, updatedStr string
+	err := s.reader().QueryRowContext(ctx, `
+SELECT tenant_id, node_id, driver, volume_path, disk_quota_bytes, llm_token_quota, llm_tokens_used, preview_slug, created_at, updated_at
+FROM tenants WHERE preview_slug = ?
+`, strings.ToLower(strings.TrimSpace(slug))).Scan(
+		&rec.TenantID, &rec.NodeID, &rec.Driver, &rec.VolumePath,
+		&rec.DiskQuotaBytes, &rec.LLMTokenQuota, &rec.LLMTokensUsed, &rec.PreviewSlug,
+		&createdStr, &updatedStr,
+	)
+	if err != nil {
+		return TenantRecord{}, err
+	}
+	rec.CreatedAt = parseTime(createdStr)
+	rec.UpdatedAt = parseTime(updatedStr)
+	return rec, nil
+}
+
 func getTenantTx(ctx context.Context, tx *sql.Tx, tenantID string) (TenantRecord, error) {
 	return getTenantQuery(ctx, tx, tenantID)
 }
@@ -171,11 +264,11 @@ func getTenantQuery(ctx context.Context, q queryRower, tenantID string) (TenantR
 	var rec TenantRecord
 	var createdStr, updatedStr string
 	err := q.QueryRowContext(ctx, `
-SELECT tenant_id, node_id, driver, volume_path, disk_quota_bytes, llm_token_quota, llm_tokens_used, created_at, updated_at
+SELECT tenant_id, node_id, driver, volume_path, disk_quota_bytes, llm_token_quota, llm_tokens_used, preview_slug, created_at, updated_at
 FROM tenants WHERE tenant_id = ?
 `, tenantID).Scan(
 		&rec.TenantID, &rec.NodeID, &rec.Driver, &rec.VolumePath,
-		&rec.DiskQuotaBytes, &rec.LLMTokenQuota, &rec.LLMTokensUsed,
+		&rec.DiskQuotaBytes, &rec.LLMTokenQuota, &rec.LLMTokensUsed, &rec.PreviewSlug,
 		&createdStr, &updatedStr,
 	)
 	if err != nil {
@@ -353,7 +446,7 @@ func (s *Store) ListTenantInstances(ctx context.Context) ([]TenantInstanceRecord
 	rows, err := s.reader().QueryContext(ctx, `
 SELECT
 	t.tenant_id, t.node_id, t.driver, t.volume_path, t.disk_quota_bytes,
-	t.llm_token_quota, t.llm_tokens_used, t.created_at, t.updated_at,
+	t.llm_token_quota, t.llm_tokens_used, t.preview_slug, t.created_at, t.updated_at,
 	COALESCE(i.agent_type, 'dsh'), COALESCE(i.state, ?), COALESCE(i.runtime_id, ''), COALESCE(i.endpoint, ''),
 	COALESCE(i.last_traffic_at, t.created_at), i.next_scheduled_at, COALESCE(i.updated_at, t.updated_at)
 FROM tenants t
@@ -386,7 +479,7 @@ func (s *Store) GetTenantInstanceForAgent(ctx context.Context, tenantID string, 
 	row := s.reader().QueryRowContext(ctx, `
 SELECT
 	t.tenant_id, t.node_id, t.driver, t.volume_path, t.disk_quota_bytes,
-	t.llm_token_quota, t.llm_tokens_used, t.created_at, t.updated_at,
+	t.llm_token_quota, t.llm_tokens_used, t.preview_slug, t.created_at, t.updated_at,
 	COALESCE(i.agent_type, ?), COALESCE(i.state, ?), COALESCE(i.runtime_id, ''), COALESCE(i.endpoint, ''),
 	COALESCE(i.last_traffic_at, t.created_at), i.next_scheduled_at, COALESCE(i.updated_at, t.updated_at)
 FROM tenants t
@@ -465,7 +558,7 @@ func scanTenantInstance(row scanner) (TenantInstanceRecord, error) {
 	var iNextStr sql.NullString
 	if err := row.Scan(
 		&rec.Tenant.TenantID, &rec.Tenant.NodeID, &rec.Tenant.Driver, &rec.Tenant.VolumePath,
-		&rec.Tenant.DiskQuotaBytes, &rec.Tenant.LLMTokenQuota, &rec.Tenant.LLMTokensUsed,
+		&rec.Tenant.DiskQuotaBytes, &rec.Tenant.LLMTokenQuota, &rec.Tenant.LLMTokensUsed, &rec.Tenant.PreviewSlug,
 		&tCreatedStr, &tUpdatedStr,
 		&iAgentStr, &iStateStr, &rec.Instance.RuntimeID, &rec.Instance.Endpoint,
 		&iLastStr, &iNextStr, &iUpdatedStr,

@@ -15,6 +15,9 @@ var ErrLogsUnsupported = errors.New("runtime: logs are not supported by this dri
 // ErrInvalidArchive indicates a user-supplied $DSH_HOME archive failed format or security validation.
 var ErrInvalidArchive = errors.New("runtime: invalid archive")
 
+// ErrWorkspaceFilesUnsupported indicates the runtime driver does not expose direct host workspace file operations.
+var ErrWorkspaceFilesUnsupported = errors.New("runtime: workspace file operations are not supported by this driver")
+
 // NetworkPolicy defines the isolation boundary enforced around every tenant runtime instance.
 type NetworkPolicy struct {
 	AllowPublicInternet   bool
@@ -158,4 +161,12 @@ type DiskUsageReader interface {
 type HomeArchiver interface {
 	ExportDshHome(ctx context.Context, tenantID string, dst io.Writer) error
 	ImportDshHome(ctx context.Context, tenantID string, src io.Reader, maxUncompressedBytes int64) error
+}
+
+// WorkspaceRootResolver is optionally implemented by RuntimeDrivers whose shared /workspace
+// directory lives on the control-plane host filesystem (enabling sleep-safe file manager access).
+// When chownUID >= 0 and chownGID >= 0, newly created files and directories should be chowned
+// to match the unprivileged guest container user.
+type WorkspaceRootResolver interface {
+	ResolveWorkspaceRoot(ctx context.Context, tenantID string) (hostDir string, chownUID, chownGID int, err error)
 }

@@ -155,11 +155,15 @@ ON CONFLICT(username) DO NOTHING
 	if tenantID == "" {
 		tenantID = userRec.Username
 	}
+	slug, err := allocatePreviewSlugTx(ctx, tx, tenantID, tenantRec.PreviewSlug)
+	if err != nil {
+		return UserRecord{}, fmt.Errorf("store: allocate preview slug for user: %w", err)
+	}
 	tRes, err := tx.ExecContext(ctx, `
-INSERT INTO tenants (tenant_id, node_id, driver, volume_path, disk_quota_bytes, llm_token_quota, llm_tokens_used, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+INSERT INTO tenants (tenant_id, node_id, driver, volume_path, disk_quota_bytes, llm_token_quota, llm_tokens_used, preview_slug, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
 ON CONFLICT(tenant_id) DO NOTHING
-`, tenantID, tenantRec.NodeID, tenantRec.Driver, tenantRec.VolumePath, tenantRec.DiskQuotaBytes, tenantRec.LLMTokenQuota, now, now)
+`, tenantID, tenantRec.NodeID, tenantRec.Driver, tenantRec.VolumePath, tenantRec.DiskQuotaBytes, tenantRec.LLMTokenQuota, slug, now, now)
 	if err != nil {
 		return UserRecord{}, fmt.Errorf("store: ensure tenant for user: %w", err)
 	}
@@ -328,7 +332,7 @@ func (s *Store) ListUnboundTenants(ctx context.Context) ([]TenantInstanceRecord,
 	rows, err := s.reader().QueryContext(ctx, `
 SELECT
 	t.tenant_id, t.node_id, t.driver, t.volume_path, t.disk_quota_bytes,
-	t.llm_token_quota, t.llm_tokens_used, t.created_at, t.updated_at,
+	t.llm_token_quota, t.llm_tokens_used, t.preview_slug, t.created_at, t.updated_at,
 	COALESCE(i.agent_type, 'dsh'), COALESCE(i.state, ?), COALESCE(i.runtime_id, ''), COALESCE(i.endpoint, ''),
 	COALESCE(i.last_traffic_at, t.created_at), i.next_scheduled_at, COALESCE(i.updated_at, t.updated_at)
 FROM tenants t

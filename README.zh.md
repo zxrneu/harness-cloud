@@ -14,6 +14,8 @@
 - **统一模型网关与密钥隔离**：在 `/admin` 集中配置 DeepSeek、OpenAI、Anthropic、Google 等上游模型。真实 API Key 仅保存在宿主机，永不进入租户容器，支持按人计量 Token 配额，同时保留用户自带密钥（BYOK）。
 - **单二进制开箱即用**：内置 SQLite 持久化、账户与 OIDC 登录、个人自助台（`/account`）和完整 Web 管理台（`/admin`），支持在线热更新配置，无需额外部署数据库或组件。
 - **本地浏览器安全桥接**：内置 [**DSH Browser Bridge**](dsh-browser-bridge/README.md)，通过 Chrome 扩展把本机已授权标签页安全桥接到云端 Agent，直接复用本机登录态和内网环境，敏感操作全程可控。
+- **应用端口预览与临时分享**：复用容器现有 `:3080` 通道自动探测并反代 DSH / Pi 实例内监听的 HTTP 与 WebSocket 开发服务（无需额外分配 IP、划网段或开放宿主机端口段）。纯 IP / 单域名部署默认开箱使用路径前缀（`/u/<tenant>/p/<port>/`），本地 `localhost` 自动启用 `*.localhost` 子域，生产配置 `--preview-base-domain` 后自动升级为单级通配子域隔离，同时支持管理员可控的 `1h / 24h / 7d` 可撤销临时分享链接。
+- **休眠免唤醒工作区文件管理（`/files`）**：在悬浮抽屉「文件」Tab 或独立宽屏页 `/files` 直接浏览 `/workspace`、拖拽上传多文件与嵌套文件夹（支持覆盖/重命名/跳过冲突策略）、单文件下载、多选流式 `.zip` 打包与 `.zip`/`.tar.gz` 安全在线解压，基于 Go `os.OpenRoot` 强沙箱隔离，Podman/Local 下实例休眠态亦可直接读写。
 - **数据便携迁移**：支持一键导出 / 导入 `.dsh` 与 `.pi` 配置和会话备份，与本地桌面端完全兼容。
 
 ## 工作原理
@@ -100,7 +102,7 @@ go run ./cmd/harness-cloud \
 | **部署运维** | [运行时驱动原理与选型](docs/runtime-drivers.zh.md) | `local`、`podman`、`firecracker` 驱动实现原理、对比与选型建议 |
 | **部署运维** | [CubeSandbox 驱动指南](docs/cubesandbox-driver.zh.md) | 远程 MicroVM 模板制作、防火墙护栏与运维流程 |
 | **管理使用** | [管理控制台与模型管理指南](docs/admin-guide.zh.md) | `/admin` 实例运维、动态配置中心、统一 LLM 目录与 `/account` 自助台 |
-| **配置清单** | [配置参考与生产检查清单](docs/configuration.zh.md) | 全量 CLI/环境变量、33 项热更新字段、数据目录、生产清单与 `dsh-cloud` 平滑升级 |
+| **配置清单** | [配置参考与生产检查清单](docs/configuration.zh.md) | 全量 CLI/环境变量、37 项热更新字段、数据目录、生产清单与 `dsh-cloud` 平滑升级 |
 | **接口参考** | [HTTP 路由与 API 参考](docs/api.zh.md) | 网关路由、租户自助 Portal API（`/cloud-api/v1/me/*`）与管理员 REST API |
 | **架构开发** | [架构细节与本地开发指南](docs/development.zh.md) | 架构要点、仓库目录结构、`--driver local`、`make check` 与 Firecracker rootfs 构建 |
 | **扩展组件** | [DSH Browser Bridge](dsh-browser-bridge/README.md) | 本地 Chrome 浏览器安全桥接扩展与插件使用说明 |

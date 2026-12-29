@@ -43,6 +43,8 @@ kind: "package-reference"
 
 插件同时向 `ctx.webServer` 注册 `auth: 'anonymous'` 的 `statusPath` 路由，以便宿主机编排器在无浏览器 Cookie 时探测回环或容器端口，同时在处理器内部强制校验相同的网关私有密钥（不匹配返回 `401`，非 `GET`/`HEAD` 返回 `405`）。`inspectCloudGuestStatus()` 检查 `ctx.agents`、`ctx.jobs`、`ctx.terminalController`（覆盖活跃 Agent 与已加载 Session）以及 `ctx.schedule` 中最早的活跃定时任务，返回 `{ ready: true, activeTasks, activity, nextScheduledAt }`。
 
+针对**应用端口预览**，插件还会通过前置 `webserver/authorize` 监听器在同一 `:3080` 通道挂载 3 个受网关密钥保护的内部路由：`GET /_dsh_cloud/ports`（Linux 下直读 `/proc/net/tcp{,6}`、非 Linux 降级 `lsof`，自动过滤 `<1024` 与平台保留端口 `3080/30141/8799/49983`）、`ANY /_dsh_cloud/port/<port>/*`（流式回环 HTTP 代理，自动重写 `Host`/`Origin` 以兼容 Vite 6+，未监听时返回 `X-Harness-Preview-Error: upstream_refused`）以及 `UPGRADE /_dsh_cloud/port-ws`（基于 `x-dsh-cloud-preview-port` 与 `x-dsh-cloud-preview-path` 头的双向 WebSocket 隧道）。
+
 -----
 
 <a id="model-experience"></a>

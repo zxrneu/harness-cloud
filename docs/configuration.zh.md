@@ -4,7 +4,7 @@
 
 ## 配置优先级
 
-所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数；支持热更新的 33 项动态配置还可在运行期通过 `/admin` 管理台或宿主机上的 `<data-dir>/runtime-config.json` 覆盖。
+所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数；支持热更新的 37 项动态配置还可在运行期通过 `/admin` 管理台或宿主机上的 `<data-dir>/runtime-config.json` 覆盖。
 
 优先级从高到低为：
 
@@ -44,6 +44,9 @@
 | `--allow-self-registration` | `HARNESS_CLOUD_ALLOW_SELF_REGISTRATION` | `true` | 是否允许用户在 `/auth/register` 开放自助注册（支持 `/admin` 动态热开关） |
 | `--workspace-shell` | `HARNESS_CLOUD_WORKSPACE_SHELL_ENABLED` | `true` | 是否在工作区顶层 HTML 注入 Shadow DOM 悬浮云控外壳（支持 `/admin` 动态热开关） |
 | `--allow-user-logs` | `HARNESS_CLOUD_ALLOW_USER_LOGS` | `true` | 是否允许普通用户自助查看本人脱敏后的实例运行日志（支持 `/admin` 动态热开关） |
+| `--preview-base-domain` | `HARNESS_CLOUD_PREVIEW_BASE_DOMAIN` | `""` | 独立应用端口预览泛域名根后缀（如 `preview.example.com`，匹配单级通配子域 `p<port>-<agent>-<slug>.preview.example.com`；本地 `localhost` 自动支持 `*.localhost`，支持 `/admin` 动态热更新） |
+| `--preview-path-fallback` | `HARNESS_CLOUD_PREVIEW_PATH_FALLBACK_ENABLED` | `true` | 未配泛域名时自动启用同域路径回退 `/u/<tenant>/p/[pi/]<port>/` 开箱即用（默认开启，配泛域名或本地 `localhost` 时优先走子域；如需严格跨源隔离可在 `/admin` 热关闭） |
+| `--preview-sharing` | `HARNESS_CLOUD_PREVIEW_SHARING_ENABLED` | `false` | 是否允许成员为预览端口生成 `1h`/`24h`/`7d` 可撤销临时分享链接（默认关闭，支持 `/admin` 动态热开关；访客访问休眠实例不触发唤醒） |
 | — | `HARNESS_CLOUD_SESSION_TTL` | `24h` | 普通登录有状态会话有效期（过半自动滑动续期） |
 | — | `HARNESS_CLOUD_REMEMBER_SESSION_TTL` | `168h` | 勾选「记住我」后的有状态会话有效期（需 `>= sessionTtl`） |
 | — | `HARNESS_CLOUD_OIDC_ISSUER` | `""` | RS256 OIDC JWT 校验期望的 `iss` 声明 |
@@ -71,10 +74,11 @@
 | — | `HARNESS_CLOUD_CPU_MILLI` | `2000` | 默认每租户 CPU 配额（毫核，2 vCPU） |
 | — | `HARNESS_CLOUD_MEMORY_BYTES` | `2147483648` | 默认每租户内存上限（2 GiB） |
 | — | `HARNESS_CLOUD_NODE_MAX_OLD_SPACE_PERCENT` | `50` | 按默认内存上限计算传给 `dsh web` 的 Node `--max-old-space-size` 占比（`10`–`90`，下限 `256 MiB`，`0` 表示交由 Node 自动） |
-| — | `HARNESS_CLOUD_DISK_QUOTA_BYTES` | `21474836480` | 默认每租户磁盘配额（20 GiB；归档导入时严格硬拦截返回 `DISK_QUOTA_EXCEEDED`，容器运行期间作为软配额监控提示） |
+| — | `HARNESS_CLOUD_DISK_QUOTA_BYTES` | `21474836480` | 默认每租户磁盘配额（20 GiB；归档导入与工作区在线上传/解压均严格硬拦截返回 `DISK_QUOTA_EXCEEDED`，容器运行期间作为软配额监控提示） |
 | — | `HARNESS_CLOUD_LLM_TOKEN_QUOTA` | `0` | 默认每租户累计 LLM Token 配额（`0` 表示不限制） |
 | `--max-running-instances` | `HARNESS_CLOUD_MAX_RUNNING_INSTANCES` | `0` | 全局最大并发运行/启动中租户数上限（`0` 表示不限制，支持 `/admin` 动态热更新） |
 | — | `HARNESS_CLOUD_MAX_IMPORT_BYTES` | `536870912` | `$DSH_HOME` / `.pi` 导入 `.tar.gz` 最大体积（512 MiB） |
+| — | `HARNESS_CLOUD_MAX_WORKSPACE_UPLOAD_BYTES` | `268435456` | 工作区在线文件管理器单文件上传上限（默认 256 MiB，范围 1 MiB–2 GiB，支持 `/admin` 动态热更新） |
 
 ## CubeSandbox（`--driver cubesandbox`）
 
@@ -99,12 +103,12 @@
 | `HARNESS_CLOUD_FC_JAILER` | `""` | Firecracker `jailer` 可执行文件路径 |
 | `HARNESS_CLOUD_FC_SNAPSHOT` | `false` | 是否启用 Firecracker 快照状态支持 |
 
-## 动态热更新配置（33 项）
+## 动态热更新配置（37 项）
 
-通过 `/admin` 的「动态配置中心」或 `<data-dir>/runtime-config.json`（`0600` 权限，仅保存被覆盖的字段，重启自动保持）可免重启调整以下 33 项配置，按生效时机分为三类：
+通过 `/admin` 的「动态配置中心」或 `<data-dir>/runtime-config.json`（`0600` 权限，仅保存被覆盖的字段，重启自动保持）可免重启调整以下 37 项配置，按生效时机分为三类：
 
-- **立即生效（20 项）**：
-  `idleTimeout`、`idleCheckInterval`（自动重置后台巡检定时器）、`scheduleWakeLead`（自动重置定时唤醒定时器）、`scheduleMinAwake`、`wakeHoldTimeout`、`maxRunningInstances`、`maxImportArchiveBytes`、`piEnabled`、`piRoamSharingEnabled`（默认关闭）、`llmProxyAllowAllPaths`（默认关闭）、`allowSelfRegistration`、`workspaceShellEnabled`（控制工作区悬浮云控外壳注入）、`allowUserLogs`（控制用户自助查看脱敏实例日志）、`sessionTtl`、`rememberSessionTtl`、`oidcIssuer`、`oidcJwksUrl`（变更时自动清空 JWKS 缓存）、`oidcAudience`、`upstreamLlmBaseUrl`、`masterDeepSeekApiKey`（宿主机隔离存储，API 永不回传明文，并防跨 Origin 外泄）。
+- **立即生效（24 项）**：
+  `idleTimeout`、`idleCheckInterval`（自动重置后台巡检定时器）、`scheduleWakeLead`（自动重置定时唤醒定时器）、`scheduleMinAwake`、`wakeHoldTimeout`、`maxRunningInstances`、`maxImportArchiveBytes`、`maxWorkspaceUploadBytes`、`piEnabled`、`piRoamSharingEnabled`（默认关闭）、`llmProxyAllowAllPaths`（默认关闭）、`allowSelfRegistration`、`workspaceShellEnabled`（控制工作区悬浮云控外壳注入）、`allowUserLogs`（控制用户自助查看脱敏实例日志）、`previewBaseDomain`（独立预览子域根域名）、`previewPathFallbackEnabled`（同域路径预览回退，默认开启）、`previewSharingEnabled`（临时对外预览分享，默认关闭）、`sessionTtl`、`rememberSessionTtl`、`oidcIssuer`、`oidcJwksUrl`（变更时自动清空 JWKS 缓存）、`oidcAudience`、`upstreamLlmBaseUrl`、`masterDeepSeekApiKey`（宿主机隔离存储，API 永不回传明文，并防跨 Origin 外泄）。
 - **下次启动 / 停机生效（9 项）**：
   `bootTimeout`、`stopGracePeriod`、`defaultCpuMilli`、`defaultMemoryBytes`、`nodeMaxOldSpacePercent`、`outboundHttpProxy`、`containerImage`（Podman）、`piContainerImage`（Podman）、`llmProxyContainerHost`。修改容器启动参数且存在运行中实例时，管理台会提示一键滚动刷新运行中实例。
 - **新租户生效（4 项）**：

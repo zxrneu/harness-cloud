@@ -17,6 +17,12 @@ var TokensCSS []byte
 //go:embed assets/cloud-common.js
 var CloudCommonJS []byte
 
+// WorkspaceFilesUIJS holds the shared CSP-safe workspace file manager UI widget
+// embedded into both the standalone /files page and the workspace shell drawer.
+//
+//go:embed assets/workspace-files-ui.js
+var WorkspaceFilesUIJS []byte
+
 // ComposeCSS concatenates non-empty CSS byte slices into a newly allocated slice,
 // separated by a blank line so adjacent stylesheets never merge rules.
 // The returned slice never aliases any input slice.

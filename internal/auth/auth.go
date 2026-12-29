@@ -359,10 +359,64 @@ func (a *Authenticator) StartSessionCleanupLoop(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_, _ = a.store.DeleteExpiredSessions(ctx, time.Now().UTC())
+				now := time.Now().UTC()
+				_, _ = a.store.DeleteExpiredSessions(ctx, now)
+				_, _ = a.store.DeleteExpiredPreviewShares(ctx, now.Add(-24*time.Hour))
 			}
 		}
 	}()
+}
+
+// SignScopedPayload signs payload with the authenticator's HMAC key using a domain-separated purpose prefix.
+func (a *Authenticator) SignScopedPayload(purpose string, payload []byte) string {
+	enc := base64.RawURLEncoding.EncodeToString(payload)
+	mac := hmac.New(sha256.New, a.hmacSecret)
+	mac.Write([]byte(purpose))
+	mac.Write([]byte{'\n'})
+	mac.Write([]byte(enc))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return enc + "." + sig
+}
+
+// VerifyScopedPayload verifies a token produced by SignScopedPayload and returns the decoded payload bytes.
+func (a *Authenticator) VerifyScopedPayload(purpose, token string) ([]byte, bool) {
+	enc, sig, ok := strings.Cut(strings.TrimSpace(token), ".")
+	if !ok || enc == "" || sig == "" {
+		return nil, false
+	}
+	mac := hmac.New(sha256.New, a.hmacSecret)
+	mac.Write([]byte(purpose))
+	mac.Write([]byte{'\n'})
+	mac.Write([]byte(enc))
+	expected := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(sig), []byte(expected)) != 1 {
+		return nil, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(enc)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+// ValidateOwnerSession verifies that a preview cookie's backing user session is still active.
+// For stateless JWT/OIDC logins (empty sessionID), verifies the user is not disabled when present in SQLite.
+func (a *Authenticator) ValidateOwnerSession(ctx context.Context, tenantID, sessionID string) bool {
+	if a.store == nil {
+		return true
+	}
+	if sessionID != "" {
+		active, err := a.store.IsUserSessionActive(ctx, tenantID, sessionID, time.Now().UTC())
+		return err == nil && active
+	}
+	user, err := a.store.GetUser(ctx, tenantID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	return user.Status == store.UserActive && !user.MustChangePassword
 }
 
 // CreateUserSession creates and persists a new stateful opaque browser session for username.

@@ -59,6 +59,14 @@ func (d *LocalProcessDriver) EnsureVolume(_ context.Context, tenantID string, _ 
 	return ensureTenantVolumeTree("local", tenantDir, nil)
 }
 
+// ResolveWorkspaceRoot ensures the tenant's shared /workspace host directory exists for sleep-safe file access.
+func (d *LocalProcessDriver) ResolveWorkspaceRoot(ctx context.Context, tenantID string) (string, int, int, error) {
+	if _, err := d.EnsureVolume(ctx, tenantID, 0); err != nil {
+		return "", -1, -1, err
+	}
+	return filepath.Join(d.cfg.DataDir, "tenants", tenantID, "workspaces"), -1, -1, nil
+}
+
 // Start spawns one standard `dsh --profile web --no-open` child process isolated to spec.VolumePath.
 func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*InstanceHandle, error) {
 	secretDir := filepath.Join(d.cfg.DataDir, "runtime-secrets", spec.TenantID, "secret")

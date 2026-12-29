@@ -90,6 +90,19 @@ func (d *PodmanDriver) EnsureAgentVolume(_ context.Context, tenantID string, age
 	return ensureTenantVolumeTree("podman", tenantDir, d.volumeChownFunc())
 }
 
+// ResolveWorkspaceRoot ensures the tenant's shared /workspace host directory exists and returns its
+// path along with the target container UID/GID when the control plane runs as root.
+func (d *PodmanDriver) ResolveWorkspaceRoot(ctx context.Context, tenantID string) (string, int, int, error) {
+	if _, err := d.EnsureAgentVolume(ctx, tenantID, "dsh", 0); err != nil {
+		return "", -1, -1, err
+	}
+	wsDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID, "workspaces")
+	if d.uid() == 0 {
+		return wsDir, guestContainerUID, guestContainerGID, nil
+	}
+	return wsDir, -1, -1, nil
+}
+
 type podmanStartMounts struct {
 	secretDir             string // local path cleaned up on start failure
 	llmDir                string // local llm patch/models path cleaned up on start failure

@@ -22,39 +22,43 @@ const RuntimeConfigFilename = "runtime-config.json"
 // DynamicOverrides holds optional runtime overrides persisted to <DataDir>/runtime-config.json.
 // Nil pointer fields inherit the immutable startup CLI/environment baseline.
 type DynamicOverrides struct {
-	IdleTimeout            *string `json:"idleTimeout,omitempty"`
-	IdleCheckInterval      *string `json:"idleCheckInterval,omitempty"`
-	ScheduleWakeLead       *string `json:"scheduleWakeLead,omitempty"`
-	ScheduleMinAwake       *string `json:"scheduleMinAwake,omitempty"`
-	BootTimeout            *string `json:"bootTimeout,omitempty"`
-	WakeHoldTimeout        *string `json:"wakeHoldTimeout,omitempty"`
-	StopGracePeriod        *string `json:"stopGracePeriod,omitempty"`
-	DefaultCPUMilli        *int    `json:"defaultCpuMilli,omitempty"`
-	DefaultMemoryBytes     *int64  `json:"defaultMemoryBytes,omitempty"`
-	NodeMaxOldSpacePercent *int    `json:"nodeMaxOldSpacePercent,omitempty"`
-	DefaultDiskQuotaBytes  *int64  `json:"defaultDiskQuotaBytes,omitempty"`
-	DefaultLLMTokenQuota   *int64  `json:"defaultLlmTokenQuota,omitempty"`
-	MaxRunningInstances    *int    `json:"maxRunningInstances,omitempty"`
-	MaxImportArchiveBytes  *int64  `json:"maxImportArchiveBytes,omitempty"`
-	OutboundHTTPProxy      *string `json:"outboundHttpProxy,omitempty"`
-	ContainerImage         *string `json:"containerImage,omitempty"`
-	PiEnabled              *bool   `json:"piEnabled,omitempty"`
-	PiRoamSharingEnabled   *bool   `json:"piRoamSharingEnabled,omitempty"`
-	PiContainerImage       *string `json:"piContainerImage,omitempty"`
-	DefaultWorkspace       *string `json:"defaultWorkspace,omitempty"`
-	CubeSandboxTemplateID  *string `json:"cubeSandboxTemplateId,omitempty"`
-	LLMProxyContainerHost  *string `json:"llmProxyContainerHost,omitempty"`
-	LLMProxyAllowAllPaths  *bool   `json:"llmProxyAllowAllPaths,omitempty"`
-	AllowSelfRegistration  *bool   `json:"allowSelfRegistration,omitempty"`
-	WorkspaceShellEnabled  *bool   `json:"workspaceShellEnabled,omitempty"`
-	AllowUserLogs          *bool   `json:"allowUserLogs,omitempty"`
-	SessionTTL             *string `json:"sessionTtl,omitempty"`
-	RememberSessionTTL     *string `json:"rememberSessionTtl,omitempty"`
-	OIDCIssuer             *string `json:"oidcIssuer,omitempty"`
-	OIDCJWKSURL            *string `json:"oidcJwksUrl,omitempty"`
-	OIDCAudience           *string `json:"oidcAudience,omitempty"`
-	UpstreamLLMBaseURL     *string `json:"upstreamLlmBaseUrl,omitempty"`
-	MasterDeepSeekAPIKey   *string `json:"masterDeepSeekApiKey,omitempty"`
+	IdleTimeout                *string `json:"idleTimeout,omitempty"`
+	IdleCheckInterval          *string `json:"idleCheckInterval,omitempty"`
+	ScheduleWakeLead           *string `json:"scheduleWakeLead,omitempty"`
+	ScheduleMinAwake           *string `json:"scheduleMinAwake,omitempty"`
+	BootTimeout                *string `json:"bootTimeout,omitempty"`
+	WakeHoldTimeout            *string `json:"wakeHoldTimeout,omitempty"`
+	StopGracePeriod            *string `json:"stopGracePeriod,omitempty"`
+	DefaultCPUMilli            *int    `json:"defaultCpuMilli,omitempty"`
+	DefaultMemoryBytes         *int64  `json:"defaultMemoryBytes,omitempty"`
+	NodeMaxOldSpacePercent     *int    `json:"nodeMaxOldSpacePercent,omitempty"`
+	DefaultDiskQuotaBytes      *int64  `json:"defaultDiskQuotaBytes,omitempty"`
+	DefaultLLMTokenQuota       *int64  `json:"defaultLlmTokenQuota,omitempty"`
+	MaxRunningInstances        *int    `json:"maxRunningInstances,omitempty"`
+	MaxImportArchiveBytes      *int64  `json:"maxImportArchiveBytes,omitempty"`
+	OutboundHTTPProxy          *string `json:"outboundHttpProxy,omitempty"`
+	ContainerImage             *string `json:"containerImage,omitempty"`
+	PiEnabled                  *bool   `json:"piEnabled,omitempty"`
+	PiRoamSharingEnabled       *bool   `json:"piRoamSharingEnabled,omitempty"`
+	PiContainerImage           *string `json:"piContainerImage,omitempty"`
+	DefaultWorkspace           *string `json:"defaultWorkspace,omitempty"`
+	CubeSandboxTemplateID      *string `json:"cubeSandboxTemplateId,omitempty"`
+	LLMProxyContainerHost      *string `json:"llmProxyContainerHost,omitempty"`
+	LLMProxyAllowAllPaths      *bool   `json:"llmProxyAllowAllPaths,omitempty"`
+	AllowSelfRegistration      *bool   `json:"allowSelfRegistration,omitempty"`
+	WorkspaceShellEnabled      *bool   `json:"workspaceShellEnabled,omitempty"`
+	AllowUserLogs              *bool   `json:"allowUserLogs,omitempty"`
+	PreviewBaseDomain          *string `json:"previewBaseDomain,omitempty"`
+	PreviewPathFallbackEnabled *bool   `json:"previewPathFallbackEnabled,omitempty"`
+	PreviewSharingEnabled      *bool   `json:"previewSharingEnabled,omitempty"`
+	MaxWorkspaceUploadBytes    *int64  `json:"maxWorkspaceUploadBytes,omitempty"`
+	SessionTTL                 *string `json:"sessionTtl,omitempty"`
+	RememberSessionTTL         *string `json:"rememberSessionTtl,omitempty"`
+	OIDCIssuer                 *string `json:"oidcIssuer,omitempty"`
+	OIDCJWKSURL                *string `json:"oidcJwksUrl,omitempty"`
+	OIDCAudience               *string `json:"oidcAudience,omitempty"`
+	UpstreamLLMBaseURL         *string `json:"upstreamLlmBaseUrl,omitempty"`
+	MasterDeepSeekAPIKey       *string `json:"masterDeepSeekApiKey,omitempty"`
 }
 
 type overrideFieldKind uint8
@@ -496,6 +500,19 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 	applyBool(norm.AllowSelfRegistration, &merged.AllowSelfRegistration)
 	applyBool(norm.WorkspaceShellEnabled, &merged.WorkspaceShellEnabled)
 	applyBool(norm.AllowUserLogs, &merged.AllowUserLogs)
+	if norm.PreviewBaseDomain != nil {
+		v, err := NormalizePreviewBaseDomain(*norm.PreviewBaseDomain)
+		if err != nil {
+			return DynamicOverrides{}, Config{}, fmt.Errorf("previewBaseDomain: %w", err)
+		}
+		*norm.PreviewBaseDomain = v
+		merged.PreviewBaseDomain = v
+	}
+	applyBool(norm.PreviewPathFallbackEnabled, &merged.PreviewPathFallbackEnabled)
+	applyBool(norm.PreviewSharingEnabled, &merged.PreviewSharingEnabled)
+	if err := applyRange(norm.MaxWorkspaceUploadBytes, &merged.MaxWorkspaceUploadBytes, 1*1024*1024, 2*1024*1024*1024, "maxWorkspaceUploadBytes must be between 1 MiB and 2 GiB"); err != nil {
+		return DynamicOverrides{}, Config{}, err
+	}
 
 	if norm.OIDCIssuer != nil {
 		v := strings.TrimSpace(*norm.OIDCIssuer)

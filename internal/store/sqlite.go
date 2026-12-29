@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 4
+const currentSchemaVersion = 5
 
 // sqliteTimeFormat uses fixed-width UTC RFC3339 nanoseconds so SQLite TEXT comparisons
 // match chronological order even on exact whole seconds (where time.RFC3339Nano omits ".000").
@@ -157,6 +157,7 @@ CREATE TABLE IF NOT EXISTS tenants (
 	disk_quota_bytes INTEGER NOT NULL,
 	llm_token_quota INTEGER NOT NULL DEFAULT 0,
 	llm_tokens_used INTEGER NOT NULL DEFAULT 0,
+	preview_slug TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -239,6 +240,22 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires
 	ON admin_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS preview_shares (
+	share_id TEXT PRIMARY KEY,
+	token_hash TEXT NOT NULL UNIQUE,
+	tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+	agent_type TEXT NOT NULL DEFAULT 'dsh',
+	port INTEGER NOT NULL,
+	label TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	revoked_at TEXT,
+	last_used_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_preview_shares_tenant
+	ON preview_shares(tenant_id, agent_type, revoked_at, expires_at);
 `
 	if _, err := db.Exec(ddl); err != nil {
 		return fmt.Errorf("store: migrate schema: %w", err)
@@ -257,6 +274,11 @@ CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires
 	}
 	if userVersion < 3 {
 		if err := migrateInstancesCompositeKey(db); err != nil {
+			return err
+		}
+	}
+	if userVersion < 5 {
+		if err := migrateTenantsPreviewSlug(db); err != nil {
 			return err
 		}
 	}
@@ -361,6 +383,78 @@ CREATE INDEX IF NOT EXISTS idx_instances_schedule
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: commit instances migration: %w", err)
+	}
+	return nil
+}
+
+func migrateTenantsPreviewSlug(db *sql.DB) error {
+	hasCol, err := tableHasColumn(db, "tenants", "preview_slug")
+	if err != nil {
+		return fmt.Errorf("store: inspect tenants columns: %w", err)
+	}
+	if !hasCol {
+		if _, err := db.Exec(`ALTER TABLE tenants ADD COLUMN preview_slug TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("store: add tenants.preview_slug: %w", err)
+		}
+	}
+
+	rows, err := db.Query(`SELECT tenant_id FROM tenants WHERE preview_slug = '' ORDER BY tenant_id ASC`)
+	if err != nil {
+		return fmt.Errorf("store: list tenants missing preview_slug: %w", err)
+	}
+	var missing []string
+	for rows.Next() {
+		var tid string
+		if err := rows.Scan(&tid); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("store: scan tenant missing preview_slug: %w", err)
+		}
+		missing = append(missing, tid)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if len(missing) > 0 {
+		tx, err := db.Begin()
+		if err != nil {
+			return fmt.Errorf("store: begin preview_slug backfill: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		for _, tid := range missing {
+			var assigned bool
+			for salt := 0; salt < 16; salt++ {
+				slug := GeneratePreviewSlug(tid, salt)
+				var exists int
+				err := tx.QueryRow(`SELECT 1 FROM tenants WHERE preview_slug = ?`, slug).Scan(&exists)
+				if errors.Is(err, sql.ErrNoRows) {
+					if _, uErr := tx.Exec(`UPDATE tenants SET preview_slug = ? WHERE tenant_id = ?`, slug, tid); uErr != nil {
+						return fmt.Errorf("store: backfill preview_slug for %s: %w", tid, uErr)
+					}
+					assigned = true
+					break
+				}
+				if err != nil {
+					return fmt.Errorf("store: check preview_slug collision: %w", err)
+				}
+			}
+			if !assigned {
+				return fmt.Errorf("store: failed to assign unique preview_slug for %s", tid)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("store: commit preview_slug backfill: %w", err)
+		}
+	}
+
+	if _, err := db.Exec(`
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_preview_slug
+	ON tenants(preview_slug)
+	WHERE preview_slug != ''
+`); err != nil {
+		return fmt.Errorf("store: create idx_tenants_preview_slug: %w", err)
 	}
 	return nil
 }

@@ -11,8 +11,20 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { inspectCloudGuestStatus } from './activity.ts'
+import {
+  DEFAULT_PORTS_PATH,
+  DEFAULT_PORT_PROXY_PREFIX,
+  DEFAULT_PORT_WS_PATH,
+  PREVIEW_PATH_HEADER,
+  PREVIEW_PORT_HEADER,
+  discoverListeningPorts,
+  parsePortProxyPath,
+  proxyPortHttp,
+  proxyPortUpgrade,
+} from './port-proxy.ts'
 
 export type { CloudGuestActivityBreakdown, CloudGuestStatusSnapshot } from './activity.ts'
+export type { DiscoveredPort } from './port-proxy.ts'
 
 /** Stable Cordis plugin name. */
 export const name = 'cloud-guest'
@@ -106,9 +118,22 @@ function matchesSecret(actualValue: string | undefined, expected: Buffer): boole
   return actual.length === expected.length && timingSafeEqual(actual, expected)
 }
 
+function resolveSelfListenPorts(ctx: Context): Set<number> {
+  const blocked = new Set<number>()
+  const webServer = (ctx as unknown as { webServer?: { port?: number } }).webServer
+  if (typeof webServer?.port === 'number' && Number.isInteger(webServer.port) && webServer.port > 0) {
+    blocked.add(webServer.port)
+  }
+  const envPort = Number(process.env.PORT || 0)
+  if (Number.isInteger(envPort) && envPort > 0) {
+    blocked.add(envPort)
+  }
+  return blocked
+}
+
 /**
- * Mount the cloud gateway authentication provider and the orchestrator status probe on the Host.
- * @param ctx - Plugin scope owning the owner Peer, authentication provider, and status route.
+ * Mount the cloud gateway authentication provider, orchestrator status probe, and port preview tunnel on the Host.
+ * @param ctx - Plugin scope owning the owner Peer, authentication provider, and status/preview routes.
  * @param config - Validated secret file path, header name, and status route pathname.
  */
 export function apply(ctx: Context, config: Config): void {
@@ -123,6 +148,34 @@ export function apply(ctx: Context, config: Config): void {
       return matchesSecret(candidate, expectedSecret) ? peer : undefined
     },
   })
+
+  // Prepend webserver/authorize bail listener so secret-authenticated internal port-preview routes
+  // bypass DSH's client-connection Origin/Host checks (e.g. when previewing via a separate subdomain).
+  const ctxAny = ctx as unknown as {
+    on?: (event: string, listener: (request: { url?: URL; headers?: Record<string, string | readonly string[] | undefined> }) => unknown, opts?: { prepend?: boolean }) => void
+    webServer: {
+      register: (opts: { kind: 'exact' | 'prefix'; path: string; auth: string; handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void | Promise<void> }) => void
+      registerUpgrade?: (opts: { path: string; auth: string; handler: (req: import('node:http').IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => void }) => void
+    }
+  }
+  if (typeof ctxAny.on === 'function') {
+    ctxAny.on(
+      'webserver/authorize',
+      (request) => {
+        const pathname = request?.url?.pathname || ''
+        if (
+          pathname !== DEFAULT_PORTS_PATH &&
+          pathname !== DEFAULT_PORT_WS_PATH &&
+          !pathname.startsWith(DEFAULT_PORT_PROXY_PREFIX)
+        ) {
+          return undefined
+        }
+        const candidate = request?.headers ? readSingleHeader(request.headers, headerName) : undefined
+        return matchesSecret(candidate, expectedSecret) ? { kind: 'allow' } : { kind: 'deny', status: 401 }
+      },
+      { prepend: true },
+    )
+  }
 
   ctx.webServer.register({
     kind: 'exact',
@@ -167,4 +220,73 @@ export function apply(ctx: Context, config: Config): void {
       res.end(body)
     },
   })
+
+  ctx.webServer.register({
+    kind: 'exact',
+    path: DEFAULT_PORTS_PATH,
+    auth: 'anonymous',
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, { allow: 'GET, HEAD', 'cache-control': 'no-store' })
+        res.end()
+        return
+      }
+      const candidate = readSingleHeader(req.headers, headerName)
+      if (!matchesSecret(candidate, expectedSecret)) {
+        res.writeHead(401, { 'cache-control': 'no-store' })
+        res.end()
+        return
+      }
+      const ports = await discoverListeningPorts(resolveSelfListenPorts(ctx))
+      const body = JSON.stringify({ ports })
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': String(Buffer.byteLength(body)),
+        'cache-control': 'no-store',
+      })
+      if (req.method === 'HEAD') {
+        res.end()
+        return
+      }
+      res.end(body)
+    },
+  })
+
+  ctx.webServer.register({
+    kind: 'prefix',
+    path: DEFAULT_PORT_PROXY_PREFIX,
+    auth: 'anonymous',
+    handler: (req, res) => {
+      const candidate = readSingleHeader(req.headers, headerName)
+      if (!matchesSecret(candidate, expectedSecret)) {
+        res.writeHead(401, { 'cache-control': 'no-store' })
+        res.end()
+        return
+      }
+      const blocked = resolveSelfListenPorts(ctx)
+      const parsed = parsePortProxyPath(req.url, blocked)
+      proxyPortHttp(req, res, parsed?.port, parsed?.forwardPath || '/', blocked)
+    },
+  })
+
+  if (typeof ctxAny.webServer?.registerUpgrade === 'function') {
+    ctxAny.webServer.registerUpgrade({
+      path: DEFAULT_PORT_WS_PATH,
+      auth: 'anonymous',
+      handler: (req, socket, head) => {
+        const candidate = readSingleHeader(req.headers, headerName)
+        if (!matchesSecret(candidate, expectedSecret)) {
+          if (!socket.destroyed) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n')
+            socket.destroy()
+          }
+          return
+        }
+        const blocked = resolveSelfListenPorts(ctx)
+        const targetPort = readSingleHeader(req.headers, PREVIEW_PORT_HEADER)
+        const forwardPath = readSingleHeader(req.headers, PREVIEW_PATH_HEADER) || '/'
+        proxyPortUpgrade(req, socket, head, targetPort, forwardPath, blocked)
+      },
+    })
+  }
 }

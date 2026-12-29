@@ -77,14 +77,14 @@ function makeConfigResponse(overrides = {}) {
 }
 
 describe('CONFIG_FIELDS catalog integrity', () => {
-  it('contains exactly 33 unique fields across 4 groups with 12 essential fields', () => {
-    assert.equal(CONFIG_FIELDS.length, 33);
-    assert.equal(Object.keys(FIELD_BY_KEY).length, 33);
+  it('contains exactly 37 unique fields across 4 groups with 13 essential fields', () => {
+    assert.equal(CONFIG_FIELDS.length, 37);
+    assert.equal(Object.keys(FIELD_BY_KEY).length, 37);
     assert.deepEqual(CONFIG_GROUPS, ['lifecycle', 'quotas', 'network', 'auth']);
 
     const byGroup = CONFIG_GROUPS.map((g) => CONFIG_FIELDS.filter((f) => f.group === g).length);
-    assert.deepEqual(byGroup, [7, 7, 8, 11]);
-    assert.equal(CONFIG_FIELDS.filter((f) => f.essential).length, 12);
+    assert.deepEqual(byGroup, [7, 8, 11, 11]);
+    assert.equal(CONFIG_FIELDS.filter((f) => f.essential).length, 13);
 
     for (const f of CONFIG_FIELDS) {
       assert.ok(EFFECT_META[f.effect], `missing EFFECT_META for ${f.key}`);

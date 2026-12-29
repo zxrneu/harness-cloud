@@ -42,6 +42,7 @@ var (
 func init() {
 	composed, err := composeWorkspaceShell(
 		webassets.CloudCommonJS,
+		webassets.WorkspaceFilesUIJS,
 		workspaceShellCSSRaw,
 		workspaceShellHTMLRaw,
 		workspaceShellJSRaw,
@@ -58,7 +59,7 @@ func init() {
 // composeWorkspaceShell wraps shared helpers, Shadow DOM CSS/HTML, and shell logic
 // into a single classic IIFE so the host page receives one CSP-safe script with zero
 // global leaks onto window/globalThis.
-func composeWorkspaceShell(commonJS, cssRaw, htmlRaw, shellJS []byte) ([]byte, error) {
+func composeWorkspaceShell(commonJS, filesUIJS, cssRaw, htmlRaw, shellJS []byte) ([]byte, error) {
 	cssJSON, err := json.Marshal(string(cssRaw))
 	if err != nil {
 		return nil, err
@@ -69,10 +70,13 @@ func composeWorkspaceShell(commonJS, cssRaw, htmlRaw, shellJS []byte) ([]byte, e
 	}
 
 	var buf bytes.Buffer
-	buf.Grow(len(commonJS) + len(cssJSON) + len(htmlJSON) + len(shellJS) + 256)
+	buf.Grow(len(commonJS) + len(filesUIJS) + len(cssJSON) + len(htmlJSON) + len(shellJS) + 512)
 	buf.WriteString("(function () {\n'use strict';\n")
 	buf.WriteString("const __common = (function () {\n  const module = { exports: {} };\n  const exports = module.exports;\n")
 	buf.Write(commonJS)
+	buf.WriteString("\n  return module.exports;\n})();\n")
+	buf.WriteString("const __filesUI = (function () {\n  const module = { exports: {} };\n  const exports = module.exports;\n")
+	buf.Write(filesUIJS)
 	buf.WriteString("\n  return module.exports;\n})();\n")
 	buf.WriteString("const __styles = ")
 	buf.Write(cssJSON)
@@ -81,7 +85,7 @@ func composeWorkspaceShell(commonJS, cssRaw, htmlRaw, shellJS []byte) ([]byte, e
 	buf.Write(htmlJSON)
 	buf.WriteString(";\n")
 	buf.Write(shellJS)
-	buf.WriteString("\ninitDshCloudShell(__common, __styles, __templateHTML);\n})();\n")
+	buf.WriteString("\ninitDshCloudShell(__common, __styles, __templateHTML, __filesUI);\n})();\n")
 	return buf.Bytes(), nil
 }
 

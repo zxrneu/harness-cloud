@@ -27,6 +27,7 @@ export type DynamicFieldKey =
   | 'defaultLlmTokenQuota'
   | 'maxRunningInstances'
   | 'maxImportArchiveBytes'
+  | 'maxWorkspaceUploadBytes'
   | 'outboundHttpProxy'
   | 'containerImage'
   | 'piEnabled'
@@ -39,6 +40,9 @@ export type DynamicFieldKey =
   | 'allowSelfRegistration'
   | 'workspaceShellEnabled'
   | 'allowUserLogs'
+  | 'previewBaseDomain'
+  | 'previewPathFallbackEnabled'
+  | 'previewSharingEnabled'
   | 'sessionTtl'
   | 'rememberSessionTtl'
   | 'oidcIssuer'
@@ -91,6 +95,7 @@ export interface DynamicConfigView {
   defaultLlmTokenQuota: number;
   maxRunningInstances: number;
   maxImportArchiveBytes: number;
+  maxWorkspaceUploadBytes: number;
   outboundHttpProxy: string;
   containerImage: string;
   piEnabled: boolean;
@@ -103,6 +108,9 @@ export interface DynamicConfigView {
   allowSelfRegistration: boolean;
   workspaceShellEnabled: boolean;
   allowUserLogs: boolean;
+  previewBaseDomain: string;
+  previewPathFallbackEnabled: boolean;
+  previewSharingEnabled: boolean;
   sessionTtl: string;
   rememberSessionTtl: string;
   oidcIssuer: string;
