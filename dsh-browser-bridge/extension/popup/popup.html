@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DSH Browser Bridge</title>
+    <link rel="stylesheet" href="./popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="title-row">
+        <span id="status-dot" class="dot dot-disconnected" aria-hidden="true"></span>
+        <h1>DSH Browser Bridge</h1>
+        <span id="mode-pill" class="pill">native</span>
+      </div>
+      <div id="status-text" class="status-sub">未连接</div>
+    </header>
+
+    <div id="banner" class="banner" hidden role="alert"></div>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>连接与配对</h2>
+        <div class="btn-row">
+          <button id="btn-connect" class="btn btn-primary" type="button">连接</button>
+          <button id="btn-disconnect" class="btn btn-ghost" type="button" hidden>断开</button>
+        </div>
+      </div>
+
+      <button id="btn-pair-active" class="btn btn-secondary btn-full" type="button">
+        从当前 DSH 页面一键配对
+      </button>
+
+      <label class="field">
+        <span>或粘贴配对码（`dsh-bridge-pair:...`）</span>
+        <div class="inline-form">
+          <input id="input-pair-code" type="password" placeholder="dsh-bridge-pair:..." autocomplete="off" />
+          <button id="btn-apply-pair" class="btn btn-primary" type="button">配对</button>
+        </div>
+      </label>
+
+      <details class="manual-details">
+        <summary>手动填写地址与 Token</summary>
+        <label class="field">
+          <span>WebSocket 地址</span>
+          <input id="input-ws-url" type="url" placeholder="wss://cloud.example.com/u/alice/_browser_bridge/ws" />
+        </label>
+        <label class="field">
+          <span>Pairing Token</span>
+          <input id="input-token" type="password" placeholder="dshbb_v1_..." autocomplete="off" />
+        </label>
+        <button id="btn-save-manual" class="btn btn-primary btn-full" type="button">保存并连接</button>
+      </details>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>DSH 托管标签页</h2>
+        <button id="btn-authorize-tab" class="btn btn-primary" type="button">加入当前页</button>
+      </div>
+      <p class="hint">仅蓝色 <strong>DSH</strong> 标签组内的页面可被 Agent 访问，其他个人页面完全隔离。</p>
+      <ul id="tab-list" class="tab-list"></ul>
+    </section>
+
+    <section class="card">
+      <h2>安全能力开关（扩展端硬拦截）</h2>
+      <div class="toggles">
+        <label class="toggle-row">
+          <span>允许网页交互（点击 / 输入 / 导航）</span>
+          <input id="cap-interaction" type="checkbox" />
+        </label>
+        <label class="toggle-row">
+          <span>允许读取调试信息（Console / Network / DOM）</span>
+          <input id="cap-debug" type="checkbox" />
+        </label>
+        <label class="toggle-row warn-row">
+          <span>允许双向文件互通（上传 / 导出回传）</span>
+          <input id="cap-file" type="checkbox" />
+        </label>
+        <label class="toggle-row warn-row">
+          <span>允许执行任意 JS（`Runtime.evaluate`）</span>
+          <input id="cap-eval" type="checkbox" />
+        </label>
+        <label class="toggle-row warn-row">
+          <span>允许读取 Cookie</span>
+          <input id="cap-cookies" type="checkbox" />
+        </label>
+      </div>
+      <label class="field">
+        <span>禁止访问域名（逗号分隔，如 `*.bank.com, pay.example.com`）</span>
+        <div class="inline-form">
+          <input id="input-blocked" type="text" placeholder="*.bank.com, internal.secret" />
+          <button id="btn-save-caps" class="btn btn-ghost" type="button">保存</button>
+        </div>
+      </label>
+    </section>
+
+    <section id="transfers-card" class="card" hidden>
+      <h2>近期文件传输</h2>
+      <ul id="transfer-list" class="transfer-list"></ul>
+    </section>
+
+    <script type="module" src="./popup.js"></script>
+  </body>
+</html>

@@ -34,6 +34,7 @@ type Proxy struct {
 	wakeHoldTimeoutNs     atomic.Int64
 	workspaceShellEnabled atomic.Bool
 	guestWakeLimiter      *guestWakeLimiter
+	bridgeLimiter         *auth.RateLimiter
 }
 
 // NewProxy constructs a multi-tenant, multi-workspace reverse proxy.
@@ -46,6 +47,7 @@ func NewProxy(a *auth.Authenticator, m *orchestrator.Manager, isPublicHTTPS bool
 		manager:          m,
 		isPublicHTTPS:    isPublicHTTPS,
 		guestWakeLimiter: newGuestWakeLimiter(guestWakeWindow, guestWakeLimit),
+		bridgeLimiter:    auth.NewRateLimiter(60, time.Minute, 4096),
 	}
 	p.wakeHoldTimeoutNs.Store(int64(wakeHoldTimeout))
 	p.workspaceShellEnabled.Store(true)
@@ -105,6 +107,10 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 	// Passive background polls (e.g. experimental-inspector bootstrap retries from an idle tab)
 	// also skip session sliding so idle background tabs do not churn session state.
 	wsUpgrade := isWebSocketUpgrade(r)
+	if slash >= 0 && isBrowserBridgeRoute(cleanPath, wsUpgrade) {
+		p.serveBrowserBridge(w, r, tenantID, cleanPath, forwardPath, wsUpgrade)
+		return
+	}
 	passivePoll := !wsUpgrade && slash >= 0 && isPassiveBackgroundPoll(r, cleanPath)
 	var (
 		principal auth.Principal

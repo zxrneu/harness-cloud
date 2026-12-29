@@ -29,10 +29,17 @@ build-admin-ui:
 	$(NPM) --prefix internal/admin/frontend run typecheck
 	$(NPM) --prefix internal/admin/frontend run build
 
-test-js: build-admin-ui
+test-js: build-admin-ui test-browser-bridge
 	$(NODE) --test pi-guest-shim/tests/shim.test.mjs
 	$(NODE) --test internal/webassets/tests/cloud-common.test.mjs
 	$(NODE) --test internal/admin/frontend/tests/*.test.mjs
+
+test-browser-bridge:
+	$(NODE) dsh-browser-bridge/scripts/sync-shared.mjs --check
+	$(NODE) dsh-browser-bridge/scripts/pack-extension.mjs --check
+	$(NODE) --test dsh-browser-bridge/packages/protocol/tests/*.test.mjs
+	$(NODE) --test dsh-browser-bridge/extension/tests/*.test.mjs
+	$(NODE) --test dsh-browser-bridge/plugin/tests/*.test.mjs
 
 check-admin-assets: build-admin-ui
 	git diff --exit-code internal/admin/assets

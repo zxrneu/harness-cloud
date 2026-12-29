@@ -26,6 +26,17 @@ if [[ -d "${CLOUD_GUEST_SRC}" ]]; then
   fi
 fi
 
+BROWSER_BRIDGE_LINK="${PROFILE_SCOPE_DIR}/dsh-browser-bridge"
+BROWSER_BRIDGE_SRC="${DSH_CLOUD_ROOT}/dsh-browser-bridge/plugin"
+if [[ -d "${BROWSER_BRIDGE_SRC}" ]]; then
+  if [[ ! -L "${BROWSER_BRIDGE_LINK}" && ! -e "${BROWSER_BRIDGE_LINK}" ]] || [[ -L "${BROWSER_BRIDGE_LINK}" && ! -e "${BROWSER_BRIDGE_LINK}" ]]; then
+    mkdir -p "${PROFILE_SCOPE_DIR}"
+    ln -sfn "${BROWSER_BRIDGE_SRC}" "${BROWSER_BRIDGE_LINK}"
+  fi
+else
+  export DSH_CLOUD_BROWSER_BRIDGE_DISABLED=1
+fi
+
 BIND_HOST="${DSH_CLOUD_BIND_HOST:-$(hostname -i 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}')}"
 if [[ -z "${BIND_HOST}" || "${BIND_HOST}" == "0.0.0.0" || "${BIND_HOST}" == "::" || "${BIND_HOST}" == "127.0.0.1" ]]; then
   if command -v ip >/dev/null 2>&1; then

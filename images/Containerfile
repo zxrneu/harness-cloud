@@ -77,8 +77,10 @@ RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; 
     && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*
 
-# Global pnpm for DSH plugin-manager (`pnpm view` / `pnpm add`) and Node.js workspaces.
-RUN npm install -g --registry="${NPM_REGISTRY}" "pnpm@${PNPM_VERSION}" \
+# Global pnpm for DSH plugin-manager (`pnpm view` / `pnpm add`) and lightweight JS-only @playwright/mcp
+# (skips Chromium browser binary download so cdp-relay mode attaches to the user's local Chrome with zero wait).
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+RUN npm install -g --registry="${NPM_REGISTRY}" "pnpm@${PNPM_VERSION}" @playwright/mcp \
     && npm cache clean --force
 
 # Desktop-equivalent Python scientific & Office authoring libraries (mirrors dsh-primary-runtime)
@@ -130,6 +132,7 @@ COPY apps/web/dist ./apps/web/dist
 COPY --from=dsh_cloud images/entrypoint.sh /usr/local/bin/dsh-cloud-entrypoint
 COPY --from=dsh_cloud images/cloud-guest.patch.yml /opt/dsh-cloud/images/cloud-guest.patch.yml
 COPY --from=dsh_cloud guest-plugin /opt/dsh-cloud/guest-plugin
+COPY --from=dsh_cloud dsh-browser-bridge/plugin /opt/dsh-cloud/dsh-browser-bridge/plugin
 
 RUN chmod 0755 /usr/local/bin/dsh-cloud-entrypoint
 

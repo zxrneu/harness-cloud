@@ -92,6 +92,19 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 			return nil, fmt.Errorf("local: symlink cloud-guest: %w", err)
 		}
 	}
+	browserBridgeSrc := filepath.Join(cloudRoot, "dsh-browser-bridge", "plugin")
+	browserBridgeAvailable := false
+	if fi, statErr := os.Stat(browserBridgeSrc); statErr == nil && fi.IsDir() {
+		browserBridgeAvailable = true
+		browserBridgeLink := filepath.Join(profileScope, "dsh-browser-bridge")
+		if target, err := os.Readlink(browserBridgeLink); err != nil || target != browserBridgeSrc {
+			_ = os.RemoveAll(browserBridgeLink)
+			if err := os.Symlink(browserBridgeSrc, browserBridgeLink); err != nil {
+				_ = os.RemoveAll(secretDir)
+				return nil, fmt.Errorf("local: symlink browser-bridge: %w", err)
+			}
+		}
+	}
 
 	port, err := pickFreeLoopbackPort()
 	if err != nil {
@@ -140,6 +153,9 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 		"DEEPSEEK_API_KEY="+spec.LLMVirtualToken,
 		"DEEPSEEK_BASE_URL="+spec.LLMProxyBaseURL,
 	)
+	if !browserBridgeAvailable {
+		cmd.Env = append(cmd.Env, "DSH_CLOUD_BROWSER_BRIDGE_DISABLED=1")
+	}
 	ringBuf := newLogRingBuffer(1000, 256*1024)
 	d.mu.Lock()
 	d.logs[spec.TenantID] = ringBuf
