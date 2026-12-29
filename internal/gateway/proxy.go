@@ -303,6 +303,9 @@ func (p *Proxy) proxyHTTPWithShell(
 					return err
 				}
 			}
+			if touchTraffic {
+				wrapStreamingBodyTouch(resp, func() { p.manager.TouchTrafficForAgent(tenantID, agentType) })
+			}
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
@@ -414,8 +417,10 @@ func (p *Proxy) proxyWebSocket(
 		return
 	}
 
+	// http.ReadResponse above already consumed the 101 Switching Protocols response headers,
+	// so both directions start directly on raw RFC 6455 WebSocket frames.
 	clientTracker := newWSFrameActivityTracker(false)
-	upstreamTracker := newWSFrameActivityTracker(true)
+	upstreamTracker := newWSFrameActivityTracker(false)
 
 	// Flush any server WebSocket frames already buffered behind the 101 response headers.
 	if upReader.Buffered() > 0 {
@@ -469,6 +474,8 @@ func (p *Proxy) proxyWebSocket(
 	<-done
 }
 
+var streamTouchInterval = 5 * time.Second
+
 func copyWSWithTouch(dst io.Writer, src io.Reader, tracker *wsFrameActivityTracker, touch func()) {
 	buf := make([]byte, 32*1024)
 	lastTouch := time.Time{}
@@ -478,7 +485,7 @@ func copyWSWithTouch(dst io.Writer, src io.Reader, tracker *wsFrameActivityTrack
 			if _, wErr := dst.Write(buf[:n]); wErr != nil {
 				return
 			}
-			if tracker.feed(buf[:n]) && time.Since(lastTouch) >= 5*time.Second {
+			if tracker.feed(buf[:n]) && time.Since(lastTouch) >= streamTouchInterval {
 				touch()
 				lastTouch = time.Now()
 			}
@@ -487,6 +494,75 @@ func copyWSWithTouch(dst io.Writer, src io.Reader, tracker *wsFrameActivityTrack
 			return
 		}
 	}
+}
+
+func wrapStreamingBodyTouch(resp *http.Response, touch func()) {
+	if resp == nil || resp.Body == nil || touch == nil {
+		return
+	}
+	isSSE := strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))), "text/event-stream")
+	if !isSSE && resp.ContentLength >= 0 {
+		return
+	}
+	resp.Body = &httpStreamTouchReader{
+		rc:          resp.Body,
+		isSSE:       isSSE,
+		atLineStart: true,
+		touch:       touch,
+	}
+}
+
+// httpStreamTouchReader refreshes tenant activity while long-lived streaming HTTP/SSE
+// responses emit real payload data, while ignoring SSE comment keepalives (": ping\n\n")
+// so idle browser tabs do not defeat scale-to-zero.
+type httpStreamTouchReader struct {
+	rc            io.ReadCloser
+	isSSE         bool
+	atLineStart   bool
+	inCommentLine bool
+	lastTouch     time.Time
+	touch         func()
+}
+
+func (r *httpStreamTouchReader) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if n > 0 && r.recordActivity(p[:n]) && time.Since(r.lastTouch) >= streamTouchInterval {
+		r.touch()
+		r.lastTouch = time.Now()
+	}
+	return n, err
+}
+
+func (r *httpStreamTouchReader) Close() error {
+	return r.rc.Close()
+}
+
+func (r *httpStreamTouchReader) recordActivity(data []byte) bool {
+	if !r.isSSE {
+		return len(data) > 0
+	}
+	activity := false
+	for _, b := range data {
+		if b == '\r' || b == '\n' {
+			r.atLineStart = true
+			r.inCommentLine = false
+			continue
+		}
+		if r.atLineStart {
+			r.atLineStart = false
+			if b == ':' {
+				r.inCommentLine = true
+				continue
+			}
+			r.inCommentLine = false
+			activity = true
+			continue
+		}
+		if !r.inCommentLine {
+			activity = true
+		}
+	}
+	return activity
 }
 
 type wsParseState uint8

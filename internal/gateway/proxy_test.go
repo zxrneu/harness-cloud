@@ -23,9 +23,10 @@ import (
 )
 
 type proxyTestDriver struct {
-	dataDir      string
-	upstreamHost string
-	servers      map[string]*httptest.Server
+	dataDir       string
+	upstreamHost  string
+	servers       map[string]*httptest.Server
+	customHandler http.HandlerFunc
 }
 
 func (d *proxyTestDriver) Name() string { return "test" }
@@ -48,6 +49,10 @@ func (d *proxyTestDriver) Start(_ context.Context, spec runtime.StartSpec) (*run
 		}
 		if r.Header.Get(orchestrator.GatewaySecretHeader) != spec.GatewaySecret {
 			http.Error(w, "bad gateway secret", http.StatusUnauthorized)
+			return
+		}
+		if d.customHandler != nil {
+			d.customHandler(w, r)
 			return
 		}
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
@@ -836,5 +841,255 @@ func TestGatewayHeadDoesNotWakeAndCapacityCapRecordsLastError(t *testing.T) {
 	}
 	if !strings.Contains(status.LastError, "maximum running instances") {
 		t.Fatalf("expected bob LastError to mention capacity limit, got %q", status.LastError)
+	}
+}
+
+func TestProxyWebSocketDownstreamDataTouchesTrafficAndIgnoresPing(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	cfg.BootTimeout = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+
+	sendPing := make(chan struct{})
+	sendText := make(chan struct{})
+	doneServer := make(chan struct{})
+
+	drv := &proxyTestDriver{
+		dataDir: dir,
+		customHandler: func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSet-Cookie: ws_sid=1; Path=/\r\n\r\n")
+			_ = rw.Flush()
+			<-sendPing
+			// Server -> client Ping control frame (0x89 0x00): must NOT count as activity.
+			_, _ = rw.Write([]byte{0x89, 0x00})
+			_ = rw.Flush()
+			<-sendText
+			// Server -> client Text data frame (0x81 0x05 "hello"): MUST refresh LastTrafficAt.
+			_, _ = rw.Write([]byte{0x81, 0x05, 'h', 'e', 'l', 'l', 'o'})
+			_ = rw.Flush()
+			<-doneServer
+		},
+	}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	defer mgr.Shutdown(context.Background())
+
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
+	aliceTok, _, _ := authenticator.IssueSessionToken("alice", "alice")
+	proxy := NewProxy(authenticator, mgr, true, 5*time.Second)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/u/", proxy.ServeTenant)
+	gw := httptest.NewServer(mux)
+	defer gw.Close()
+
+	if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+		t.Fatalf("EnsureRunning alice: %v", err)
+	}
+
+	conn, err := net.DialTimeout("tcp", gw.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial gateway: %v", err)
+	}
+	defer conn.Close()
+	defer close(doneServer)
+
+	reqRaw := "GET /u/alice/ws HTTP/1.1\r\nHost: cloud.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAuthorization: Bearer " + aliceTok + "\r\n\r\n"
+	if _, err := io.WriteString(conn, reqRaw); err != nil {
+		t.Fatalf("write upgrade req: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read 101 response: %v", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 Switching Protocols, got %d", resp.StatusCode)
+	}
+	if gotCookie := resp.Header.Get("Set-Cookie"); !strings.Contains(gotCookie, "Path=/u/alice/") {
+		t.Fatalf("expected rewritten Set-Cookie path, got %q", gotCookie)
+	}
+
+	// Capture traffic timestamp after 101 handshake, then wait slightly and send a server Ping.
+	stAfterHandshake, err := mgr.Status(context.Background(), "alice")
+	if err != nil {
+		t.Fatalf("Status after handshake: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	close(sendPing)
+	pingBuf := make([]byte, 2)
+	if _, err := io.ReadFull(br, pingBuf); err != nil {
+		t.Fatalf("read ping frame: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	stAfterPing, err := mgr.Status(context.Background(), "alice")
+	if err != nil {
+		t.Fatalf("Status after ping: %v", err)
+	}
+	if !stAfterPing.LastTrafficAt.Equal(stAfterHandshake.LastTrafficAt) {
+		t.Fatalf("server WS Ping must not advance LastTrafficAt: before=%v after=%v", stAfterHandshake.LastTrafficAt, stAfterPing.LastTrafficAt)
+	}
+
+	// Now send a real server Text data frame; LastTrafficAt must advance.
+	close(sendText)
+	textBuf := make([]byte, 7)
+	if _, err := io.ReadFull(br, textBuf); err != nil {
+		t.Fatalf("read text frame: %v", err)
+	}
+	if string(textBuf[2:]) != "hello" {
+		t.Fatalf("unexpected text frame payload %q", string(textBuf[2:]))
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		stAfterText, err := mgr.Status(context.Background(), "alice")
+		if err != nil {
+			t.Fatalf("Status after text: %v", err)
+		}
+		if stAfterText.LastTrafficAt.After(stAfterHandshake.LastTrafficAt) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server WS Text frame did not advance LastTrafficAt: before=%v after=%v", stAfterHandshake.LastTrafficAt, stAfterText.LastTrafficAt)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestProxyHTTPSSEIgnoresCommentKeepalivesAndTouchesOnData(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.PublicBaseURL = "https://cloud.example.com"
+	cfg.BootTimeout = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	llm, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+
+	headersSent := make(chan struct{})
+	sendComment := make(chan struct{})
+	sendEvent := make(chan struct{})
+	doneStream := make(chan struct{})
+
+	drv := &proxyTestDriver{
+		dataDir: dir,
+		customHandler: func(w http.ResponseWriter, r *http.Request) {
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "no flusher", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher.Flush()
+			close(headersSent)
+
+			<-sendComment
+			_, _ = io.WriteString(w, ": keepalive\n\n")
+			flusher.Flush()
+
+			<-sendEvent
+			_, _ = io.WriteString(w, "data: {\"delta\":\"hello\"}\n\n")
+			flusher.Flush()
+
+			<-doneStream
+		},
+	}
+	mgr := orchestrator.NewManager(cfg, st, drv, llm, nil)
+	defer mgr.Shutdown(context.Background())
+
+	authenticator := auth.New(auth.Options{SigningSecret: cfg.AuthSigningSecret})
+	aliceTok, _, _ := authenticator.IssueSessionToken("alice", "alice")
+	proxy := NewProxy(authenticator, mgr, true, 5*time.Second)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/u/", proxy.ServeTenant)
+	gw := httptest.NewServer(mux)
+	defer gw.Close()
+	defer close(doneStream)
+
+	if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+		t.Fatalf("EnsureRunning alice: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, gw.URL+"/u/alice/events", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+aliceTok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /u/alice/events: %v", err)
+	}
+	defer resp.Body.Close()
+	<-headersSent
+
+	br := bufio.NewReader(resp.Body)
+	stAfterHeaders, err := mgr.Status(context.Background(), "alice")
+	if err != nil {
+		t.Fatalf("Status after headers: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	// Comment-only SSE heartbeat must NOT advance LastTrafficAt.
+	close(sendComment)
+	line1, err := br.ReadString('\n')
+	if err != nil || strings.TrimSpace(line1) != ": keepalive" {
+		t.Fatalf("read SSE comment: line=%q err=%v", line1, err)
+	}
+	_, _ = br.ReadString('\n')
+	time.Sleep(15 * time.Millisecond)
+	stAfterComment, err := mgr.Status(context.Background(), "alice")
+	if err != nil {
+		t.Fatalf("Status after comment: %v", err)
+	}
+	if !stAfterComment.LastTrafficAt.Equal(stAfterHeaders.LastTrafficAt) {
+		t.Fatalf("SSE comment keepalive must not advance LastTrafficAt: before=%v after=%v", stAfterHeaders.LastTrafficAt, stAfterComment.LastTrafficAt)
+	}
+
+	// Real SSE data event MUST advance LastTrafficAt.
+	close(sendEvent)
+	line2, err := br.ReadString('\n')
+	if err != nil || !strings.HasPrefix(line2, "data:") {
+		t.Fatalf("read SSE data line: line=%q err=%v", line2, err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		stAfterEvent, err := mgr.Status(context.Background(), "alice")
+		if err != nil {
+			t.Fatalf("Status after event: %v", err)
+		}
+		if stAfterEvent.LastTrafficAt.After(stAfterHeaders.LastTrafficAt) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("SSE data event did not advance LastTrafficAt: before=%v after=%v", stAfterHeaders.LastTrafficAt, stAfterEvent.LastTrafficAt)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
