@@ -884,3 +884,53 @@ func TestLookupRSAKeyDiscardsStaleJWKSOnConcurrentURLChange(t *testing.T) {
 		t.Fatal("expected revoked/old key kid-old to be rejected after IdP switch")
 	}
 }
+
+func TestClearSessionAndLoginWorkspaceCookies(t *testing.T) {
+	a := New(Options{SigningSecret: "test-secret"})
+
+	// 1. ClearSessionCookie clears session, roam target, and workspace selection cookies.
+	recClear := httptest.NewRecorder()
+	a.ClearSessionCookie(recClear)
+	cleared := map[string]bool{}
+	for _, c := range recClear.Result().Cookies() {
+		if c.MaxAge < 0 {
+			cleared[c.Name] = true
+		}
+	}
+	for _, name := range []string{SessionCookieName, "dsh_cloud_roam_target", "dsh_cloud_workspace"} {
+		if !cleared[name] {
+			t.Fatalf("ClearSessionCookie must expire %q, got cookies=%+v", name, recClear.Result().Cookies())
+		}
+	}
+
+	// 2. ClearWorkspaceSelectionOnLogin clears both roam target and workspace for "/" or empty next.
+	for _, next := range []string{"", "/", "/w/pi-roam", "/u/alice/"} {
+		rec := httptest.NewRecorder()
+		a.ClearWorkspaceSelectionOnLogin(rec, next)
+		got := map[string]bool{}
+		for _, c := range rec.Result().Cookies() {
+			if c.MaxAge < 0 {
+				got[c.Name] = true
+			}
+		}
+		if !got["dsh_cloud_roam_target"] || !got["dsh_cloud_workspace"] {
+			t.Fatalf("ClearWorkspaceSelectionOnLogin(%q) expected both cookies cleared, got %+v", next, got)
+		}
+	}
+
+	// 3. Returning to a Pi Roam deep path (/w/<uuid>) preserves dsh_cloud_workspace while still clearing roam target.
+	recDeep := httptest.NewRecorder()
+	a.ClearWorkspaceSelectionOnLogin(recDeep, "/w/01a2bb9d-064d-7425-9d24-d668610efe13?tab=1")
+	gotDeep := map[string]bool{}
+	for _, c := range recDeep.Result().Cookies() {
+		if c.MaxAge < 0 {
+			gotDeep[c.Name] = true
+		}
+	}
+	if !gotDeep["dsh_cloud_roam_target"] {
+		t.Fatal("ClearWorkspaceSelectionOnLogin on deep path must still clear dsh_cloud_roam_target")
+	}
+	if gotDeep["dsh_cloud_workspace"] {
+		t.Fatal("ClearWorkspaceSelectionOnLogin on /w/<uuid> must preserve dsh_cloud_workspace")
+	}
+}

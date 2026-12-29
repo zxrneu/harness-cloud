@@ -25,11 +25,33 @@
         </div>
       </div>
 
-      <form method="POST" action="/auth/logout" style="display:flex;gap:0.75rem;">
+      <form id="logout-form" method="POST" action="/auth/logout" style="display:flex;gap:0.75rem;">
         <a href="/account" class="btn btn-secondary" style="flex:1;">取消</a>
         <button type="submit" class="btn btn-danger" style="flex:1;">确认退出</button>
       </form>
     </section>
   </main>
+  <script>
+    (function () {
+      var form = document.getElementById('logout-form');
+      if (!form) return;
+      form.addEventListener('submit', function () {
+        try {
+          localStorage.removeItem('pi.sign-in');
+          localStorage.removeItem('dsh_cloud_roam_active_target');
+          for (var i = localStorage.length - 1; i >= 0; i--) {
+            var k = localStorage.key(i);
+            if (k && k.indexOf('dsh_cloud_roam_token:') === 0) localStorage.removeItem(k);
+          }
+        } catch (_) {}
+        try {
+          sessionStorage.removeItem('pi-roam.page-sign-in');
+          sessionStorage.removeItem('dsh_cloud_roam_auto_sso_ts');
+          sessionStorage.removeItem('dsh_cloud_roam_restore_ts');
+          sessionStorage.removeItem('dsh_cloud_roam_pending_hash');
+        } catch (_) {}
+      });
+    })();
+  </script>
 </body>
 </html>

@@ -386,6 +386,32 @@
     downloadBlob(filename, blob, 1000);
   }
 
+  function clearPiRoamBrowserAuth() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem('pi.sign-in');
+        localStorage.removeItem('dsh_cloud_roam_active_target');
+        const prefix = 'dsh_cloud_roam_token:';
+        const toRemove = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.indexOf(prefix) === 0) toRemove.push(k);
+        }
+        for (let i = 0; i < toRemove.length; i++) {
+          localStorage.removeItem(toRemove[i]);
+        }
+      }
+    } catch (_) {}
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem('pi-roam.page-sign-in');
+        sessionStorage.removeItem('dsh_cloud_roam_auto_sso_ts');
+        sessionStorage.removeItem('dsh_cloud_roam_restore_ts');
+        sessionStorage.removeItem('dsh_cloud_roam_pending_hash');
+      }
+    } catch (_) {}
+  }
+
   return {
     THEME_KEY: THEME_KEY,
     normalizeTheme: normalizeTheme,
@@ -412,5 +438,6 @@
     copyToClipboard: copyToClipboard,
     downloadBlob: downloadBlob,
     downloadTextFile: downloadTextFile,
+    clearPiRoamBrowserAuth: clearPiRoamBrowserAuth,
   };
 });

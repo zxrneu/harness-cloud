@@ -74,10 +74,12 @@ func serveGuestWakingPage(w http.ResponseWriter, tenantID, targetURL string) {
 	if !isSafeRelativeRedirect(targetURL) {
 		targetURL = "/r/" + tenantID + "/"
 	}
+	tenantJSON, _ := json.Marshal(tenantID)
 	statusURLJSON, _ := json.Marshal("/r/" + tenantID + "/_status")
 	targetURLJSON, _ := json.Marshal(targetURL)
 	r := strings.NewReplacer(
 		"{{TENANT_ID}}", html.EscapeString(tenantID),
+		"{{TENANT_ID_JSON}}", string(tenantJSON),
 		"{{STATUS_URL_JSON}}", string(statusURLJSON),
 		"{{TARGET_URL_JSON}}", string(targetURLJSON),
 	)

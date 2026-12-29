@@ -364,6 +364,7 @@ func serveRoamCollabConfirmPage(w http.ResponseWriter, targetTenant, postActionU
 	if !isSafeRelativeRedirect(postActionURL) {
 		postActionURL = "/r/" + targetTenant + "/"
 	}
+	targetJSON, _ := json.Marshal(targetTenant)
 	authHint := "确认后当前浏览器将临时接入对方的 Pi Roam 协作实例。"
 	if isAuthed {
 		authHint = "你当前已登录 Harness Cloud。单域名部署下接入对方协作实例将与当前站点同源运行，仅在信任对方工作区时确认继续。"
@@ -387,12 +388,39 @@ func serveRoamCollabConfirmPage(w http.ResponseWriter, targetTenant, postActionU
         </div>
       </div>
       <div class="alert alert-warn" role="note">` + html.EscapeString(authHint) + `</div>
-      <form method="POST" action="` + html.EscapeString(postActionURL) + `" style="display:flex;gap:0.75rem;">
+      <form id="collab-confirm-form" method="POST" action="` + html.EscapeString(postActionURL) + `" style="display:flex;gap:0.75rem;">
         <a href="/account" class="btn btn-secondary" style="flex:1;">取消</a>
         <button type="submit" class="btn btn-primary" style="flex:1;">确认进入协作</button>
       </form>
     </section>
   </main>
+  <script>
+    (function () {
+      var form = document.getElementById('collab-confirm-form');
+      if (!form) return;
+      var targetTenant = ` + string(targetJSON) + `;
+      var syncActionHash = function () {
+        var h = window.location.hash || '';
+        if (!h || h.charAt(0) !== '#') return '';
+        var act = form.getAttribute('action') || '';
+        if (act && act.indexOf('#') === -1) {
+          form.setAttribute('action', act + h);
+        }
+        return h;
+      };
+      syncActionHash();
+      form.addEventListener('submit', function () {
+        var h = syncActionHash();
+        try {
+          if (h) {
+            sessionStorage.setItem('dsh_cloud_roam_pending_hash', JSON.stringify({ tenant: targetTenant, hash: h }));
+          } else {
+            sessionStorage.removeItem('dsh_cloud_roam_pending_hash');
+          }
+        } catch (_) {}
+      });
+    })();
+  </script>
 </body>
 </html>`
 	auth.SetHTMLSecurityHeaders(w)
@@ -554,6 +582,16 @@ func serveRoamTargetHandoff(w http.ResponseWriter, nextTarget, destURL string, s
         localStorage.setItem(ACTIVE_KEY, nextTarget);
       } catch (_) {}
       var hash = window.location.hash || '';
+      try {
+        var rawPending = sessionStorage.getItem('dsh_cloud_roam_pending_hash') || '';
+        sessionStorage.removeItem('dsh_cloud_roam_pending_hash');
+        if (!hash && rawPending) {
+          var parsedPending = JSON.parse(rawPending);
+          if (parsedPending && parsedPending.tenant === nextTarget && typeof parsedPending.hash === 'string' && parsedPending.hash.charAt(0) === '#') {
+            hash = parsedPending.hash;
+          }
+        }
+      } catch (_) {}
       if (dest.indexOf('#') === -1 && hash) {
         dest = dest + hash;
       }

@@ -76,7 +76,7 @@
 
       <div class="wake-footer">
         <a href="/account">前往个人工作台 (/account)</a>
-        <form method="POST" action="/auth/logout">
+        <form id="wake-logout-form" method="POST" action="/auth/logout">
           <button type="submit" class="link-plain">退出登录</button>
         </form>
       </div>
@@ -261,6 +261,26 @@
           })
           .catch(function () { schedulePoll(1200); });
       }
+      var logoutForm = document.getElementById('wake-logout-form');
+      if (logoutForm) {
+        logoutForm.addEventListener('submit', function () {
+          try {
+            localStorage.removeItem('pi.sign-in');
+            localStorage.removeItem('dsh_cloud_roam_active_target');
+            for (var i = localStorage.length - 1; i >= 0; i--) {
+              var k = localStorage.key(i);
+              if (k && k.indexOf('dsh_cloud_roam_token:') === 0) localStorage.removeItem(k);
+            }
+          } catch (_) {}
+          try {
+            sessionStorage.removeItem('pi-roam.page-sign-in');
+            sessionStorage.removeItem('dsh_cloud_roam_auto_sso_ts');
+            sessionStorage.removeItem('dsh_cloud_roam_restore_ts');
+            sessionStorage.removeItem('dsh_cloud_roam_pending_hash');
+          } catch (_) {}
+        });
+      }
+
       poll();
     })();
   </script>

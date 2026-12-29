@@ -730,6 +730,7 @@
     try {
       const r = await fetch('/cloud-api/v1/me/logout-all', { method: 'POST', credentials: 'same-origin' });
       if (r.status === 401 || r.ok) {
+        Common.clearPiRoamBrowserAuth();
         window.location.href = '/auth/login';
         return;
       }
@@ -797,6 +798,13 @@
       getAgent: () => currentAgent,
       loadStatus: loadStatus,
       loadDiskUsage: loadDiskUsage,
+    });
+  }
+
+  const logoutForm = document.querySelector('form[action="/auth/logout"]');
+  if (logoutForm) {
+    logoutForm.addEventListener('submit', () => {
+      Common.clearPiRoamBrowserAuth();
     });
   }
 

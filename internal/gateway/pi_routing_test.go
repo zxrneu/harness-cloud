@@ -518,6 +518,26 @@ func TestHTTPCryptoPolyfillInjectionForPiRoam(t *testing.T) {
 	if ws, ok := resolvePiUIForSubpath("/manifest.webmanifest", store.WorkspacePiWeb); !ok || ws != store.WorkspacePiWeb {
 		t.Fatalf("resolvePiUIForSubpath(/manifest.webmanifest, pi-web) = (%q, %v), want (pi-web, true)", ws, ok)
 	}
+
+	// 4. Ephemeral Pi Roam sign-in and invite HTML pages get crypto polyfill over HTTP,
+	//    while still skipping floating workspace-shell injection.
+	for _, p := range []string{"/_pi-roam/sign-in/owner/", "/_pi-roam/invite/tok123", "/_pi-roam/invite", "/_p4/sign-in/owner/"} {
+		req := httptest.NewRequest(http.MethodGet, "http://192.168.110.40:8090"+p, nil)
+		req.Header.Set("Accept", "text/html")
+		if shouldAttemptShellInjection(req, p) {
+			t.Fatalf("shouldAttemptShellInjection(%q) = true, want false", p)
+		}
+		if !shouldAttemptCryptoPolyfill(req, p) {
+			t.Fatalf("shouldAttemptCryptoPolyfill(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{"/_chord/web/app.js", "/api/sessions", "/_dsh_cloud/status", "/assets/app.js"} {
+		req := httptest.NewRequest(http.MethodGet, "http://192.168.110.40:8090"+p, nil)
+		req.Header.Set("Accept", "text/html")
+		if shouldAttemptCryptoPolyfill(req, p) {
+			t.Fatalf("shouldAttemptCryptoPolyfill(%q) = true, want false", p)
+		}
+	}
 }
 
 func TestPiRoamSingleDomainMultiplayerAndAnonymousGuests(t *testing.T) {
@@ -604,8 +624,8 @@ func TestPiRoamSingleDomainMultiplayerAndAnonymousGuests(t *testing.T) {
 	reqConfirm := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/r/alice/_pi-roam/invite/tok123", nil)
 	reqConfirm.Header.Set("Accept", "text/html")
 	mux.ServeHTTP(recConfirm, reqConfirm)
-	if recConfirm.Code != http.StatusOK || !strings.Contains(recConfirm.Body.String(), `method="POST"`) || !strings.Contains(recConfirm.Body.String(), `/r/alice/_pi-roam/invite/tok123`) {
-		t.Fatalf("expected POST confirmation page on first GET /r/alice/..., got %d body=%s", recConfirm.Code, recConfirm.Body.String())
+	if recConfirm.Code != http.StatusOK || !strings.Contains(recConfirm.Body.String(), `method="POST"`) || !strings.Contains(recConfirm.Body.String(), `/r/alice/_pi-roam/invite/tok123`) || !strings.Contains(recConfirm.Body.String(), `dsh_cloud_roam_pending_hash`) {
+		t.Fatalf("expected POST confirmation page with hash preservation on first GET /r/alice/..., got %d body=%s", recConfirm.Code, recConfirm.Body.String())
 	}
 	for _, c := range recConfirm.Result().Cookies() {
 		if c.Name == RoamTargetCookieName {
@@ -742,17 +762,21 @@ func TestPiRoamSingleDomainMultiplayerAndAnonymousGuests(t *testing.T) {
 		t.Fatalf("anonymous guest MUST be forbidden from /_pi-roam/sign-in/owner/, got %d body=%s", recOwnerSignIn.Code, recOwnerSignIn.Body.String())
 	}
 
-	// Clearing session cookie on logout must also expire dsh_cloud_roam_target.
+	// Clearing session cookie on logout must also expire dsh_cloud_roam_target and dsh_cloud_workspace.
 	recLogout := httptest.NewRecorder()
 	authenticator.ClearSessionCookie(recLogout)
-	clearedOnLogout := false
+	clearedTargetOnLogout := false
+	clearedWSOnLogout := false
 	for _, c := range recLogout.Result().Cookies() {
 		if c.Name == RoamTargetCookieName && c.MaxAge < 0 {
-			clearedOnLogout = true
+			clearedTargetOnLogout = true
+		}
+		if c.Name == WorkspaceCookieName && c.MaxAge < 0 {
+			clearedWSOnLogout = true
 		}
 	}
-	if !clearedOnLogout {
-		t.Fatal("ClearSessionCookie must also clear dsh_cloud_roam_target")
+	if !clearedTargetOnLogout || !clearedWSOnLogout {
+		t.Fatalf("ClearSessionCookie must clear %s and %s", RoamTargetCookieName, WorkspaceCookieName)
 	}
 
 	// Guest waking page must JSON-escape special characters in targetURL safely inside <script>.

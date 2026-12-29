@@ -491,18 +491,27 @@ func (a *Authenticator) SetSessionCookie(w http.ResponseWriter, token string, ex
 	})
 }
 
-// ClearSessionCookie expires the gateway session cookie and any active single-domain Pi Roam
-// collaboration target cookie so logging out never leaves a browser pinned to another tenant.
+// ClearSessionCookie expires the gateway session cookie along with single-domain workspace and
+// Pi Roam collaboration target cookies so logging out never leaves a browser pinned to a stale
+// workspace selection or another tenant.
 func (a *Authenticator) ClearSessionCookie(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     SessionCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   a.secureCookie,
-		SameSite: http.SameSiteLaxMode,
-	})
+	for _, name := range []string{SessionCookieName, "dsh_cloud_roam_target", "dsh_cloud_workspace"} {
+		http.SetCookie(w, &http.Cookie{
+			Name:     name,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   a.secureCookie,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
+}
+
+// ClearWorkspaceSelectionOnLogin expires stale cross-session collaboration and workspace cookies
+// when establishing a brand-new user session, while preserving dsh_cloud_workspace only when
+// returning directly to a Pi Roam deep path (e.g. /w/<workspace-uuid>) that relies on it.
+func (a *Authenticator) ClearWorkspaceSelectionOnLogin(w http.ResponseWriter, nextURL string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     "dsh_cloud_roam_target",
 		Value:    "",
@@ -512,6 +521,22 @@ func (a *Authenticator) ClearSessionCookie(w http.ResponseWriter) {
 		Secure:   a.secureCookie,
 		SameSite: http.SameSiteLaxMode,
 	})
+	pathOnly, _, _ := strings.Cut(strings.TrimSpace(nextURL), "?")
+	keepWorkspace := strings.HasPrefix(pathOnly, "/w/") &&
+		pathOnly != "/w/dsh" &&
+		pathOnly != "/w/pi-web" &&
+		pathOnly != "/w/pi-roam"
+	if !keepWorkspace {
+		http.SetCookie(w, &http.Cookie{
+			Name:     "dsh_cloud_workspace",
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   a.secureCookie,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
 }
 
 // VerifyAdminCredentials checks username and password in constant time.

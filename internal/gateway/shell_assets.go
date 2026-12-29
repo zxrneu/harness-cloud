@@ -193,20 +193,33 @@ func matchesETag(ifNoneMatch, etag string) bool {
 // shouldAttemptShellInjection determines whether a proxied request is a top-level browser HTML navigation
 // eligible for unobtrusive workspace shell script injection.
 func shouldAttemptShellInjection(r *http.Request, strippedPath string) bool {
+	if !shouldAttemptCryptoPolyfill(r, strippedPath) {
+		return false
+	}
+	cleanPath := path.Clean("/" + strippedPath)
+	// Skip Pi Roam ephemeral SSO/invite bounce pages for the floating shell pill.
+	if strings.HasPrefix(cleanPath, "/_p4/") ||
+		strings.HasPrefix(cleanPath, "/_pi-roam/sign-in/") ||
+		strings.HasPrefix(cleanPath, "/_pi-roam/invite/") ||
+		cleanPath == "/_pi-roam/invite" {
+		return false
+	}
+	return true
+}
+
+// shouldAttemptCryptoPolyfill determines whether a proxied Pi Roam HTML navigation over non-HTTPS
+// should receive the synchronous crypto.randomUUID polyfill in <head> (including ephemeral
+// /_pi-roam/sign-in/ and /_pi-roam/invite/ HTML pages where browsers omit crypto.randomUUID).
+func shouldAttemptCryptoPolyfill(r *http.Request, strippedPath string) bool {
 	if r.Method != http.MethodGet || !wantsHTML(r) {
 		return false
 	}
 	cleanPath := path.Clean("/" + strippedPath)
-	// Skip JSON/RPC API routes, internal probes, Pi Roam ephemeral SSO bounce pages, and obvious static asset paths.
 	if strings.HasPrefix(cleanPath, "/api/") ||
 		cleanPath == "/_dsh_cloud" ||
 		strings.HasPrefix(cleanPath, "/_dsh_cloud/") ||
 		strings.HasPrefix(cleanPath, "/_next/") ||
 		strings.HasPrefix(cleanPath, "/_chord/") ||
-		strings.HasPrefix(cleanPath, "/_p4/") ||
-		strings.HasPrefix(cleanPath, "/_pi-roam/sign-in/") ||
-		strings.HasPrefix(cleanPath, "/_pi-roam/invite/") ||
-		cleanPath == "/_pi-roam/invite" ||
 		strings.HasPrefix(cleanPath, "/assets/") ||
 		strings.HasPrefix(cleanPath, "/static/") {
 		return false

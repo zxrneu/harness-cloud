@@ -37,21 +37,209 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
   };
   const WORKSPACE_LABEL = WORKSPACE_LABELS[WORKSPACE_KIND] || 'DSH';
 
+  let roamNeedsManualReauth = false;
+  let mountedShellInstance = null;
+
   if (WORKSPACE_KIND === 'pi-roam') {
+    const TOKEN_KEY = 'pi.sign-in';
+    const PAGE_KEY = 'pi-roam.page-sign-in';
+    const ACTIVE_KEY = 'dsh_cloud_roam_active_target';
+    const STASH_PREFIX = 'dsh_cloud_roam_token:';
+    const AUTO_SSO_TS_KEY = 'dsh_cloud_roam_auto_sso_ts';
+    const RESTORE_RELOAD_TS_KEY = 'dsh_cloud_roam_restore_ts';
+    const AUTO_SSO_COOLDOWN_MS = 15000;
     const activeTarget = IS_COLLAB ? COLLAB_TARGET : TENANT_ID;
-    const stashCurrentRoamToken = () => {
-      try {
-        localStorage.setItem('dsh_cloud_roam_active_target', activeTarget);
-        const tok = localStorage.getItem('pi.sign-in');
-        if (tok) {
-          localStorage.setItem('dsh_cloud_roam_token:' + activeTarget, tok);
-        }
-      } catch (_) {}
+
+    const safeLSGet = (k) => {
+      try { return typeof localStorage !== 'undefined' ? localStorage.getItem(k) : null; } catch (_) { return null; }
     };
-    stashCurrentRoamToken();
-    window.addEventListener('pagehide', stashCurrentRoamToken);
+    const safeLSSet = (k, v) => {
+      try { if (typeof localStorage !== 'undefined') localStorage.setItem(k, v); } catch (_) {}
+    };
+    const safeLSRemove = (k) => {
+      try { if (typeof localStorage !== 'undefined') localStorage.removeItem(k); } catch (_) {}
+    };
+    const safeSSGet = (k) => {
+      try { return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(k) : null; } catch (_) { return null; }
+    };
+    const safeSSRemove = (k) => {
+      try { if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(k); } catch (_) {}
+    };
+
+    const claimCooldownSlot = (storageKey) => {
+      try {
+        if (typeof sessionStorage === 'undefined') return false;
+        const now = Date.now();
+        const lastTs = Number(sessionStorage.getItem(storageKey) || '0');
+        if (Number.isFinite(lastTs) && lastTs > 0 && now - lastTs < AUTO_SSO_COOLDOWN_MS) {
+          return false;
+        }
+        sessionStorage.setItem(storageKey, String(now));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+
+    const showRoamReauthPrompt = () => {
+      roamNeedsManualReauth = true;
+      if (mountedShellInstance && typeof mountedShellInstance.promptRoamReauth === 'function') {
+        mountedShellInstance.promptRoamReauth();
+      }
+    };
+
+    const triggerOwnerRoamSSO = (clearStashedOwnerToken) => {
+      if (IS_COLLAB) return false;
+      safeSSRemove(PAGE_KEY);
+      safeLSRemove(TOKEN_KEY);
+      if (clearStashedOwnerToken) {
+        safeLSRemove(STASH_PREFIX + TENANT_ID);
+      }
+      safeLSSet(ACTIVE_KEY, TENANT_ID);
+      if (!claimCooldownSlot(AUTO_SSO_TS_KEY)) {
+        showRoamReauthPrompt();
+        return false;
+      }
+      if (typeof window !== 'undefined' && window.location && typeof window.location.replace === 'function') {
+        window.location.replace('/w/pi-roam');
+        return true;
+      }
+      return false;
+    };
+
+    const stashCurrentRoamToken = (forceClaimActive) => {
+      const currentActive = (safeLSGet(ACTIVE_KEY) || '').trim();
+      if (!forceClaimActive && currentActive && currentActive !== activeTarget) {
+        // Another tab switched the single-domain active tenant; never overwrite ACTIVE_KEY or steal its token.
+        return;
+      }
+      safeLSSet(ACTIVE_KEY, activeTarget);
+      const tok = safeLSGet(TOKEN_KEY);
+      if (tok) {
+        safeLSSet(STASH_PREFIX + activeTarget, tok);
+      }
+    };
+
+    if (!IS_COLLAB) {
+      const prevTarget = (safeLSGet(ACTIVE_KEY) || '').trim();
+      const curToken = safeLSGet(TOKEN_KEY);
+      const pageToken = safeSSGet(PAGE_KEY);
+
+      if (prevTarget && prevTarget !== TENANT_ID) {
+        if (curToken) safeLSSet(STASH_PREFIX + prevTarget, curToken);
+        else safeLSRemove(STASH_PREFIX + prevTarget);
+        safeSSRemove(PAGE_KEY);
+        const restored = safeLSGet(STASH_PREFIX + TENANT_ID);
+        safeLSSet(ACTIVE_KEY, TENANT_ID);
+        if (restored) {
+          safeLSSet(TOKEN_KEY, restored);
+          if (restored !== curToken && claimCooldownSlot(RESTORE_RELOAD_TS_KEY) && typeof window !== 'undefined' && window.location && typeof window.location.reload === 'function') {
+            window.location.reload();
+            return;
+          }
+        } else if (triggerOwnerRoamSSO(false)) {
+          return;
+        }
+      } else if (!curToken && !pageToken) {
+        if (triggerOwnerRoamSSO(false)) {
+          return;
+        }
+      } else {
+        stashCurrentRoamToken(true);
+      }
+
+      const readVisibleBodyText = () => {
+        if (typeof document === 'undefined' || !document.body) return '';
+        try {
+          const raw = typeof document.body.innerText === 'string'
+            ? document.body.innerText
+            : document.body.textContent;
+          return (raw || '').replace(/\s+/g, ' ').trim();
+        } catch (_) {
+          return '';
+        }
+      };
+
+      const isSignedOutScreen = () => {
+        const text = readVisibleBodyText();
+        if (!text || text.length > 480) return false;
+        return /^Signed out\b/i.test(text) &&
+          text.indexOf('Open a sign-in link to use Pi here') !== -1 &&
+          text.indexOf('pi-roam login') !== -1;
+      };
+
+      let signedOutObserver = null;
+      let signedOutStopTimer = null;
+      let signedOutDone = false;
+      const stopSignedOutWatch = () => {
+        signedOutDone = true;
+        if (signedOutObserver) {
+          try { signedOutObserver.disconnect(); } catch (_) {}
+          signedOutObserver = null;
+        }
+        if (signedOutStopTimer) {
+          clearTimeout(signedOutStopTimer);
+          signedOutStopTimer = null;
+        }
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('visibilitychange', onSignedOutVisibility);
+        }
+      };
+
+      const armStopTimerIfVisible = () => {
+        if (signedOutDone || signedOutStopTimer) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        signedOutStopTimer = setTimeout(stopSignedOutWatch, 15000);
+      };
+
+      const checkSignedOut = () => {
+        if (signedOutDone) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        armStopTimerIfVisible();
+        if (isSignedOutScreen()) {
+          stopSignedOutWatch();
+          triggerOwnerRoamSSO(true);
+          return;
+        }
+        const text = readVisibleBodyText();
+        if (text.length > 600 && safeLSGet(TOKEN_KEY)) {
+          stopSignedOutWatch();
+        }
+      };
+
+      const onSignedOutVisibility = () => {
+        if (typeof document !== 'undefined' && !document.hidden) {
+          checkSignedOut();
+        }
+      };
+
+      const startSignedOutWatch = () => {
+        checkSignedOut();
+        if (signedOutDone) return;
+        if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
+          signedOutObserver = new MutationObserver(checkSignedOut);
+          signedOutObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+          armStopTimerIfVisible();
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onSignedOutVisibility);
+        }
+      };
+
+      if (typeof document !== 'undefined') {
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', startSignedOutWatch, { once: true });
+        } else {
+          startSignedOutWatch();
+        }
+      }
+    } else {
+      stashCurrentRoamToken(true);
+    }
+
+    window.addEventListener('pagehide', () => stashCurrentRoamToken(false));
     window.addEventListener('storage', (ev) => {
-      if (ev && ev.key === 'pi.sign-in') stashCurrentRoamToken();
+      if (ev && ev.key === TOKEN_KEY) stashCurrentRoamToken(false);
     });
   }
 
@@ -80,9 +268,22 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       this._cleanups = [];
       this._cancelDrag = null;
       this._rendered = false;
+      this._roamReauthPrompted = false;
+    }
+
+    promptRoamReauth() {
+      if (this._roamReauthPrompted || !this._rendered) return;
+      this._roamReauthPrompted = true;
+      this.showToast('warn', 'Pi Roam 登录状态未同步', '点击下方按钮重新建立当前工作区的自动登录会话。', {
+        label: '重新登录 Pi Roam',
+        onClick: () => {
+          window.location.assign('/w/pi-roam');
+        },
+      });
     }
 
     connectedCallback() {
+      mountedShellInstance = this;
       if (!this._rendered) {
         this.render();
         this.bindShadowEvents();
@@ -90,6 +291,9 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
       }
       this.bindGlobalEvents();
       this.applyPosition();
+      if (roamNeedsManualReauth) {
+        this.promptRoamReauth();
+      }
       if (!IS_COLLAB) {
         this.pollStatus(true);
         this.startTickLoop();
@@ -549,7 +753,10 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
           this.showToast('danger', '登录会话已过期', '请重新登录以继续使用云端工作区。', {
             label: '重新登录',
             onClick: () => {
-              window.location.href = '/auth/login?next=' + encodeURIComponent(window.location.pathname + window.location.search);
+              const nextPath = (WORKSPACE_KIND === 'pi-roam' && !IS_COLLAB && window.location.pathname === '/')
+                ? '/w/pi-roam'
+                : (window.location.pathname + window.location.search);
+              window.location.href = '/auth/login?next=' + encodeURIComponent(nextPath);
             },
           });
           this.updatePillIndicator('danger', '未登录');
@@ -771,7 +978,11 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
           return;
         }
         btn.textContent = '已就绪，正在刷新连接…';
-        window.location.reload();
+        if (WORKSPACE_KIND === 'pi-roam' && !IS_COLLAB && window.location.pathname === '/') {
+          window.location.assign('/w/pi-roam');
+        } else {
+          window.location.reload();
+        }
       } catch (e) {
         err.textContent = '网络请求失败：' + (e && e.message ? e.message : String(e));
         err.hidden = false;
@@ -880,7 +1091,13 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
         } else {
           this.setActionMsg('ok', '工作区已' + map[action] + '，正在同步连接…');
           if (action === 'restart' || action === 'start') {
-            setTimeout(() => window.location.reload(), 600);
+            setTimeout(() => {
+              if (WORKSPACE_KIND === 'pi-roam' && !IS_COLLAB && window.location.pathname === '/') {
+                window.location.assign('/w/pi-roam');
+              } else {
+                window.location.reload();
+              }
+            }, 600);
           }
         }
         await this.pollStatus(true);
@@ -989,6 +1206,9 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML) {
     }
 
     submitLogout() {
+      if (typeof Common.clearPiRoamBrowserAuth === 'function') {
+        Common.clearPiRoamBrowserAuth();
+      }
       const form = document.createElement('form');
       form.method = 'POST';
       form.action = '/auth/logout';

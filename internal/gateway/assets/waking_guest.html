@@ -49,6 +49,7 @@
 
   <script>
     (function () {
+      var tenant = {{TENANT_ID_JSON}};
       var statusURL = {{STATUS_URL_JSON}};
       var target = {{TARGET_URL_JSON}};
       if (typeof target !== 'string' || target.charAt(0) !== '/' || target.indexOf('//') === 0 || target.indexOf('\\') !== -1) {
@@ -86,8 +87,23 @@
         errorActions.hidden = false;
       }
 
+      function resolvePendingHash() {
+        var h = window.location.hash || '';
+        if (h && h.charAt(0) === '#') return h;
+        try {
+          var raw = sessionStorage.getItem('dsh_cloud_roam_pending_hash') || '';
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && parsed.tenant === tenant && typeof parsed.hash === 'string' && parsed.hash.charAt(0) === '#') {
+              return parsed.hash;
+            }
+          }
+        } catch (_) {}
+        return '';
+      }
+
       retryBtn.addEventListener('click', function () {
-        window.location.replace(target + (window.location.hash || ''));
+        window.location.replace(target + resolvePendingHash());
       });
 
       function poll() {
@@ -108,7 +124,7 @@
               if (data.state === 'running') {
                 stopped = true;
                 clearInterval(timer);
-                window.location.replace(target + (window.location.hash || ''));
+                window.location.replace(target + resolvePendingHash());
                 return;
               }
               if (data.state === 'stopped') {

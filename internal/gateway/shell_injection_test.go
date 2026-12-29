@@ -790,3 +790,198 @@ func TestWakingPageFallbackGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceShellPiRoamOwnerAutoSSORecovery(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available on PATH")
+	}
+	const probeScript = `
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const code = fs.readFileSync(0, 'utf8');
+
+function makeStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    get length() { return map.size; },
+    key(i) { return Array.from(map.keys())[i] ?? null; },
+    getItem(k) { return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) { map.set(String(k), String(v)); },
+    removeItem(k) { map.delete(String(k)); },
+    _dump() { return Object.fromEntries(map.entries()); },
+  };
+}
+
+function runShell({ tenant = 'alice', workspace = 'pi-roam', collabTarget = '', lsInit = {}, ssInit = {}, bodyText = '', hidden = false }) {
+  const ls = makeStorage(lsInit);
+  const ss = makeStorage(ssInit);
+  const redirects = [];
+  let reloaded = false;
+  const winListeners = {};
+  const docListeners = {};
+  const fakeScript = {
+    getAttribute(name) {
+      if (name === 'data-tenant') return tenant;
+      if (name === 'data-workspace') return workspace;
+      if (name === 'data-agent') return 'pi';
+      if (name === 'data-collab-target') return collabTarget;
+      return '';
+    },
+  };
+  const fakeEl = () => ({ innerHTML: '', setAttribute() {}, getAttribute() { return ''; } });
+  const fakeDoc = {
+    readyState: 'complete',
+    hidden,
+    currentScript: fakeScript,
+    getElementById(id) { return id === 'dsh-cloud-shell-script' ? fakeScript : null; },
+    createElement() { return fakeEl(); },
+    querySelector() { return null; },
+    addEventListener(ev, fn) { (docListeners[ev] ||= []).push(fn); },
+    removeEventListener(ev, fn) {
+      if (docListeners[ev]) docListeners[ev] = docListeners[ev].filter((f) => f !== fn);
+    },
+    body: { textContent: bodyText, innerText: bodyText, appendChild() {} },
+  };
+  const fakeWin = {
+    location: {
+      pathname: '/',
+      search: '',
+      href: 'http://192.168.110.40:8090/',
+      replace(u) { redirects.push(u); },
+      assign(u) { redirects.push(u); },
+      reload() { reloaded = true; },
+    },
+    addEventListener(ev, fn) { (winListeners[ev] ||= []).push(fn); },
+    removeEventListener(ev, fn) {
+      if (winListeners[ev]) winListeners[ev] = winListeners[ev].filter((f) => f !== fn);
+    },
+  };
+  const defined = new Map();
+  const sandbox = {
+    window: fakeWin,
+    document: fakeDoc,
+    localStorage: ls,
+    sessionStorage: ss,
+    HTMLElement: class HTMLElement {},
+    customElements: {
+      get(name) { return defined.get(name); },
+      define(name, ctor) { defined.set(name, ctor); },
+    },
+    console,
+    setTimeout(fn, ms) {
+      const t = setTimeout(fn, ms);
+      if (t && typeof t.unref === 'function') t.unref();
+      return t;
+    },
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox, { filename: 'workspace-shell.js' });
+  return {
+    ls,
+    ss,
+    dumpLS: () => ls._dump(),
+    dumpSS: () => ss._dump(),
+    redirects,
+    reloaded,
+    doc: fakeDoc,
+    emitWin(ev, arg) { (winListeners[ev] || []).forEach((fn) => fn(arg)); },
+    emitDoc(ev, arg) { (docListeners[ev] || []).forEach((fn) => fn(arg)); },
+  };
+}
+
+// 1. Missing pi.sign-in on owner Pi Roam immediately redirects to /w/pi-roam and sets cooldown.
+{
+  const res = runShell({ tenant: 'alice' });
+  assert.deepEqual(res.redirects, ['/w/pi-roam']);
+  assert.equal(res.dumpLS()['dsh_cloud_roam_active_target'], 'alice');
+  assert.ok(Number(res.dumpSS()['dsh_cloud_roam_auto_sso_ts']) > 0);
+}
+
+// 2. Within cooldown window, loop guard suppresses automatic redirect.
+{
+  const res = runShell({ tenant: 'alice', ssInit: { dsh_cloud_roam_auto_sso_ts: String(Date.now()) } });
+  assert.deepEqual(res.redirects, []);
+}
+
+// 3. Cross-tenant mismatch stashes previous tenant token and restores owner token using its own
+//    restore cooldown (so a subsequent stale-token Signed-out screen can still auto-SSO once).
+{
+  const resRestore = runShell({
+    tenant: 'alice',
+    lsInit: {
+      dsh_cloud_roam_active_target: 'bob',
+      'pi.sign-in': 'bob-tok',
+      'dsh_cloud_roam_token:alice': 'alice-tok',
+    },
+  });
+  assert.equal(resRestore.dumpLS()['dsh_cloud_roam_token:bob'], 'bob-tok');
+  assert.equal(resRestore.dumpLS()['pi.sign-in'], 'alice-tok');
+  assert.equal(resRestore.dumpLS()['dsh_cloud_roam_active_target'], 'alice');
+  assert.equal(resRestore.reloaded, true);
+  assert.ok(Number(resRestore.dumpSS()['dsh_cloud_roam_restore_ts']) > 0);
+  assert.equal(resRestore.dumpSS()['dsh_cloud_roam_auto_sso_ts'], undefined);
+
+  const resSSO = runShell({
+    tenant: 'alice',
+    lsInit: {
+      dsh_cloud_roam_active_target: 'bob',
+      'pi.sign-in': 'bob-tok',
+    },
+  });
+  assert.equal(resSSO.dumpLS()['dsh_cloud_roam_token:bob'], 'bob-tok');
+  assert.equal(resSSO.dumpLS()['pi.sign-in'], undefined);
+  assert.deepEqual(resSSO.redirects, ['/w/pi-roam']);
+}
+
+// 4. Stale token that renders Pi Roam's "Signed out" page clears stale token and triggers /w/pi-roam SSO,
+//    even when the tab initially loaded in the background and later becomes visible.
+{
+  const res = runShell({
+    tenant: 'alice',
+    hidden: true,
+    lsInit: { 'pi.sign-in': 'stale-tok', dsh_cloud_roam_active_target: 'alice', 'dsh_cloud_roam_token:alice': 'stale-tok' },
+    bodyText: 'Signed out\nOpen a sign-in link to use Pi here.\nOn the computer Pi runs on, the command pi-roam login makes a new sign-in link.',
+  });
+  assert.deepEqual(res.redirects, []);
+  res.doc.hidden = false;
+  res.emitDoc('visibilitychange');
+  assert.deepEqual(res.redirects, ['/w/pi-roam']);
+  assert.equal(res.dumpLS()['pi.sign-in'], undefined);
+  assert.equal(res.dumpLS()['dsh_cloud_roam_token:alice'], undefined);
+}
+
+// 5. Multi-tab safety: when Tab 2 switches ACTIVE_KEY to bob and updates pi.sign-in, Tab 1 (alice)
+//    receiving storage/pagehide events must NOT overwrite ACTIVE_KEY or steal bob's token under alice.
+{
+  const tab1 = runShell({
+    tenant: 'alice',
+    lsInit: { 'pi.sign-in': 'alice-tok', dsh_cloud_roam_active_target: 'alice' },
+    bodyText: 'Active Pi Roam workspace UI '.repeat(30),
+  });
+  tab1.ls.setItem('dsh_cloud_roam_active_target', 'bob');
+  tab1.ls.setItem('pi.sign-in', 'bob-tok');
+  tab1.emitWin('storage', { key: 'pi.sign-in' });
+  tab1.emitWin('pagehide');
+  assert.equal(tab1.dumpLS()['dsh_cloud_roam_active_target'], 'bob');
+  assert.equal(tab1.dumpLS()['dsh_cloud_roam_token:alice'], 'alice-tok');
+}
+
+// 6. Collaborator mode NEVER auto-redirects to owner /w/pi-roam even when pi.sign-in is absent.
+{
+  const res = runShell({ tenant: 'alice', collabTarget: 'bob' });
+  assert.deepEqual(res.redirects, []);
+  assert.equal(res.dumpLS()['dsh_cloud_roam_active_target'], 'bob');
+}
+`
+	cmd := exec.Command(nodePath, "-e", probeScript)
+	cmd.Stdin = bytes.NewReader(workspaceShellJS)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Pi Roam auto-SSO node probe failed: %v\noutput: %s", err, string(out))
+	}
+}

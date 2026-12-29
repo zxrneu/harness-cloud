@@ -161,6 +161,7 @@ func (a *Authenticator) handleLoginSubmit(w http.ResponseWriter, r *http.Request
 		return
 	}
 	_ = a.store.TouchUserLastLogin(r.Context(), user.Username, time.Now().UTC())
+	a.ClearWorkspaceSelectionOnLogin(w, nextURL)
 	a.SetSessionCookie(w, rawToken, sess.ExpiresAt)
 
 	dest := a.postLoginRedirect(user.Username, user.DefaultWorkspace, nextURL, user.MustChangePassword)
@@ -377,6 +378,7 @@ func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	_ = a.store.TouchUserLastLogin(r.Context(), user.Username, time.Now().UTC())
+	a.ClearWorkspaceSelectionOnLogin(w, nextURL)
 	a.SetSessionCookie(w, rawToken, sess.ExpiresAt)
 
 	dest := a.postLoginRedirect(user.Username, user.DefaultWorkspace, nextURL, false)

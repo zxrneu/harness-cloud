@@ -252,9 +252,8 @@ func (p *Proxy) proxyHTTPWithShell(
 	if agentType == store.AgentDSH {
 		prefix = "/u/" + tenantID + "/"
 	}
-	eligibleHTML := shouldAttemptShellInjection(r, strippedPath)
-	injectShell := p.workspaceShellEnabled.Load() && eligibleHTML && shellTenant != ""
-	injectCryptoPolyfill := !p.isPublicHTTPS && workspaceKind == store.WorkspacePiRoam && eligibleHTML
+	injectShell := p.workspaceShellEnabled.Load() && shellTenant != "" && shouldAttemptShellInjection(r, strippedPath)
+	injectCryptoPolyfill := !p.isPublicHTTPS && workspaceKind == store.WorkspacePiRoam && shouldAttemptCryptoPolyfill(r, strippedPath)
 	rp := &httputil.ReverseProxy{
 		Transport:     inst.Handle.Transport,
 		FlushInterval: -1,

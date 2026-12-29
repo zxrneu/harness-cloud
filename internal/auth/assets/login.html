@@ -75,6 +75,16 @@
           btn.setAttribute('aria-label', show ? '隐藏明文' : '显示明文');
         });
       }
+      var form = document.querySelector('form[action="/auth/login"]');
+      if (form) {
+        form.addEventListener('submit', function () {
+          try {
+            sessionStorage.removeItem('pi-roam.page-sign-in');
+            sessionStorage.removeItem('dsh_cloud_roam_auto_sso_ts');
+            sessionStorage.removeItem('dsh_cloud_roam_restore_ts');
+          } catch (_) {}
+        });
+      }
     })();
   </script>
 </body>
