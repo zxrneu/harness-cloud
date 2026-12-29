@@ -155,6 +155,9 @@ export function isAllowedBridgeOrigin(originHeader, expectedHost, opts = {}) {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return false;
     }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash || (parsed.pathname !== '' && parsed.pathname !== '/')) {
+      return false;
+    }
     return parsed.host.toLowerCase() === expectedHost.trim().toLowerCase();
   } catch {
     return false;

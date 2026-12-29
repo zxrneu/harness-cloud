@@ -45,17 +45,28 @@ func isBrowserBridgeRoute(cleanPath string, wsUpgrade bool) bool {
 }
 
 // isAllowedBrowserBridgeOrigin permits Chrome/Firefox extension origins or exact same-origin requests,
-// rejecting missing origins and all third-party web origins.
-func isAllowedBrowserBridgeOrigin(r *http.Request) bool {
+// rejecting malformed origins (userinfo/path/query), HTTP downgrades on HTTPS gateways, and third-party web origins.
+// When allowMissingOrigin is true (used ONLY for custom-header authenticated transfer routes such as
+// chrome.downloads.download), an absent Origin is accepted unless Sec-Fetch-Site is cross-site.
+func (p *Proxy) isAllowedBrowserBridgeOrigin(r *http.Request, allowMissingOrigin bool) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
-		return false
+		return allowMissingOrigin
 	}
 	if browserBridgeExtOrigRe.MatchString(origin) {
 		return true
 	}
 	parsed, err := url.Parse(origin)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return false
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return false
+	}
+	if p.isPublicHTTPS && parsed.Scheme != "https" {
 		return false
 	}
 	return strings.EqualFold(parsed.Host, strings.TrimSpace(r.Host))
@@ -108,7 +119,10 @@ func sanitizeBrowserBridgeUpstreamHeaders(h http.Header) {
 func (p *Proxy) serveBrowserBridge(w http.ResponseWriter, r *http.Request, tenantID, cleanPath, forwardPath string, wsUpgrade bool) {
 	w.Header().Set("Cache-Control", "no-store")
 
-	if !isAllowedBrowserBridgeOrigin(r) {
+	// WS upgrades MUST present a valid extension or same-origin Origin; transfer routes authenticated
+	// by two custom headers (X-DSH-Bridge-Token + single-use X-DSH-Bridge-Ticket) permit absent Origin
+	// so chrome.downloads.download fallback works natively in Chrome.
+	if !p.isAllowedBrowserBridgeOrigin(r, !wsUpgrade) {
 		http.Error(w, "browser bridge origin rejected", http.StatusForbidden)
 		return
 	}

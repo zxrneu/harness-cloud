@@ -46,10 +46,18 @@ export class ServerWebSocket extends EventEmitter {
     this._fragBytes = 0;
 
     socket.on('data', (chunk) => this._onData(chunk));
+    socket.on('end', () => {
+      if (this.readyState !== 3) {
+        this.readyState = 3;
+        this.emit('close', 1006, '');
+      }
+      socket.destroy();
+    });
     socket.on('error', (err) => {
       if (this.readyState !== 3) {
         this.emit('error', err);
       }
+      socket.destroy();
     });
     socket.on('close', () => {
       if (this.readyState !== 3) {
@@ -84,8 +92,11 @@ export class ServerWebSocket extends EventEmitter {
     body.writeUInt16BE(code, 0);
     reasonBuf.copy(body, 2);
     try {
-      this.socket.write(encodeServerFrame(0x8, body));
-      this.socket.end();
+      this.socket.end(encodeServerFrame(0x8, body), () => {
+        this.socket.destroy();
+      });
+      const fallback = setTimeout(() => this.socket.destroy(), 200);
+      fallback.unref?.();
     } catch {
       this.socket.destroy();
     }

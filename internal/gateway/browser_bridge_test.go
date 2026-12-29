@@ -280,3 +280,115 @@ func TestBrowserBridgeGatewaySecurityAndNonWake(t *testing.T) {
 		t.Fatalf("bridge transfer headers not forwarded cleanly: %+v", payload)
 	}
 }
+
+func TestBrowserBridgeGatewayAdversarialVectors(t *testing.T) {
+	p, mgr, _ := setupBrowserBridgeProxy(t)
+	validToken := "dshbb_v1_abcdefghijklmnopqrstuvwxyz0123456789AB"
+	validTicket := "ticket_0123456789abcdef"
+
+	if _, err := mgr.EnsureRunning(context.Background(), "alice"); err != nil {
+		t.Fatalf("EnsureRunning alice: %v", err)
+	}
+
+	// 1. Spoofed / downgraded / missing Origin on WS upgrade -> 403
+	for _, badOrigin := range []string{
+		"",
+		"null",
+		"https://attacker@cloud.example.com",
+		"https://cloud.example.com.evil.com",
+		"https://cloud.example.com/path",
+		"http://cloud.example.com", // HTTP downgrade on HTTPS gateway
+	} {
+		req := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/u/alice/_browser_bridge/ws", nil)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		if badOrigin != "" {
+			req.Header.Set("Origin", badOrigin)
+		}
+		req.Header.Set("Sec-WebSocket-Protocol", "dsh-browser-bridge.v1, dsh-bridge-auth."+validToken)
+		rec := httptest.NewRecorder()
+		p.ServeTenant(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("bad origin %q on WS: got %d, want 403", badOrigin, rec.Code)
+		}
+	}
+
+	// 2. Duplicate auth subprotocols -> 401
+	reqDup := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/u/alice/_browser_bridge/ws", nil)
+	reqDup.Header.Set("Connection", "Upgrade")
+	reqDup.Header.Set("Upgrade", "websocket")
+	reqDup.Header.Set("Origin", "chrome-extension://abcdefghijklmnop")
+	reqDup.Header.Set("Sec-WebSocket-Protocol", "dsh-browser-bridge.v1, dsh-bridge-auth."+validToken+", dsh-bridge-auth."+validToken)
+	rec := httptest.NewRecorder()
+	p.ServeTenant(rec, reqDup)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("duplicate auth subprotocol: got %d, want 401", rec.Code)
+	}
+
+	// 3. Unauthenticated request to /_browser_bridge/admin/extension.zip MUST NOT bypass cookie auth (401)
+	reqAdmin := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/u/alice/_browser_bridge/admin/extension.zip", nil)
+	reqAdmin.Header.Set("Origin", "chrome-extension://abcdefghijklmnop")
+	rec = httptest.NewRecorder()
+	p.ServeTenant(rec, reqAdmin)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated admin extension.zip: got %d, want 401", rec.Code)
+	}
+
+	// 4. Transfer GET without Origin (chrome.downloads.download fallback) succeeds with valid token+ticket
+	reqDl := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/u/alice/_browser_bridge/transfer/"+validTicket, nil)
+	reqDl.Header.Set(browserBridgeTokenHeader, validToken)
+	reqDl.Header.Set(browserBridgeTicketHeader, validTicket)
+	rec = httptest.NewRecorder()
+	p.ServeTenant(rec, reqDl)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chrome.downloads origin-less transfer GET: got %d, want 200", rec.Code)
+	}
+
+	// 5. Transfer GET with Sec-Fetch-Site: cross-site MUST be rejected (403)
+	reqCross := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/u/alice/_browser_bridge/transfer/"+validTicket, nil)
+	reqCross.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqCross.Header.Set(browserBridgeTokenHeader, validToken)
+	reqCross.Header.Set(browserBridgeTicketHeader, validTicket)
+	rec = httptest.NewRecorder()
+	p.ServeTenant(rec, reqCross)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site transfer GET: got %d, want 403", rec.Code)
+	}
+
+	// 6. Transfer DELETE -> 405 Method Not Allowed; traversal ID -> 400 or 401
+	reqDel := httptest.NewRequest(http.MethodDelete, "https://cloud.example.com/u/alice/_browser_bridge/transfer/"+validTicket, nil)
+	reqDel.Header.Set("Origin", "chrome-extension://abcdefghijklmnop")
+	rec = httptest.NewRecorder()
+	p.ServeTenant(rec, reqDel)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("DELETE transfer: got %d, want 405", rec.Code)
+	}
+
+	reqTrav := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/u/alice/_browser_bridge/transfer/..%2F..%2Fetc%2Fpasswd", nil)
+	reqTrav.Header.Set("Origin", "chrome-extension://abcdefghijklmnop")
+	reqTrav.Header.Set(browserBridgeTokenHeader, validToken)
+	reqTrav.Header.Set(browserBridgeTicketHeader, validTicket)
+	rec = httptest.NewRecorder()
+	p.ServeTenant(rec, reqTrav)
+	if rec.Code == http.StatusOK {
+		t.Fatalf("path traversal transfer unexpectedly succeeded: %d", rec.Code)
+	}
+
+	// 7. Rate limiter trips 429 on excessive bursts
+	p.bridgeLimiter = auth.NewRateLimiter(2, time.Minute, 64)
+	for i := 0; i < 3; i++ {
+		reqRL := httptest.NewRequest(http.MethodGet, "https://cloud.example.com/u/alice/_browser_bridge/transfer/"+validTicket, nil)
+		reqRL.RemoteAddr = "198.51.100.77:5555"
+		reqRL.Header.Set("Origin", "chrome-extension://abcdefghijklmnop")
+		reqRL.Header.Set(browserBridgeTokenHeader, validToken)
+		reqRL.Header.Set(browserBridgeTicketHeader, validTicket)
+		rec = httptest.NewRecorder()
+		p.ServeTenant(rec, reqRL)
+		if i < 2 && rec.Code != http.StatusOK {
+			t.Fatalf("burst req %d: got %d, want 200", i, rec.Code)
+		}
+		if i == 2 && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("burst req %d: got %d, want 429", i, rec.Code)
+		}
+	}
+}

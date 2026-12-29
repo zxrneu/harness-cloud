@@ -121,9 +121,15 @@ export class BridgeSessionManager extends EventEmitter {
       return undefined;
     }
 
+    const secFetchSite = readSingleHeader(request.headers, 'sec-fetch-site');
+    if (secFetchSite && secFetchSite.trim().toLowerCase() === 'cross-site') {
+      return { kind: 'deny', status: 403 };
+    }
+
     const host = readSingleHeader(request.headers, 'host');
     const origin = readSingleHeader(request.headers, 'origin');
-    if (!isAllowedBridgeOrigin(origin, host, { allowMissingOrigin: this.allowMissingOrigin })) {
+    const allowMissing = isTransferRoute ? true : this.allowMissingOrigin;
+    if (!isAllowedBridgeOrigin(origin, host, { allowMissingOrigin: allowMissing })) {
       return { kind: 'deny', status: 403 };
     }
 
