@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh-cloud-guest",
   "description": "Cloud guest authentication provider and orchestrator activity probe for dsh-cloud containers",
-  "version": "0.3.0-rc.4",
+  "version": "0.4.0-rc.1",
   "publishConfig": {
     "access": "public"
   },

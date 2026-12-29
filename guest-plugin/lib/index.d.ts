@@ -9,7 +9,7 @@ export type { CloudGuestActivityBreakdown, CloudGuestStatusSnapshot } from './ac
 /** Stable Cordis plugin name. */
 export declare const name = "cloud-guest";
 /** Required Host services: Connection owns Peer creation and verifiers; WebServer hosts the status probe. */
-export declare const inject: readonly ['connection', 'connection.authentication', 'webServer'];
+export declare const inject: readonly ['connection', 'connection:authentication', 'webServer'];
 /** Validated configuration for the cloud guest integration plugin. */
 export interface Config {
     /** Absolute path of the ephemeral file carrying the per-boot gateway secret. */

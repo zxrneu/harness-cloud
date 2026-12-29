@@ -10,7 +10,7 @@ import { inspectCloudGuestStatus } from './activity.js';
 /** Stable Cordis plugin name. */
 export const name = 'cloud-guest';
 /** Required Host services: Connection owns Peer creation and verifiers; WebServer hosts the status probe. */
-export const inject = ['connection', 'connection.authentication', 'webServer'];
+export const inject = ['connection', 'connection:authentication', 'webServer'];
 /** Default HTTP header carrying the per-boot gateway secret between dsh-cloud and the guest Host. */
 const DEFAULT_SECRET_HEADER = 'x-dsh-cloud-gateway-secret';
 /** Default exact pathname serving the orchestrator readiness, activity, and schedule snapshot. */

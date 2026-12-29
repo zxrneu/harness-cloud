@@ -18,7 +18,7 @@ export type { CloudGuestActivityBreakdown, CloudGuestStatusSnapshot } from './ac
 export const name = 'cloud-guest'
 
 /** Required Host services: Connection owns Peer creation and verifiers; WebServer hosts the status probe. */
-export const inject = ['connection', 'connection.authentication', 'webServer'] as const
+export const inject = ['connection', 'connection:authentication', 'webServer'] as const
 
 /** Default HTTP header carrying the per-boot gateway secret between dsh-cloud and the guest Host. */
 const DEFAULT_SECRET_HEADER = 'x-dsh-cloud-gateway-secret'
