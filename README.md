@@ -1,7 +1,7 @@
 # Harness Cloud
 
 [![CI](https://github.com/zxrneu/harness-cloud/actions/workflows/ci.yml/badge.svg)](https://github.com/zxrneu/harness-cloud/actions/workflows/ci.yml)
-![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)
+![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)
 
 English | [中文](README.zh.md)
 

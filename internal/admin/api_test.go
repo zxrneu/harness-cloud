@@ -1448,8 +1448,8 @@ func TestAdminRoutingMethodAuthCSRFAndPreconditions(t *testing.T) {
 	}
 	recDotDot := httptest.NewRecorder()
 	mux.ServeHTTP(recDotDot, httptest.NewRequest(http.MethodGet, "/admin/assets/../index.html", nil))
-	if recDotDot.Code != http.StatusMovedPermanently {
-		t.Fatalf("GET /admin/assets/../index.html: got %d, want 301", recDotDot.Code)
+	if recDotDot.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("GET /admin/assets/../index.html: got %d, want 307", recDotDot.Code)
 	}
 
 	// 6. Path-parameter parity across instances, users, and LLM providers.
@@ -1698,11 +1698,11 @@ func TestAdminStaticAssets(t *testing.T) {
 		}
 	}
 
-	// Unencoded .. triggers Go ServeMux clean-path 301 redirect, while direct handler invocation rejects with 404.
+	// Unencoded .. triggers Go ServeMux clean-path 307 redirect, while direct handler invocation rejects with 404.
 	recMuxTraversal := httptest.NewRecorder()
 	mux.ServeHTTP(recMuxTraversal, httptest.NewRequest(http.MethodGet, "/admin/assets/../ui.go", nil))
-	if recMuxTraversal.Code != http.StatusMovedPermanently {
-		t.Fatalf("GET /admin/assets/../ui.go via mux: got %d, want 301", recMuxTraversal.Code)
+	if recMuxTraversal.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("GET /admin/assets/../ui.go via mux: got %d, want 307", recMuxTraversal.Code)
 	}
 	recDirectTraversal := httptest.NewRecorder()
 	h.handleAdminAsset(recDirectTraversal, httptest.NewRequest(http.MethodGet, "/admin/assets/../ui.go", nil))

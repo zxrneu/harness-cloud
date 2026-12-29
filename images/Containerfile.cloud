@@ -2,7 +2,7 @@
 # Runs unmodified harness-cloud talking to the host Podman (podman.sock) or Docker (docker.sock) engine
 # without requiring --privileged or nested container storage.
 
-ARG GO_IMAGE=golang:1.23.4-alpine
+ARG GO_IMAGE=golang:1.27.5-alpine
 ARG ALPINE_IMAGE=alpine:3.21
 
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS builder

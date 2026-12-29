@@ -915,11 +915,11 @@ func TestAccountPageAndStaticAssets(t *testing.T) {
 		}
 	}
 
-	// 6. Unencoded .. triggers Go ServeMux 301 clean-path redirect, while direct handler returns 404.
+	// 6. Unencoded .. triggers Go ServeMux 307 clean-path redirect, while direct handler returns 404.
 	recMuxTraversal := httptest.NewRecorder()
 	mux.ServeHTTP(recMuxTraversal, httptest.NewRequest(http.MethodGet, "/account/assets/../account_ui.go", nil))
-	if recMuxTraversal.Code != http.StatusMovedPermanently {
-		t.Fatalf("GET /account/assets/../account_ui.go via mux: got %d, want 301", recMuxTraversal.Code)
+	if recMuxTraversal.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("GET /account/assets/../account_ui.go via mux: got %d, want 307", recMuxTraversal.Code)
 	}
 	recDirectTraversal := httptest.NewRecorder()
 	h.handleAccountAsset(recDirectTraversal, httptest.NewRequest(http.MethodGet, "/account/assets/../account_ui.go", nil))
