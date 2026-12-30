@@ -361,6 +361,35 @@ func (b *LocalProcessSandboxBackend) BindTenant(ctx context.Context, sandboxID, 
 	return nil
 }
 
+func (e *localSandboxEntry) procMatcherLocked() sandboxProcMatcher {
+	owned := make(map[int]struct{}, len(e.ownedPGIDs))
+	for pgid := range e.ownedPGIDs {
+		owned[pgid] = struct{}{}
+	}
+	exclude := map[int]struct{}{os.Getpid(): {}}
+	var pidNS, mntNS string
+	if e.useMountNS && e.initPID > 1 {
+		exclude[e.initPID] = struct{}{}
+		if ns, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", e.initPID)); err == nil {
+			if hostNS, hErr := os.Readlink("/proc/self/ns/pid"); hErr != nil || ns != hostNS {
+				pidNS = ns
+			}
+		}
+		if ns, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/mnt", e.initPID)); err == nil {
+			if hostNS, hErr := os.Readlink("/proc/self/ns/mnt"); hErr != nil || ns != hostNS {
+				mntNS = ns
+			}
+		}
+	}
+	return sandboxProcMatcher{
+		sandboxID:   e.sandboxID,
+		pidNS:       pidNS,
+		mntNS:       mntNS,
+		ownedPGIDs:  owned,
+		excludePIDs: exclude,
+	}
+}
+
 func (b *LocalProcessSandboxBackend) Pause(_ context.Context, sandboxID string) error {
 	entry, err := b.getEntry(sandboxID)
 	if err != nil {
@@ -371,15 +400,7 @@ func (b *LocalProcessSandboxBackend) Pause(_ context.Context, sandboxID string) 
 	for _, p := range entry.ptys {
 		ptys = append(ptys, p)
 	}
-	ownedCopy := make(map[int]struct{}, len(entry.ownedPGIDs))
-	for pgid := range entry.ownedPGIDs {
-		ownedCopy[pgid] = struct{}{}
-	}
-	rootfs := ""
-	if entry.useMountNS {
-		rootfs = entry.rootfsDir
-	}
-	initPID := entry.initPID
+	matcher := entry.procMatcherLocked()
 	entry.paused = true
 	entry.mu.Unlock()
 
@@ -387,7 +408,7 @@ func (b *LocalProcessSandboxBackend) Pause(_ context.Context, sandboxID string) 
 	for _, p := range ptys {
 		_ = p.Close()
 	}
-	for _, pid := range findSandboxOwnedPIDsLinux(sandboxID, rootfs, ownedCopy, initPID) {
+	for _, pid := range findSandboxOwnedPIDsLinux(matcher) {
 		_ = syscall.Kill(pid, syscall.SIGSTOP)
 	}
 	return nil
@@ -409,19 +430,11 @@ func (b *LocalProcessSandboxBackend) Resume(_ context.Context, sandboxID, hostWo
 		entry.workspaceDir = hostWorkspaceDir
 		_ = os.MkdirAll(filepath.Join(hostWorkspaceDir, "default"), 0o755)
 	}
-	ownedCopy := make(map[int]struct{}, len(entry.ownedPGIDs))
-	for pgid := range entry.ownedPGIDs {
-		ownedCopy[pgid] = struct{}{}
-	}
-	rootfs := ""
-	if entry.useMountNS {
-		rootfs = entry.rootfsDir
-	}
-	initPID := entry.initPID
+	matcher := entry.procMatcherLocked()
 	entry.paused = false
 	entry.mu.Unlock()
 
-	for _, pid := range findSandboxOwnedPIDsLinux(sandboxID, rootfs, ownedCopy, initPID) {
+	for _, pid := range findSandboxOwnedPIDsLinux(matcher) {
 		_ = syscall.Kill(pid, syscall.SIGCONT)
 	}
 	return nil
@@ -449,10 +462,7 @@ func (b *LocalProcessSandboxBackend) Destroy(_ context.Context, sandboxID string
 	}
 	initCmd := entry.initCmd
 	initPID := entry.initPID
-	rootfs := ""
-	if entry.useMountNS {
-		rootfs = entry.rootfsDir
-	}
+	matcher := entry.procMatcherLocked()
 	sbxDir := entry.sandboxDir
 	entry.mu.Unlock()
 
@@ -462,7 +472,7 @@ func (b *LocalProcessSandboxBackend) Destroy(_ context.Context, sandboxID string
 	for pgid := range ownedPGIDs {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	}
-	for _, pid := range findSandboxOwnedPIDsLinux(sandboxID, rootfs, ownedPGIDs, initPID) {
+	for _, pid := range findSandboxOwnedPIDsLinux(matcher) {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
 	if initPID > 1 {
@@ -610,6 +620,9 @@ func (b *LocalProcessSandboxBackend) Exec(ctx context.Context, sandboxID string,
 	}
 
 	envMap := buildSanitizedSandboxEnv(sandboxID, spec.Env)
+	if spec.ExecID != "" {
+		envMap["DSH_EXEC_ID"] = spec.ExecID
+	}
 	if !entry.useMountNS {
 		envMap["HOME"] = entry.homeDir
 		envMap["TMPDIR"] = entry.tmpDir
@@ -718,9 +731,11 @@ func (b *LocalProcessSandboxBackend) Exec(ctx context.Context, sandboxID string,
 	case waitErr = <-waitDone:
 	case <-ctx.Done():
 		cancelled = true
-		killProcessGroupLinux(pgid, 200*time.Millisecond)
-		// Force-close read ends shortly after SIGKILL so uncooperative grandchildren holding FDs cannot deadlock readerWG.
-		closeTimer := time.AfterFunc(100*time.Millisecond, func() {
+		entry.mu.Lock()
+		matcher := entry.procMatcherLocked()
+		entry.mu.Unlock()
+		killSandboxExecProcessesLinux(matcher, pgid, spec.ExecID, 200*time.Millisecond)
+		closeTimer := time.AfterFunc(150*time.Millisecond, func() {
 			_ = stdoutR.Close()
 			_ = stderrR.Close()
 		})
@@ -728,9 +743,21 @@ func (b *LocalProcessSandboxBackend) Exec(ctx context.Context, sandboxID string,
 		closeTimer.Stop()
 	}
 
+	// Wait for pipes to drain buffered output before closing read ends; bound wait if detached child kept FD open.
+	drainDone := make(chan struct{})
+	go func() {
+		readerWG.Wait()
+		close(drainDone)
+	}()
+	select {
+	case <-drainDone:
+	case <-time.After(150 * time.Millisecond):
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		<-drainDone
+	}
 	_ = stdoutR.Close()
 	_ = stderrR.Close()
-	readerWG.Wait()
 
 	exitCode := 0
 	if waitErr != nil {
@@ -948,18 +975,10 @@ func (b *LocalProcessSandboxBackend) DiscoverPorts(_ context.Context, sandboxID 
 		return nil, err
 	}
 	entry.mu.Lock()
-	owned := make(map[int]struct{}, len(entry.ownedPGIDs))
-	for k := range entry.ownedPGIDs {
-		owned[k] = struct{}{}
-	}
-	rootfs := ""
-	if entry.useMountNS {
-		rootfs = entry.rootfsDir
-	}
-	initPID := entry.initPID
+	matcher := entry.procMatcherLocked()
 	entry.mu.Unlock()
 
-	return discoverSandboxPortsLinux(sandboxID, rootfs, owned, initPID, b.extraBlockedPorts), nil
+	return discoverSandboxPortsLinux(matcher, b.extraBlockedPorts), nil
 }
 
 func (b *LocalProcessSandboxBackend) DialPort(ctx context.Context, sandboxID string, port int) (net.Conn, string, error) {

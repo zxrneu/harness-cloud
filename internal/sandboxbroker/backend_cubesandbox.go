@@ -253,27 +253,7 @@ func (b *CubeSandboxBackend) pullWorkspaceFromVM(ctx context.Context, entry *cub
 		User: b.user,
 	})
 
-	if err := os.MkdirAll(hostWorkspaceDir, 0o700); err != nil {
-		return err
-	}
-	wsRoot, err := os.OpenRoot(hostWorkspaceDir)
-	if err != nil {
-		return err
-	}
-	if df, oErr := wsRoot.Open("."); oErr == nil {
-		entries, _ := df.ReadDir(-1)
-		_ = df.Close()
-		for _, e := range entries {
-			_ = wsRoot.RemoveAll(e.Name())
-		}
-	}
-	_ = wsRoot.Close()
-
-	if err := runtime.ExtractTarGz(hostWorkspaceDir, &tarBuf, 2<<30); err != nil {
-		return err
-	}
-	_ = os.MkdirAll(filepath.Join(hostWorkspaceDir, "default"), 0o755)
-	return nil
+	return extractWorkspaceTarGzSafely(hostWorkspaceDir, &tarBuf, 2<<30)
 }
 
 func (b *CubeSandboxBackend) BindTenant(ctx context.Context, sandboxID, tenantID, hostWorkspaceDir string) error {
@@ -618,7 +598,7 @@ func (b *CubeSandboxBackend) FS(ctx context.Context, sandboxID string, req Backe
 	if err != nil {
 		return BackendFSResult{}, err
 	}
-	_, relPath, cleanAbs, readOnly, err := NormalizeSandboxVirtualPath(req.Path)
+	mountRoot, relPath, cleanAbs, readOnly, err := NormalizeSandboxVirtualPath(req.Path)
 	if err != nil {
 		return BackendFSResult{}, err
 	}
@@ -629,14 +609,44 @@ func (b *CubeSandboxBackend) FS(ctx context.Context, sandboxID string, req Backe
 		}
 	}
 
-	statRemote := func(target string, allowSymlink bool) (FSEntryMetadata, error) {
-		q := shellSingleQuote(target)
-		script := fmt.Sprintf(`if [ -L %s ]; then printf 'symlink|0|0\n'; elif [ -d %s ]; then printf 'directory|0|0\n'; elif [ -f %s ]; then sz=$(wc -c < %s); printf 'file|%%s|0\n' "$sz"; elif [ -e %s ]; then printf 'other|0|0\n'; else exit 44; fi`, q, q, q, q, q)
+	statRemote := func(mRoot, rPath, target string, allowLeafSymlink bool) (FSEntryMetadata, error) {
+		qTarget := shellSingleQuote(target)
+		qRoot := shellSingleQuote(mRoot)
+		parentRel := ""
+		if rPath != "" && rPath != "." {
+			if p := path.Dir(rPath); p != "." && p != "/" {
+				parentRel = p
+			}
+		}
+		qParentRel := shellSingleQuote(parentRel)
+
+		// Walk every prefix component from mRoot first: if mRoot or any intermediate parent directory is a symlink,
+		// exit 43 -> ErrSymlinkDisallowed (403 FORBIDDEN), even for FSOpLstat or non-existent leaf writes!
+		script := fmt.Sprintf(`
+cur=%s
+if [ -L "$cur" ]; then exit 43; fi
+if [ -n %s ]; then
+  OLD_IFS="$IFS"
+  IFS="/"
+  for seg in %s; do
+    [ -n "$seg" ] || continue
+    [ "$seg" = "." ] && continue
+    cur="$cur/$seg"
+    if [ -L "$cur" ]; then exit 43; fi
+  done
+  IFS="$OLD_IFS"
+fi
+if [ -L %s ]; then printf 'symlink|0|0\n'; elif [ -d %s ]; then printf 'directory|0|0\n'; elif [ -f %s ]; then sz=$(wc -c < %s); printf 'file|%%s|0\n' "$sz"; elif [ -e %s ]; then printf 'other|0|0\n'; else exit 44; fi
+`, qRoot, qParentRel, qParentRel, qTarget, qTarget, qTarget, qTarget, qTarget)
+
 		res, rErr := b.cfg.Envd.RunCommand(ctx, entry.cubeID, entry.domain, entry.envdToken, cubesandbox.CommandRequest{
 			Cmd: "/bin/sh", Args: []string{"-c", script}, User: b.user,
 		})
 		if rErr != nil {
 			return FSEntryMetadata{}, rErr
+		}
+		if res.ExitCode == 43 {
+			return FSEntryMetadata{}, ErrSymlinkDisallowed
 		}
 		if res.ExitCode == 44 {
 			return FSEntryMetadata{}, ErrFSNotFound
@@ -650,7 +660,7 @@ func (b *CubeSandboxBackend) FS(ctx context.Context, sandboxID string, req Backe
 		if len(parts) > 1 {
 			sz, _ = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
 		}
-		if typ == "symlink" && !allowSymlink {
+		if typ == "symlink" && !allowLeafSymlink {
 			return FSEntryMetadata{}, ErrSymlinkDisallowed
 		}
 		name := path.Base(target)
@@ -673,19 +683,19 @@ func (b *CubeSandboxBackend) FS(ctx context.Context, sandboxID string, req Backe
 
 	switch req.Op {
 	case FSOpLstat:
-		meta, err := statRemote(cleanAbs, true)
+		meta, err := statRemote(mountRoot, relPath, cleanAbs, true)
 		if err != nil {
 			return BackendFSResult{}, err
 		}
 		return BackendFSResult{Entry: &meta}, nil
 	case FSOpStat:
-		meta, err := statRemote(cleanAbs, false)
+		meta, err := statRemote(mountRoot, relPath, cleanAbs, false)
 		if err != nil {
 			return BackendFSResult{}, err
 		}
 		return BackendFSResult{Entry: &meta}, nil
 	case FSOpRead:
-		meta, err := statRemote(cleanAbs, false)
+		meta, err := statRemote(mountRoot, relPath, cleanAbs, false)
 		if err != nil {
 			return BackendFSResult{}, err
 		}
@@ -718,9 +728,12 @@ func (b *CubeSandboxBackend) FS(ctx context.Context, sandboxID string, req Backe
 		if relPath == "." {
 			return BackendFSResult{}, ErrProtectedSandboxPath
 		}
-		existing, sErr := statRemote(cleanAbs, false)
+		existing, sErr := statRemote(mountRoot, relPath, cleanAbs, false)
 		if errors.Is(sErr, ErrSymlinkDisallowed) {
 			return BackendFSResult{}, ErrSymlinkDisallowed
+		}
+		if sErr != nil && !errors.Is(sErr, ErrFSNotFound) {
+			return BackendFSResult{}, sErr
 		}
 		if sErr == nil {
 			if existing.IsDir {
@@ -735,15 +748,38 @@ func (b *CubeSandboxBackend) FS(ctx context.Context, sandboxID string, req Backe
 		} else if req.IfVersion != "" {
 			return BackendFSResult{}, ErrFSVersionMismatch
 		}
+		if parentRel := path.Dir(relPath); parentRel != "." {
+			parentAbs := mountRoot + "/" + parentRel
+			pMeta, pErr := statRemote(mountRoot, parentRel, parentAbs, false)
+			if errors.Is(pErr, ErrSymlinkDisallowed) {
+				return BackendFSResult{}, ErrSymlinkDisallowed
+			}
+			if pErr == nil && !pMeta.IsDir {
+				return BackendFSResult{}, ErrFSNotDirectory
+			}
+			if errors.Is(pErr, ErrFSNotFound) && !req.CreateParents {
+				return BackendFSResult{}, ErrFSNotFound
+			}
+		}
 		if err := b.cfg.Envd.WriteFile(ctx, entry.cubeID, entry.domain, entry.envdToken, b.user, cleanAbs, req.Content); err != nil {
 			return BackendFSResult{}, err
 		}
-		meta, err := statRemote(cleanAbs, false)
+		meta, err := statRemote(mountRoot, relPath, cleanAbs, false)
 		if err != nil {
 			return BackendFSResult{}, err
 		}
 		return BackendFSResult{Entry: &meta}, nil
 	case FSOpMkdir:
+		existing, sErr := statRemote(mountRoot, relPath, cleanAbs, false)
+		if errors.Is(sErr, ErrSymlinkDisallowed) {
+			return BackendFSResult{}, ErrSymlinkDisallowed
+		}
+		if sErr == nil {
+			if !existing.IsDir || !req.Recursive {
+				return BackendFSResult{}, ErrFSAlreadyExists
+			}
+			return BackendFSResult{Entry: &existing}, nil
+		}
 		flag := "-p"
 		if !req.Recursive {
 			flag = ""
@@ -755,13 +791,16 @@ func (b *CubeSandboxBackend) FS(ctx context.Context, sandboxID string, req Backe
 		if err != nil || res.ExitCode != 0 {
 			return BackendFSResult{}, fmt.Errorf("cubesandbox mkdir failed: %v %s", err, res.Stderr)
 		}
-		meta, _ := statRemote(cleanAbs, false)
+		meta, mErr := statRemote(mountRoot, relPath, cleanAbs, false)
+		if mErr != nil {
+			return BackendFSResult{}, mErr
+		}
 		return BackendFSResult{Entry: &meta}, nil
 	case FSOpRemove:
 		if isProtectedSandboxMountPath(cleanAbs) || relPath == "." {
 			return BackendFSResult{}, ErrProtectedSandboxPath
 		}
-		if _, err := statRemote(cleanAbs, false); err != nil {
+		if _, err := statRemote(mountRoot, relPath, cleanAbs, false); err != nil {
 			return BackendFSResult{}, err
 		}
 		rmCmd := "rm -f " + shellSingleQuote(cleanAbs)
@@ -779,7 +818,7 @@ func (b *CubeSandboxBackend) FS(ctx context.Context, sandboxID string, req Backe
 		if isProtectedSandboxMountPath(cleanAbs) || relPath == "." {
 			return BackendFSResult{}, ErrProtectedSandboxPath
 		}
-		_, dstRel, dstClean, dstRO, err := NormalizeSandboxVirtualPath(req.DestPath)
+		dstMount, dstRel, dstClean, dstRO, err := NormalizeSandboxVirtualPath(req.DestPath)
 		if err != nil {
 			return BackendFSResult{}, err
 		}
@@ -789,8 +828,16 @@ func (b *CubeSandboxBackend) FS(ctx context.Context, sandboxID string, req Backe
 		if isProtectedSandboxMountPath(dstClean) || dstRel == "." {
 			return BackendFSResult{}, ErrProtectedSandboxPath
 		}
-		if _, err := statRemote(cleanAbs, false); err != nil {
+		if strings.HasPrefix(dstClean, cleanAbs+"/") {
+			return BackendFSResult{}, ErrInvalidSandboxPath
+		}
+		if _, err := statRemote(mountRoot, relPath, cleanAbs, false); err != nil {
 			return BackendFSResult{}, err
+		}
+		if _, dstErr := statRemote(dstMount, dstRel, dstClean, false); errors.Is(dstErr, ErrSymlinkDisallowed) {
+			return BackendFSResult{}, ErrSymlinkDisallowed
+		} else if dstErr == nil && !req.Overwrite {
+			return BackendFSResult{}, ErrFSAlreadyExists
 		}
 		script := fmt.Sprintf("mkdir -p %s && mv %s %s", shellSingleQuote(path.Dir(dstClean)), shellSingleQuote(cleanAbs), shellSingleQuote(dstClean))
 		res, err := b.cfg.Envd.RunCommand(ctx, entry.cubeID, entry.domain, entry.envdToken, cubesandbox.CommandRequest{
@@ -799,10 +846,13 @@ func (b *CubeSandboxBackend) FS(ctx context.Context, sandboxID string, req Backe
 		if err != nil || res.ExitCode != 0 {
 			return BackendFSResult{}, fmt.Errorf("cubesandbox move failed: %v %s", err, res.Stderr)
 		}
-		meta, _ := statRemote(dstClean, false)
+		meta, mErr := statRemote(dstMount, dstRel, dstClean, false)
+		if mErr != nil {
+			return BackendFSResult{}, mErr
+		}
 		return BackendFSResult{Entry: &meta}, nil
 	case FSOpList:
-		meta, err := statRemote(cleanAbs, false)
+		meta, err := statRemote(mountRoot, relPath, cleanAbs, false)
 		if err != nil {
 			return BackendFSResult{}, err
 		}

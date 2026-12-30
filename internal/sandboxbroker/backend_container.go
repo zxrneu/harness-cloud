@@ -178,7 +178,7 @@ func (b *ContainerSandboxBackend) createContainerInternal(ctx context.Context, s
 	tmpDir := filepath.Join(sbxDir, "tmp")
 	artifactsDir := filepath.Join(sbxDir, "artifacts")
 
-	for _, d := range []string{sbxDir, slotDir, tmpDir, artifactsDir} {
+	for _, d := range []string{sbxDir, tmpDir, artifactsDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return BackendSandboxInfo{}, err
 		}
@@ -191,6 +191,9 @@ func (b *ContainerSandboxBackend) createContainerInternal(ctx context.Context, s
 		}
 		wsMountLocal = hostWorkspaceDir
 	} else {
+		if err := os.MkdirAll(slotDir, 0o700); err != nil {
+			return BackendSandboxInfo{}, err
+		}
 		_ = os.MkdirAll(filepath.Join(slotDir, "default"), 0o755)
 	}
 
@@ -516,6 +519,40 @@ func (b *ContainerSandboxBackend) ListManaged(ctx context.Context) ([]ManagedBac
 		}
 	}
 	return managed, nil
+}
+
+// AdoptReconciledSandbox registers a surviving Docker/Podman tool-sandbox container discovered during startup Reconcile
+// back into ContainerSandboxBackend's live handle map, restoring warmSlotMode from the on-disk workspace-slot directory.
+func (b *ContainerSandboxBackend) AdoptReconciledSandbox(sandboxID, containerName, tenantID, hostWorkspaceDir string, paused bool) {
+	if strings.TrimSpace(containerName) == "" {
+		containerName = "dsh-sbx-" + sandboxID
+	}
+	sbxDir := filepath.Join(b.cfg.DataDir, "sandboxes", sandboxID)
+	slotDir := filepath.Join(sbxDir, "workspace-slot")
+	tmpDir := filepath.Join(sbxDir, "tmp")
+	artifactsDir := filepath.Join(sbxDir, "artifacts")
+	_ = os.MkdirAll(tmpDir, 0o700)
+	_ = os.MkdirAll(artifactsDir, 0o700)
+
+	warmSlot := false
+	if fi, err := os.Lstat(slotDir); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
+		warmSlot = true
+	}
+
+	b.mu.Lock()
+	b.sandboxes[sandboxID] = &containerSandboxEntry{
+		sandboxID:        sandboxID,
+		containerName:    containerName,
+		tenantID:         tenantID,
+		paused:           paused,
+		warmSlotMode:     warmSlot,
+		sandboxDir:       sbxDir,
+		workspaceSlotDir: slotDir,
+		hostWorkspaceDir: hostWorkspaceDir,
+		tmpDir:           tmpDir,
+		artifactsDir:     artifactsDir,
+	}
+	b.mu.Unlock()
 }
 
 func (b *ContainerSandboxBackend) Exec(ctx context.Context, sandboxID string, spec BackendExecSpec) (BackendExecResult, error) {

@@ -121,7 +121,6 @@ func (b *Broker) handlePTYWebSocket(w http.ResponseWriter, r *http.Request, auth
 	cwd := strings.TrimSpace(q.Get("cwd"))
 	shellBin := strings.TrimSpace(q.Get("shell"))
 	termType := strings.TrimSpace(q.Get("term"))
-	keepAliveOnDisconnect := parseBoolQuery(q.Get("keepAliveOnDisconnect"), false)
 
 	// Open PTY BEFORE hijacking the HTTP connection so any authz/lease/backend errors return clean JSON HTTP responses!
 	ptyHandle, err := b.OpenPTY(r.Context(), authedTenantID, leaseID, PTYOpenSpec{
@@ -142,10 +141,13 @@ func (b *Broker) handlePTYWebSocket(w http.ResponseWriter, r *http.Request, auth
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
+	stdoutDone := make(chan struct{})
+	stdoutStarted := false
 	defer func() {
 		_ = ws.Close()
-		if !keepAliveOnDisconnect {
-			_ = ptyHandle.Close()
+		_ = ptyHandle.Close()
+		if stdoutStarted {
+			<-stdoutDone
 		}
 	}()
 
@@ -169,7 +171,7 @@ func (b *Broker) handlePTYWebSocket(w http.ResponseWriter, r *http.Request, auth
 	}
 
 	// Goroutine 1: PTY master stdout -> WebSocket JSON frames.
-	stdoutDone := make(chan struct{})
+	stdoutStarted = true
 	go func() {
 		defer close(stdoutDone)
 		buf := make([]byte, 8192)

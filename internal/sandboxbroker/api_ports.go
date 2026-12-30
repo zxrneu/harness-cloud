@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zxrneu/harness-cloud/internal/httputil"
@@ -29,6 +30,27 @@ var hopByHopHeaders = map[string]struct{}{
 	"upgrade":             {},
 }
 
+func extractRequestLocalPort(r *http.Request) int {
+	if r == nil {
+		return 0
+	}
+	if v := r.Context().Value(http.LocalAddrContextKey); v != nil {
+		switch addr := v.(type) {
+		case *net.TCPAddr:
+			if addr.Port > 0 {
+				return addr.Port
+			}
+		case net.Addr:
+			if _, portStr, err := net.SplitHostPort(addr.String()); err == nil {
+				if p, pErr := strconv.Atoi(portStr); pErr == nil && p > 0 {
+					return p
+				}
+			}
+		}
+	}
+	return 0
+}
+
 func (b *Broker) handleDiscoverPorts(w http.ResponseWriter, r *http.Request, authedTenantID string) {
 	if r.Method != http.MethodGet {
 		httputil.WriteAPIError(w, http.StatusMethodNotAllowed, httputil.ErrCodeMethodNotAllowed, "method not allowed")
@@ -42,6 +64,16 @@ func (b *Broker) handleDiscoverPorts(w http.ResponseWriter, r *http.Request, aut
 	if err != nil {
 		writeBrokerError(w, err)
 		return
+	}
+	localPort := extractRequestLocalPort(r)
+	if localPort > 0 && len(ports) > 0 {
+		filtered := make([]DiscoveredPort, 0, len(ports))
+		for _, p := range ports {
+			if p.Port != localPort {
+				filtered = append(filtered, p)
+			}
+		}
+		ports = filtered
 	}
 	if ports == nil {
 		ports = make([]DiscoveredPort, 0)
@@ -62,10 +94,11 @@ func (b *Broker) handlePortHTTPProxy(w http.ResponseWriter, r *http.Request, aut
 		return
 	}
 
+	localPort := extractRequestLocalPort(r)
 	b.cfgMu.RLock()
 	extraBlocked := b.extraBlockedPorts
 	b.cfgMu.RUnlock()
-	if !ValidateSandboxPreviewPort(port, extraBlocked) {
+	if (localPort > 0 && port == localPort) || !ValidateSandboxPreviewPort(port, extraBlocked) {
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "preview port is outside allowed range")
 		return
 	}
@@ -98,9 +131,28 @@ func (b *Broker) handlePortHTTPProxy(w http.ResponseWriter, r *http.Request, aut
 		return
 	}
 
+	var (
+		dialMu    sync.Mutex
+		handedOff bool
+	)
+	defer func() {
+		dialMu.Lock()
+		needClose := !handedOff
+		dialMu.Unlock()
+		if needClose {
+			_ = upstreamConn.Close()
+		}
+	}()
+
 	tr := &http.Transport{
 		Proxy: nil,
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			dialMu.Lock()
+			defer dialMu.Unlock()
+			if handedOff {
+				return nil, errors.New("upstream preview connection already consumed")
+			}
+			handedOff = true
 			return upstreamConn, nil
 		},
 		DisableKeepAlives: true,
@@ -115,7 +167,6 @@ func (b *Broker) handlePortHTTPProxy(w http.ResponseWriter, r *http.Request, aut
 	}
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), r.Body)
 	if err != nil {
-		_ = upstreamConn.Close()
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
@@ -159,10 +210,11 @@ func (b *Broker) handlePortWebSocketUpgrade(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	localPort := extractRequestLocalPort(r)
 	b.cfgMu.RLock()
 	extraBlocked := b.extraBlockedPorts
 	b.cfgMu.RUnlock()
-	if !ValidateSandboxPreviewPort(port, extraBlocked) {
+	if (localPort > 0 && port == localPort) || !ValidateSandboxPreviewPort(port, extraBlocked) {
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "preview port is outside allowed range")
 		return
 	}

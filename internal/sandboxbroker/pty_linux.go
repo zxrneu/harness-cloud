@@ -199,11 +199,38 @@ func (h *localLinuxPTYHandle) queryForegroundPGID() int {
 	return int(fgPgid)
 }
 
+func readProcCommLinux(pid int) string {
+	if pid <= 1 {
+		return ""
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// resolveActualShellPID resolves the inner interactive shell host PID when launched via `nsenter -p`
+// (which forks the shell into the target PID namespace as the single child of nsenter).
+func (h *localLinuxPTYHandle) resolveActualShellPID() int {
+	if h.shellPID <= 1 {
+		return h.shellPID
+	}
+	if readProcCommLinux(h.shellPID) == "nsenter" {
+		kids := listNonZombieChildPIDsLinux(h.shellPID)
+		if len(kids) == 1 {
+			return kids[0]
+		}
+	}
+	return h.shellPID
+}
+
 // SignalForeground sends sig to the PTY's active foreground process group (or the shell PGID if at prompt).
 func (h *localLinuxPTYHandle) SignalForeground(sig syscall.Signal) (int, error) {
+	actualShellPID := h.resolveActualShellPID()
 	fg := h.queryForegroundPGID()
 	if fg <= 1 {
-		fg = h.shellPID
+		fg = actualShellPID
 	}
 	if fg <= 1 {
 		return 0, errors.New("pty: invalid foreground pgid")
@@ -218,16 +245,17 @@ func (h *localLinuxPTYHandle) SignalForeground(sig syscall.Signal) (int, error) 
 // Inspect classifies whether the PTY is sitting at an idle shell prompt ("idle") or executing any foreground
 // or background child process ("busy") via kernel TIOCGPGRP + /proc/<pid>/task/*/children inspection.
 func (h *localLinuxPTYHandle) Inspect() TerminalActivityItem {
+	actualShellPID := h.resolveActualShellPID()
 	fg := h.queryForegroundPGID()
 	reportFG := fg
 	if reportFG <= 0 {
-		reportFG = h.shellPID
+		reportFG = actualShellPID
 	}
-	liveChildren := listNonZombieChildPIDsLinux(h.shellPID)
-	// Note: when running via `nsenter ... -- chroot <rootfs> /bin/bash`, h.shellPID is either bash itself
-	// (after execve inside nsenter/chroot) or nsenter holding bash; inspect live descendants gracefully:
-	// nsenter + chroot both execve in-place on util-linux, so h.shellPID IS /bin/bash directly!
-	busy := (fg > 0 && fg != h.shellPID) || len(liveChildren) > 0
+	var liveChildren []int
+	if actualShellPID != h.shellPID || readProcCommLinux(h.shellPID) != "nsenter" {
+		liveChildren = listNonZombieChildPIDsLinux(actualShellPID)
+	}
+	busy := (fg > 0 && fg != actualShellPID && fg != h.shellPID) || len(liveChildren) > 0
 	state := "idle"
 	if busy {
 		state = "busy"
@@ -241,13 +269,22 @@ func (h *localLinuxPTYHandle) Inspect() TerminalActivityItem {
 
 func (h *localLinuxPTYHandle) Close() error {
 	h.closeOnce.Do(func() {
+		fg := h.queryForegroundPGID()
+		actualShellPID := h.resolveActualShellPID()
+
 		h.closedMu.Lock()
 		h.closedFlag = true
 		h.closedMu.Unlock()
 
 		_ = h.master.Close()
+		if fg > 1 && fg != actualShellPID && fg != h.shellPID {
+			killProcessGroupLinux(fg, 80*time.Millisecond)
+		}
+		if actualShellPID > 1 && actualShellPID != h.shellPID {
+			killProcessGroupLinux(actualShellPID, 100*time.Millisecond)
+		}
 		if h.shellPID > 1 {
-			killProcessGroupLinux(h.shellPID, 120*time.Millisecond)
+			killProcessGroupLinux(h.shellPID, 100*time.Millisecond)
 		}
 		if h.onCloseFn != nil {
 			h.onCloseFn()

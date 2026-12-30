@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -249,9 +250,6 @@ func New(opts Options) (*Store, error) {
 		quotaUsage:            opts.QuotaUsage,
 		tenantLocks:           make(map[string]*sync.Mutex),
 	}
-	if s.quotaUsage == nil {
-		s.quotaUsage = s.defaultQuotaUsage
-	}
 	return s, nil
 }
 
@@ -265,6 +263,45 @@ func (s *Store) lockTenant(tenantID string) func() {
 	s.locksMu.Unlock()
 	mu.Lock()
 	return mu.Unlock
+}
+
+// LockTenantQuota acquires the per-tenant disk-quota serialization mutex shared by Promote and remote FS writes,
+// preventing concurrent write/promote requests from racing past DiskQuotaBytes.
+func (s *Store) LockTenantQuota(tenantID string) func() {
+	if s == nil {
+		return func() {}
+	}
+	return s.lockTenant(tenantID)
+}
+
+func hasEncodedTraversalOrSeparator(seg string) bool {
+	lower := strings.ToLower(seg)
+	if lower == "." || lower == ".." ||
+		lower == "%2e" || lower == "%2e%2e" || lower == ".%2e" || lower == "%2e." ||
+		strings.Contains(lower, "%252e") || strings.Contains(lower, "%2f") ||
+		strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {
+		return true
+	}
+	cur := seg
+	for i := 0; i < 3; i++ {
+		if !strings.Contains(cur, "%") {
+			break
+		}
+		unescaped, err := url.PathUnescape(cur)
+		if err != nil {
+			break
+		}
+		if unescaped == "." || unescaped == ".." ||
+			strings.Contains(unescaped, "/") || strings.Contains(unescaped, "\\") ||
+			strings.ContainsRune(unescaped, 0) {
+			return true
+		}
+		if unescaped == cur {
+			break
+		}
+		cur = unescaped
+	}
+	return false
 }
 
 // NormalizeArtifactSandboxPath validates that raw is strictly a clean POSIX file path under /artifacts/.
@@ -293,7 +330,7 @@ func NormalizeArtifactSandboxPath(raw string) (cleanSandboxPath, relPath, filena
 		if seg == "" {
 			continue
 		}
-		if seg == "." || seg == ".." || len(seg) > 255 {
+		if len(seg) > 255 || hasEncodedTraversalOrSeparator(seg) {
 			return "", "", "", ErrInvalidArtifactPath
 		}
 		cleanParts = append(cleanParts, seg)
@@ -307,15 +344,25 @@ func NormalizeArtifactSandboxPath(raw string) (cleanSandboxPath, relPath, filena
 		return "", "", "", ErrInvalidArtifactPath
 	}
 	base := path.Base(cleaned)
-	if base == "" || base == "." || base == ".." || base == "artifacts" {
+	if base == "" || base == "." || base == ".." || base == "artifacts" || hasEncodedTraversalOrSeparator(base) {
 		return "", "", "", ErrInvalidArtifactPath
 	}
 	return cleaned, rel, base, nil
 }
 
-// QuotaSnapshot computes total tenant disk usage (non-artifact dirs + promoted artifacts) and remaining quota.
+// QuotaSnapshot computes total tenant disk usage (non-artifact dirs + active/paused sandbox ephemeral dirs + promoted artifacts)
+// and remaining quota.
 func (s *Store) QuotaSnapshot(ctx context.Context, tenantID string) (usedBytes, quotaBytes, remainingBytes int64, enforce bool, err error) {
-	otherUsed, quota, err := s.quotaUsage(ctx, tenantID)
+	return s.quotaSnapshotInternal(ctx, tenantID, "", "")
+}
+
+func (s *Store) quotaSnapshotInternal(ctx context.Context, tenantID, excludeSandboxID, excludeSandboxPath string) (usedBytes, quotaBytes, remainingBytes int64, enforce bool, err error) {
+	var otherUsed, quota int64
+	if s.quotaUsage != nil {
+		otherUsed, quota, err = s.quotaUsage(ctx, tenantID)
+	} else {
+		otherUsed, quota, err = s.defaultQuotaUsageExcluding(ctx, tenantID, excludeSandboxID, excludeSandboxPath)
+	}
 	if err != nil {
 		return 0, 0, 0, false, err
 	}
@@ -332,6 +379,10 @@ func (s *Store) QuotaSnapshot(ctx context.Context, tenantID string) (usedBytes, 
 }
 
 func (s *Store) defaultQuotaUsage(ctx context.Context, tenantID string) (int64, int64, error) {
+	return s.defaultQuotaUsageExcluding(ctx, tenantID, "", "")
+}
+
+func (s *Store) defaultQuotaUsageExcluding(ctx context.Context, tenantID, excludeSandboxID, excludeSandboxPath string) (int64, int64, error) {
 	quotaBytes := s.defaultDiskQuotaBytes
 	if rec, err := s.store.GetTenant(ctx, tenantID); err == nil {
 		quotaBytes = rec.DiskQuotaBytes
@@ -340,8 +391,123 @@ func (s *Store) defaultQuotaUsage(ctx context.Context, tenantID string) (int64, 
 	}
 
 	tenantRoot := filepath.Join(s.dataDir, "tenants", tenantID)
-	usedBytes := walkRegularFileBytesNoSymlinks(tenantRoot)
+	var nonWorkspaceBytes int64
+	if entries, rErr := os.ReadDir(tenantRoot); rErr == nil {
+		for _, de := range entries {
+			if de.Type()&os.ModeSymlink != 0 || de.Name() == "workspaces" {
+				continue
+			}
+			p := filepath.Join(tenantRoot, de.Name())
+			if de.IsDir() {
+				nonWorkspaceBytes += walkRegularFileBytesNoSymlinks(p)
+			} else if de.Type().IsRegular() {
+				if fi, iErr := de.Info(); iErr == nil && fi.Mode().IsRegular() {
+					nonWorkspaceBytes += fi.Size()
+				}
+			}
+		}
+	}
+	workspaceBytes := walkRegularFileBytesNoSymlinks(filepath.Join(tenantRoot, "workspaces"))
+
+	// Also account for active/paused sandboxes tainted to tenantID:
+	// - <DataDir>/sandboxes/<sandboxId>/{tmp,home}
+	// - unpromoted files in <DataDir>/sandboxes/<sandboxId>/artifacts (avoiding double-counting already-promoted blobs)
+	// - active warm-slot container <DataDir>/sandboxes/<sandboxId>/workspace-slot (taking max with host workspaces to avoid double-counting)
+	var sandboxEphemeralBytes int64
+	var activeSlotWorkspaceBytes int64
+	hasActiveWarmSlot := false
+
+	if sandboxes, lErr := s.store.ListSandboxes(ctx, ""); lErr == nil && len(sandboxes) > 0 {
+		var promotedSet map[promotedArtifactKey]struct{}
+		loadedPromoted := false
+
+		for _, sbx := range sandboxes {
+			if sbx.TaintedTenantID != tenantID || sbx.State == store.SandboxStateDestroyed {
+				continue
+			}
+			sbxDir := filepath.Join(s.dataDir, "sandboxes", sbx.SandboxID)
+			sandboxEphemeralBytes += walkRegularFileBytesNoSymlinks(filepath.Join(sbxDir, "tmp"))
+			sandboxEphemeralBytes += walkRegularFileBytesNoSymlinks(filepath.Join(sbxDir, "home"))
+
+			// Count unpromoted regular files in sandbox /artifacts.
+			artRoot := filepath.Join(sbxDir, "artifacts")
+			if fi, aErr := os.Lstat(artRoot); aErr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
+				if !loadedPromoted {
+					loadedPromoted = true
+					promotedSet = make(map[promotedArtifactKey]struct{})
+					if arts, pErr := s.store.ListArtifactsByTenant(ctx, tenantID, ""); pErr == nil {
+						for _, a := range arts {
+							if a.SandboxID != "" && a.SandboxPath != "" {
+								promotedSet[promotedArtifactKey{sandboxID: a.SandboxID, sandboxPath: a.SandboxPath}] = struct{}{}
+							}
+						}
+					}
+				}
+				sandboxEphemeralBytes += walkSandboxUnpromotedArtifacts(artRoot, sbx.SandboxID, excludeSandboxID, excludeSandboxPath, promotedSet)
+			}
+
+			if sbx.State == store.SandboxStateActive && (sbx.Backend == "docker" || sbx.Backend == "podman") {
+				slotDir := filepath.Join(sbxDir, "workspace-slot")
+				if fi, sErr := os.Lstat(slotDir); sErr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
+					hasActiveWarmSlot = true
+					activeSlotWorkspaceBytes += walkRegularFileBytesNoSymlinks(slotDir)
+				}
+			}
+		}
+	}
+
+	if hasActiveWarmSlot && activeSlotWorkspaceBytes > workspaceBytes {
+		workspaceBytes = activeSlotWorkspaceBytes
+	}
+
+	usedBytes := nonWorkspaceBytes + workspaceBytes + sandboxEphemeralBytes
 	return usedBytes, quotaBytes, nil
+}
+
+type promotedArtifactKey struct {
+	sandboxID   string
+	sandboxPath string
+}
+
+func isInternalEphemeralTempName(name string) bool {
+	return strings.HasPrefix(name, ".dsh_ep_") ||
+		strings.HasPrefix(name, ".dsh_pgid_") ||
+		strings.HasPrefix(name, ".dsh_fs_tmp_") ||
+		strings.HasPrefix(name, ".harness-upload-")
+}
+
+func walkSandboxUnpromotedArtifacts(
+	artRoot, sandboxID, excludeSandboxID, excludeSandboxPath string,
+	promotedSet map[promotedArtifactKey]struct{},
+) int64 {
+	var total int64
+	_ = filepath.WalkDir(artRoot, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if isInternalEphemeralTempName(d.Name()) {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		rel, rErr := filepath.Rel(artRoot, p)
+		if rErr != nil || rel == "." {
+			return nil
+		}
+		sbxVirtualPath := "/artifacts/" + filepath.ToSlash(rel)
+		if sandboxID == excludeSandboxID && sbxVirtualPath == excludeSandboxPath {
+			return nil
+		}
+		if _, alreadyPromoted := promotedSet[promotedArtifactKey{sandboxID: sandboxID, sandboxPath: sbxVirtualPath}]; alreadyPromoted {
+			return nil
+		}
+		if fi, statErr := d.Info(); statErr == nil && fi.Mode().IsRegular() {
+			total += fi.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 func walkRegularFileBytesNoSymlinks(rootDir string) int64 {
@@ -354,7 +520,7 @@ func walkRegularFileBytesNoSymlinks(rootDir string) int64 {
 		if walkErr != nil {
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
+		if d.Type()&os.ModeSymlink != 0 || isInternalEphemeralTempName(d.Name()) {
 			return nil
 		}
 		if d.Type().IsRegular() {
@@ -487,7 +653,7 @@ func (s *Store) Promote(ctx context.Context, req PromoteRequest, src ArtifactSou
 		return PromoteResponse{}, ErrArtifactTooLarge
 	}
 
-	_, _, remainingQuota, enforceQuota, err := s.QuotaSnapshot(ctx, tenantID)
+	_, _, remainingQuota, enforceQuota, err := s.quotaSnapshotInternal(ctx, tenantID, strings.TrimSpace(req.SandboxID), cleanSandboxPath)
 	if err != nil {
 		return PromoteResponse{}, err
 	}

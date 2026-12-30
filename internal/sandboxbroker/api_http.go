@@ -74,7 +74,8 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func hasDotDotSegment(p string) bool {
 	for _, seg := range strings.Split(p, "/") {
-		if seg == ".." || strings.EqualFold(seg, "%2e%2e") || strings.EqualFold(seg, ".%2e") || strings.EqualFold(seg, "%2e.") {
+		lower := strings.ToLower(seg)
+		if lower == ".." || lower == "%2e%2e" || lower == ".%2e" || lower == "%2e." || strings.Contains(lower, "%252e") {
 			return true
 		}
 	}

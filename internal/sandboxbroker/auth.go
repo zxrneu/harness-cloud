@@ -234,9 +234,17 @@ func (a *BrokerAuthenticator) AuthenticateRequest(r *http.Request) (string, erro
 			return "", ErrBrokerUnauthenticated
 		}
 
-		// Confused-deputy guard: if X-DSH-Tenant-ID is also present and conflicts with the token's owner, return 403.
-		if hdrTenant := strings.TrimSpace(r.Header.Get(BrokerTenantHeader)); hdrTenant != "" && hdrTenant != rec.TenantID {
-			return "", ErrBrokerForbidden
+		// Confused-deputy & multi-header smuggling guard:
+		// 1. If any X-DSH-Tenant-ID header value conflicts with the token's owner, return 403 FORBIDDEN.
+		// 2. If multiple X-DSH-Tenant-ID (or HMAC signature/timestamp) headers are supplied, return 401 UNAUTHORIZED.
+		tenantVals := r.Header.Values(BrokerTenantHeader)
+		for _, rawVal := range tenantVals {
+			if hdrTenant := strings.TrimSpace(rawVal); hdrTenant != "" && hdrTenant != rec.TenantID {
+				return "", ErrBrokerForbidden
+			}
+		}
+		if len(tenantVals) > 1 || len(r.Header.Values(BrokerSignatureHeader)) > 1 || len(r.Header.Values(BrokerTimestampHeader)) > 1 {
+			return "", ErrBrokerUnauthenticated
 		}
 		return rec.TenantID, nil
 	}

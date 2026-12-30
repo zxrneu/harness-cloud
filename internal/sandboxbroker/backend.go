@@ -1,7 +1,9 @@
 package sandboxbroker
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -224,7 +227,7 @@ func NormalizeSandboxVirtualPath(raw string) (mountRoot, relPath, cleanAbs strin
 		if seg == "" || seg == "." {
 			continue
 		}
-		if seg == ".." || len(seg) > 255 {
+		if seg == ".." || len(seg) > 255 || hasEncodedSandboxTraversalSegment(seg) {
 			return "", "", "", false, ErrInvalidSandboxPath
 		}
 	}
@@ -254,6 +257,35 @@ func NormalizeSandboxVirtualPath(raw string) (mountRoot, relPath, cleanAbs strin
 		}
 	}
 	return "", "", "", false, ErrInvalidSandboxPath
+}
+
+func hasEncodedSandboxTraversalSegment(seg string) bool {
+	lower := strings.ToLower(seg)
+	if lower == "%2e" || lower == "%2e%2e" || lower == ".%2e" || lower == "%2e." ||
+		strings.Contains(lower, "%252e") || strings.Contains(lower, "%2f") ||
+		strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {
+		return true
+	}
+	cur := seg
+	for i := 0; i < 3; i++ {
+		if !strings.Contains(cur, "%") {
+			break
+		}
+		unescaped, err := url.PathUnescape(cur)
+		if err != nil {
+			break
+		}
+		if unescaped == "." || unescaped == ".." ||
+			strings.Contains(unescaped, "/") || strings.Contains(unescaped, "\\") ||
+			strings.ContainsRune(unescaped, 0) {
+			return true
+		}
+		if unescaped == cur {
+			break
+		}
+		cur = unescaped
+	}
+	return false
 }
 
 func isProtectedSandboxMountPath(cleanAbs string) bool {
@@ -872,8 +904,9 @@ func listRegularArtifactSandboxPaths(hostArtifactsDir string) ([]string, error) 
 	return out, nil
 }
 
-// syncDirTreeNoSymlinks mirrors regular files and directories from srcDir into dstDir using os.OpenRoot,
-// removing stale regular files/dirs in dstDir that no longer exist in srcDir and skipping all symlinks.
+// syncDirTreeNoSymlinks mirrors regular files and directories from srcDir into dstDir using os.OpenRoot
+// and sibling staging under <DataDir>, removing stale regular files/dirs in dstDir that no longer exist
+// in srcDir, skipping all symlinks, and never wiping dstDir on archive/IO failure.
 func syncDirTreeNoSymlinks(srcDir, dstDir string) error {
 	if err := os.MkdirAll(srcDir, 0o700); err != nil {
 		return err
@@ -888,8 +921,190 @@ func syncDirTreeNoSymlinks(srcDir, dstDir string) error {
 	}); err != nil {
 		return err
 	}
+	return extractWorkspaceTarGzSafely(dstDir, &buf, 2<<30)
+}
 
-	dstRoot, err := os.OpenRoot(dstDir)
+// extractWorkspaceTarGzSafely extracts a workspace tar.gz stream into a sibling staging directory next to dstDir
+// (strictly inside <DataDir>, zero host /tmp usage) via os.OpenRoot, safely skipping non-regular/non-directory
+// entries (TypeSymlink, TypeLink, FIFOs, devices) while strictly enforcing path-traversal, entry-count, and
+// maxUncompressedBytes limits. dstDir is mutated ONLY after 100% of the archive has been validated and staged.
+func extractWorkspaceTarGzSafely(dstDir string, tarGzReader io.Reader, maxUncompressedBytes int64) error {
+	if maxUncompressedBytes <= 0 {
+		maxUncompressedBytes = 2 << 30
+	}
+	cleanDst := filepath.Clean(dstDir)
+	if fi, err := os.Lstat(cleanDst); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return ErrSymlinkDisallowed
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(cleanDst, 0o700); err != nil {
+		return err
+	}
+
+	parentDir := filepath.Dir(cleanDst)
+	stageDir, err := os.MkdirTemp(parentDir, ".ws-stage-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = os.RemoveAll(stageDir)
+	}()
+
+	stageRoot, err := os.OpenRoot(stageDir)
+	if err != nil {
+		return err
+	}
+	defer stageRoot.Close()
+
+	ensureStageDir := func(relDir string) error {
+		if relDir == "" || relDir == "." {
+			return nil
+		}
+		cur := ""
+		for _, part := range strings.Split(relDir, "/") {
+			if part == "" || part == "." {
+				continue
+			}
+			if cur == "" {
+				cur = part
+			} else {
+				cur = cur + "/" + part
+			}
+			fi, sErr := stageRoot.Lstat(cur)
+			if sErr == nil {
+				if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+					return fmt.Errorf("%w: conflicting archive directory path %q", runtime.ErrInvalidArchive, cur)
+				}
+				continue
+			}
+			if !errors.Is(sErr, os.ErrNotExist) {
+				return sErr
+			}
+			if mkErr := stageRoot.Mkdir(cur, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				return mkErr
+			}
+		}
+		return nil
+	}
+
+	gz, err := gzip.NewReader(tarGzReader)
+	if err != nil {
+		return fmt.Errorf("%w: invalid gzip stream: %w", runtime.ErrInvalidArchive, err)
+	}
+
+	tr := tar.NewReader(gz)
+	var totalBytes int64
+	entryCount := 0
+
+	for {
+		hdr, nextErr := tr.Next()
+		if errors.Is(nextErr, io.EOF) {
+			break
+		}
+		if nextErr != nil {
+			_ = gz.Close()
+			return fmt.Errorf("%w: invalid tar stream: %w", runtime.ErrInvalidArchive, nextErr)
+		}
+		entryCount++
+		if entryCount > runtime.MaxImportEntries {
+			_ = gz.Close()
+			return fmt.Errorf("%w: archive exceeds maximum entry count (%d)", runtime.ErrInvalidArchive, runtime.MaxImportEntries)
+		}
+		if strings.ContainsRune(hdr.Name, '\x00') || strings.ContainsRune(hdr.Name, '\\') {
+			_ = gz.Close()
+			return fmt.Errorf("%w: illegal path %q", runtime.ErrInvalidArchive, hdr.Name)
+		}
+
+		slashName := strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(hdr.Name), "./"), "/")
+		if slashName == "" || slashName == "." {
+			continue
+		}
+		if strings.HasPrefix(slashName, "/") {
+			_ = gz.Close()
+			return fmt.Errorf("%w: absolute path %q is not allowed", runtime.ErrInvalidArchive, hdr.Name)
+		}
+		for _, seg := range strings.Split(slashName, "/") {
+			if seg == ".." || len(seg) > 255 {
+				_ = gz.Close()
+				return fmt.Errorf("%w: path traversal in %q", runtime.ErrInvalidArchive, hdr.Name)
+			}
+		}
+		cleanRel := path.Clean(slashName)
+		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
+			_ = gz.Close()
+			return fmt.Errorf("%w: illegal path %q", runtime.ErrInvalidArchive, hdr.Name)
+		}
+		base := path.Base(cleanRel)
+		if strings.HasPrefix(base, ".harness-upload-") || strings.HasPrefix(base, ".dsh_fs_tmp_") {
+			continue
+		}
+
+		// Safely skip non-regular, non-directory entries (symlinks, hardlinks, FIFOs, sockets, devices)
+		// created by in-sandbox toolchains such as npm node_modules/.bin or python venv.
+		if hdr.Typeflag != tar.TypeDir && hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			continue
+		}
+
+		if hdr.Typeflag == tar.TypeDir {
+			if err := ensureStageDir(cleanRel); err != nil {
+				_ = gz.Close()
+				return err
+			}
+			continue
+		}
+
+		remaining := maxUncompressedBytes - totalBytes
+		if hdr.Size < 0 || hdr.Size > remaining {
+			_ = gz.Close()
+			return fmt.Errorf("%w: uncompressed size exceeds limit", runtime.ErrInvalidArchive)
+		}
+		if parentRel := path.Dir(cleanRel); parentRel != "." {
+			if err := ensureStageDir(parentRel); err != nil {
+				_ = gz.Close()
+				return err
+			}
+		}
+		if existing, sErr := stageRoot.Lstat(cleanRel); sErr == nil && existing.IsDir() {
+			_ = gz.Close()
+			return fmt.Errorf("%w: conflicting file/directory entry %q", runtime.ErrInvalidArchive, cleanRel)
+		}
+		perm := os.FileMode(0o644)
+		if hdr.Mode&0o111 != 0 {
+			perm = 0o755
+		}
+		outFile, oErr := stageRoot.OpenFile(cleanRel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW, perm)
+		if oErr != nil {
+			_ = gz.Close()
+			return oErr
+		}
+		n, copyErr := io.Copy(outFile, io.LimitReader(tr, remaining+1))
+		closeErr := outFile.Close()
+		if copyErr != nil {
+			_ = gz.Close()
+			return fmt.Errorf("%w: read entry %q: %w", runtime.ErrInvalidArchive, hdr.Name, copyErr)
+		}
+		if closeErr != nil {
+			_ = gz.Close()
+			return closeErr
+		}
+		if n > remaining {
+			_ = gz.Close()
+			return fmt.Errorf("%w: uncompressed size exceeds limit", runtime.ErrInvalidArchive)
+		}
+		totalBytes += n
+	}
+
+	if err := gz.Close(); err != nil {
+		return fmt.Errorf("%w: close gzip stream: %w", runtime.ErrInvalidArchive, err)
+	}
+	_ = stageRoot.Mkdir("default", 0o755)
+	_ = stageRoot.Close()
+
+	// Commit staged workspace into cleanDst while preserving cleanDst's directory inode (so container bind mounts stay live).
+	dstRoot, err := os.OpenRoot(cleanDst)
 	if err != nil {
 		return err
 	}
@@ -902,10 +1117,16 @@ func syncDirTreeNoSymlinks(srcDir, dstDir string) error {
 	}
 	_ = dstRoot.Close()
 
-	if err := runtime.ExtractTarGz(dstDir, &buf, 2<<30); err != nil {
+	stagedEntries, err := os.ReadDir(stageDir)
+	if err != nil {
 		return err
 	}
-	_ = os.MkdirAll(filepath.Join(dstDir, "default"), 0o755)
+	for _, se := range stagedEntries {
+		if err := os.Rename(filepath.Join(stageDir, se.Name()), filepath.Join(cleanDst, se.Name())); err != nil {
+			return err
+		}
+	}
+	_ = os.MkdirAll(filepath.Join(cleanDst, "default"), 0o755)
 	return nil
 }
 

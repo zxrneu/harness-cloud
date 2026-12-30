@@ -601,13 +601,14 @@ func newMockCubeSandboxServer(t *testing.T) *mockCubeSandboxServer {
 			_ = json.Unmarshal(body, &req)
 
 			// Rewrite virtual paths (/workspace, /tmp, /artifacts) in shell script to vm.fsRoot for real local tar/sh execution!
+			pathReplacer := strings.NewReplacer(
+				"/workspace", filepath.Join(vm.fsRoot, "workspace"),
+				"/artifacts", filepath.Join(vm.fsRoot, "artifacts"),
+				"/tmp", filepath.Join(vm.fsRoot, "tmp"),
+			)
 			rewrittenArgs := make([]string, len(req.Process.Args))
 			for i, a := range req.Process.Args {
-				s := a
-				for _, vp := range []string{"/workspace", "/artifacts", "/tmp"} {
-					s = strings.ReplaceAll(s, vp, filepath.Join(vm.fsRoot, strings.TrimPrefix(vp, "/")))
-				}
-				rewrittenArgs[i] = s
+				rewrittenArgs[i] = pathReplacer.Replace(a)
 			}
 			cmdBin := req.Process.Cmd
 			if cmdBin == "setsid" && len(rewrittenArgs) > 0 {

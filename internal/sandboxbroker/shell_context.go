@@ -117,7 +117,7 @@ func isPersistableSessionEnvKey(k string) bool {
 	switch k {
 	case "_", "PWD", "OLDPWD", "SHLVL", "RANDOM", "SECONDS", "LINENO",
 		"BASH_EXECUTION_STRING", "BASH_COMMAND", "EUID", "UID", "PPID",
-		"DSH_EGRESS_TOKEN", "DSH_LEASE_ID", "DSH_SANDBOX_ID", "DSH_EPILOGUE_FILE",
+		"DSH_EGRESS_TOKEN", "DSH_LEASE_ID", "DSH_SANDBOX_ID", "DSH_EXEC_ID", "DSH_EPILOGUE_FILE",
 		"HOME", "TMPDIR", "HOSTNAME":
 		return false
 	}
