@@ -295,7 +295,19 @@ export class BridgeSessionManager extends EventEmitter {
       }
 
       this._pending.set(id, {
-        resolve: (val) => { cleanup(); resolve(val); },
+        resolve: (val) => {
+          cleanup();
+          if (method === 'tab/create' && typeof val?.tabId === 'number') {
+            if (!this._tabs.some((t) => t.tabId === val.tabId)) {
+              this._tabs = [...this._tabs, val];
+            }
+          } else if (method === 'tab/close' && typeof val?.tabId === 'number') {
+            this._tabs = this._tabs.filter((t) => t.tabId !== val.tabId);
+          } else if (method === 'tab/list' && Array.isArray(val?.tabs)) {
+            this._tabs = val.tabs;
+          }
+          resolve(val);
+        },
         reject: (err) => { cleanup(); reject(err); },
       });
 

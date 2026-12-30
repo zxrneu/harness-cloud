@@ -177,13 +177,19 @@
       installBox.open = !st.connected && st.extensionDownloadAvailable !== false;
       var count = Array.isArray(st.tabs) ? st.tabs.length : 0;
       if (st.connected) {
-        badge.textContent = '已连接 · ' + count + ' 个托管标签页';
+        var modeTag = st.mode === 'cdp-relay'
+          ? (st.mcpMounted ? ' · Playwright MCP 已挂载' : (st.mcpError ? ' · MCP 挂载失败' : ' · CDP Relay'))
+          : '';
+        badge.textContent = '已连接 · ' + count + ' 个托管标签页' + modeTag;
         badge.style.background = '#dcfce7';
         badge.style.color = '#166534';
       } else {
         badge.textContent = '未连接';
         badge.style.background = '#e2e8f0';
         badge.style.color = '#334155';
+      }
+      if (st.mode === 'cdp-relay' && st.mcpError) {
+        showMessage('CDP Relay MCP 挂载失败：' + st.mcpError, true);
       }
       tabsBox.replaceChildren();
       if (count === 0) {

@@ -26,8 +26,10 @@ export class VirtualCdpRelayServer {
     // sessionId <-> tabId mapping for flattened Target sessions
     this._sessionToTab = new Map();
     this._tabToSession = new Map();
+    this._knownTargets = new Map();
     this._onCdpEvent = (ev) => this._forwardExtensionEvent(ev);
-    this._onTabsChanged = () => this._broadcastTargets();
+    this._onTabsChanged = () => { this._broadcastTargets().catch(() => {}); };
+    this._onCdpDetached = (ev) => this._handleCdpDetached(ev);
   }
 
   getEndpoint() {
@@ -47,6 +49,10 @@ export class VirtualCdpRelayServer {
     this._server.on('upgrade', (req, socket, head) => this._handleUpgrade(req, socket, head));
     this.bridge.on('cdpEvent', this._onCdpEvent);
     this.bridge.on('tabsChanged', this._onTabsChanged);
+    this.bridge.on('cdpDetached', this._onCdpDetached);
+    for (const tab of this.bridge.getTabs()) {
+      this._knownTargets.set(tab.tabId, this._targetInfoForTab(tab));
+    }
 
     await new Promise((resolve, reject) => {
       this._server.once('error', reject);
@@ -63,12 +69,14 @@ export class VirtualCdpRelayServer {
   async stop() {
     this.bridge.off('cdpEvent', this._onCdpEvent);
     this.bridge.off('tabsChanged', this._onTabsChanged);
+    this.bridge.off('cdpDetached', this._onCdpDetached);
     for (const ws of this._clients) {
       ws.close(1001, 'cdp relay stopping');
     }
     this._clients.clear();
     this._sessionToTab.clear();
     this._tabToSession.clear();
+    this._knownTargets.clear();
     if (this._server) {
       const srv = this._server;
       this._server = null;
@@ -91,10 +99,11 @@ export class VirtualCdpRelayServer {
 
   _handleHttp(req, res) {
     const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+    const pathname = urlObj.pathname.replace(/\/+$/, '') || '/';
     res.setHeader('content-type', 'application/json; charset=utf-8');
     res.setHeader('cache-control', 'no-store');
 
-    if (urlObj.pathname === '/json/version') {
+    if (pathname === '/json/version') {
       res.writeHead(200);
       res.end(
         JSON.stringify({
@@ -107,7 +116,7 @@ export class VirtualCdpRelayServer {
       return;
     }
 
-    if (urlObj.pathname === '/json/list' || urlObj.pathname === '/json') {
+    if (pathname === '/json/list' || pathname === '/json') {
       const list = this.bridge.getTabs().map((t) => ({
         id: `dsh-tab-${t.tabId}`,
         type: 'page',
@@ -163,6 +172,46 @@ export class VirtualCdpRelayServer {
           });
           return;
         }
+        if (method === 'Browser.getWindowForTarget') {
+          reply({
+            windowId: 1,
+            bounds: { left: 0, top: 0, width: 1280, height: 800, windowState: 'normal' },
+          });
+          return;
+        }
+        if (method === 'Target.getBrowserContexts') {
+          reply({ browserContextIds: [] });
+          return;
+        }
+        if (method === 'Target.createBrowserContext') {
+          reply({ browserContextId: 'dsh-managed-context' });
+          return;
+        }
+        if (method === 'Target.disposeBrowserContext') {
+          reply({});
+          return;
+        }
+        if (method === 'Target.getTargetInfo') {
+          if (params.targetId) {
+            const tabId = this._parseTargetTabId(params.targetId);
+            const tab = this.bridge.getTabs().find((t) => t.tabId === tabId);
+            if (tab) {
+              reply({ targetInfo: this._targetInfoForTab(tab) });
+              return;
+            }
+          }
+          reply({
+            targetInfo: {
+              targetId: 'browser',
+              type: 'browser',
+              title: '',
+              url: '',
+              attached: true,
+              canAccessOpener: false,
+            },
+          });
+          return;
+        }
         if (method === 'Target.getTargets') {
           reply({ targetInfos: this.bridge.getTabs().map((t) => this._targetInfoForTab(t)) });
           return;
@@ -177,6 +226,7 @@ export class VirtualCdpRelayServer {
           return;
         }
         if (method === 'Target.setAutoAttach') {
+          ws._autoAttach = Boolean(params.autoAttach);
           reply({});
           if (params.autoAttach) {
             for (const tab of this.bridge.getTabs()) {
@@ -218,13 +268,31 @@ export class VirtualCdpRelayServer {
           return;
         }
         if (method === 'Target.createTarget') {
-          const created = await this.bridge.request('tab/create', { url: params.url || 'https://example.com', active: true });
-          reply({ targetId: `dsh-tab-${created.tabId}` });
+          const rawUrl = typeof params.url === 'string' ? params.url.trim() : '';
+          const safeUrl = !rawUrl || rawUrl === 'about:blank' ? 'https://example.com' : rawUrl;
+          const created = await this.bridge.request('tab/create', { url: safeUrl, active: true });
+          const targetId = `dsh-tab-${created.tabId}`;
+          const targetInfo = this._targetInfoForTab(created);
+          this._knownTargets.set(created.tabId, targetInfo);
+          for (const client of this._clients) {
+            client.sendText(JSON.stringify({ method: 'Target.targetCreated', params: { targetInfo } }));
+            if (client._autoAttach) {
+              const sid = await this._ensureAttachedSession(created.tabId);
+              client.sendText(
+                JSON.stringify({
+                  method: 'Target.attachedToTarget',
+                  params: { sessionId: sid, targetInfo: this._targetInfoForTab(created), waitingForDebugger: false },
+                }),
+              );
+            }
+          }
+          reply({ targetId });
           return;
         }
         if (method === 'Target.closeTarget') {
           const tabId = this._parseTargetTabId(params.targetId);
           await this.bridge.request('tab/close', { tabId });
+          this._emitTargetRemoved(tabId);
           reply({ success: true });
           return;
         }
@@ -234,6 +302,12 @@ export class VirtualCdpRelayServer {
           reply({});
           return;
         }
+      }
+
+      // Session-scoped CDP commands handled locally by the virtual browser relay.
+      if (method === 'Target.setAutoAttach' || method === 'Target.setDiscoverTargets') {
+        reply({});
+        return;
       }
 
       // Session-scoped CDP command -> enforce guardrails + forward to extension.
@@ -282,6 +356,14 @@ export class VirtualCdpRelayServer {
         }
       }
 
+      // Because the extension enables Runtime during initial debugger attach (before Playwright
+      // maps its CDP session), Chrome will not re-emit Runtime.executionContextCreated on a second
+      // Runtime.enable unless Runtime is toggled off first. Resetting Runtime ensures Playwright
+      // always receives all existing execution contexts and never hangs waiting for them.
+      if (method === 'Runtime.enable') {
+        await this.bridge.request('cdp/send', { tabId, method: 'Runtime.disable', params: {} }).catch(() => {});
+      }
+
       const result = await this.bridge.request('cdp/send', { tabId, method, params });
       reply(result ?? {});
     } catch (err) {
@@ -315,14 +397,85 @@ export class VirtualCdpRelayServer {
     }
   }
 
-  _broadcastTargets() {
-    for (const tab of this.bridge.getTabs()) {
+  _handleCdpDetached(ev) {
+    const tabId = ev?.tabId;
+    if (typeof tabId !== 'number') return;
+    const sid = this._tabToSession.get(tabId);
+    if (!sid) return;
+    this._tabToSession.delete(tabId);
+    this._sessionToTab.delete(sid);
+    const frame = JSON.stringify({
+      method: 'Target.detachedFromTarget',
+      params: { sessionId: sid, targetId: `dsh-tab-${tabId}` },
+    });
+    for (const ws of this._clients) {
+      ws.sendText(frame);
+    }
+  }
+
+  _emitTargetRemoved(tabId) {
+    const sid = this._tabToSession.get(tabId);
+    if (sid) {
+      this._tabToSession.delete(tabId);
+      this._sessionToTab.delete(sid);
+      const detachFrame = JSON.stringify({
+        method: 'Target.detachedFromTarget',
+        params: { sessionId: sid, targetId: `dsh-tab-${tabId}` },
+      });
+      for (const ws of this._clients) {
+        ws.sendText(detachFrame);
+      }
+    }
+    if (this._knownTargets.delete(tabId)) {
+      const destroyFrame = JSON.stringify({
+        method: 'Target.targetDestroyed',
+        params: { targetId: `dsh-tab-${tabId}` },
+      });
+      for (const ws of this._clients) {
+        ws.sendText(destroyFrame);
+      }
+    }
+  }
+
+  async _broadcastTargets() {
+    const currentTabs = this.bridge.getTabs();
+    const currentIds = new Set(currentTabs.map((t) => t.tabId));
+
+    // Notify clients about any closed or unauthorized tabs so Playwright drops stale pages immediately.
+    const goneIds = new Set();
+    for (const tabId of this._knownTargets.keys()) {
+      if (!currentIds.has(tabId)) goneIds.add(tabId);
+    }
+    for (const tabId of this._tabToSession.keys()) {
+      if (!currentIds.has(tabId)) goneIds.add(tabId);
+    }
+    for (const tabId of goneIds) {
+      this._emitTargetRemoved(tabId);
+    }
+
+    for (const tab of currentTabs) {
+      const isNew = !this._knownTargets.has(tab.tabId);
+      const targetInfo = this._targetInfoForTab(tab);
+      this._knownTargets.set(tab.tabId, targetInfo);
       const frame = JSON.stringify({
-        method: 'Target.targetInfoChanged',
-        params: { targetInfo: this._targetInfoForTab(tab) },
+        method: isNew ? 'Target.targetCreated' : 'Target.targetInfoChanged',
+        params: { targetInfo },
       });
       for (const ws of this._clients) {
         ws.sendText(frame);
+        if (isNew && ws._autoAttach && !this._tabToSession.has(tab.tabId)) {
+          try {
+            const sid = await this._ensureAttachedSession(tab.tabId);
+            ws.sendText(
+              JSON.stringify({
+                method: 'Target.attachedToTarget',
+                params: { sessionId: sid, targetInfo: this._targetInfoForTab(tab), waitingForDebugger: false },
+              }),
+            );
+          } catch {
+            // Best-effort auto-attach for newly discovered tabs.
+          }
+        }
       }
     }
   }
