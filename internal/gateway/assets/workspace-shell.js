@@ -20,22 +20,44 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
 
   function resolveTenantId() {
     if (tenantFromAttr) return tenantFromAttr;
-    const m = window.location.pathname.match(/^\/u\/([^/]+)/);
+    const m = window.location.pathname.match(/^\/[us]\/([^/]+)/);
     return m ? decodeURIComponent(m[1]) : 'workspace';
   }
 
   const TENANT_ID = resolveTenantId();
   const COLLAB_TARGET = collabTargetFromAttr;
   const IS_COLLAB = Boolean(COLLAB_TARGET && COLLAB_TARGET !== TENANT_ID);
-  const WORKSPACE_KIND = workspaceFromAttr || (window.location.pathname.startsWith('/u/') ? 'dsh' : 'pi-web');
-  const AGENT_TYPE = agentFromAttr || (WORKSPACE_KIND === 'dsh' ? 'dsh' : 'pi');
+  const WORKSPACE_KIND = workspaceFromAttr || (window.location.pathname.startsWith('/s/') ? 'superagent' : (window.location.pathname.startsWith('/u/') ? 'dsh' : 'pi-web'));
+  const AGENT_TYPE = agentFromAttr || (WORKSPACE_KIND === 'superagent' ? 'superagent' : (WORKSPACE_KIND === 'dsh' ? 'dsh' : 'pi'));
   const AGENT_QUERY = 'agent=' + encodeURIComponent(AGENT_TYPE);
   const WORKSPACE_LABELS = {
     dsh: 'DSH',
     'pi-web': 'Pi Web',
     'pi-roam': 'Pi Roam',
+    superagent: 'SuperAgent',
   };
   const WORKSPACE_LABEL = WORKSPACE_LABELS[WORKSPACE_KIND] || 'DSH';
+
+  if (WORKSPACE_KIND === 'superagent' && typeof window.fetch === 'function') {
+    const pathMatch = window.location.pathname.match(/^(\/s\/[^/]+)/);
+    const superAgentMountPrefix = pathMatch ? pathMatch[1] : ('/s/' + encodeURIComponent(IS_COLLAB ? COLLAB_TARGET : TENANT_ID));
+    const origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      try {
+        if (typeof input === 'string' && input.startsWith('/orchestrator/api/')) {
+          return origFetch(superAgentMountPrefix + input, init);
+        }
+        if (typeof Request !== 'undefined' && input instanceof Request) {
+          const parsed = new URL(input.url, window.location.origin);
+          if (parsed.origin === window.location.origin && parsed.pathname.startsWith('/orchestrator/api/')) {
+            const rewritten = new Request(superAgentMountPrefix + parsed.pathname + parsed.search, input);
+            return origFetch(rewritten, init);
+          }
+        }
+      } catch (_) {}
+      return origFetch(input, init);
+    };
+  }
 
   let roamNeedsManualReauth = false;
   let mountedShellInstance = null;
@@ -346,7 +368,8 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
         this.$('edge-dot').className = 'dot ok';
         this.$('pill-ws').textContent = '协作中';
         this.$('pill-tenant').textContent = COLLAB_TARGET;
-        this.$('drawer-title').textContent = '协作中 · ' + COLLAB_TARGET + ' 的 Pi Roam';
+        const collabProduct = WORKSPACE_KIND === 'superagent' ? 'SuperAgent' : 'Pi Roam';
+        this.$('drawer-title').textContent = '协作中 · ' + COLLAB_TARGET + ' 的 ' + collabProduct;
         this.$('drawer-tenant').textContent = '我的账号 @' + TENANT_ID;
         this.$('drawer-state-badge').textContent = '协作会话';
         this.$('drawer-state-badge').className = 'badge ok';
@@ -356,8 +379,10 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
           const title = switcher.querySelector('.section-title');
           if (title) title.textContent = '返回我的工作区';
         }
-        const logsTab = this.$('tab-logs');
-        if (logsTab) logsTab.hidden = true;
+        ['tab-logs', 'tab-ports', 'tab-files'].forEach((id) => {
+          const el = this.$(id);
+          if (el) el.hidden = true;
+        });
         const overviewPanel = this.$('panel-overview');
         if (overviewPanel) {
           overviewPanel.querySelectorAll('section.section').forEach((sec) => {
@@ -372,7 +397,12 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
       }
       this.$('pill-ws').textContent = WORKSPACE_LABEL;
       this.$('pill-tenant').textContent = TENANT_ID;
-      this.$('drawer-title').textContent = WORKSPACE_KIND === 'dsh' ? 'DeepSeek Harness' : ('Pi Agent · ' + WORKSPACE_LABEL);
+      this.$('drawer-title').textContent =
+        WORKSPACE_KIND === 'dsh'
+          ? 'DeepSeek Harness'
+          : WORKSPACE_KIND === 'superagent'
+            ? 'DeepSeek Super-agent'
+            : ('Pi Agent · ' + WORKSPACE_LABEL);
       this.$('drawer-tenant').textContent = '@' + TENANT_ID;
       this.shadowRoot.querySelectorAll('.ws-chip').forEach((chip) => {
         const isCurrent = chip.getAttribute('data-ws') === WORKSPACE_KIND;
@@ -1120,7 +1150,15 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
     renderStatus(s, prevState) {
       const swSection = this.$('ws-switcher-section');
       if (swSection) {
-        swSection.hidden = !s.piEnabled;
+        const hasPi = Boolean(s.piEnabled);
+        const hasSA = Boolean(s.superAgentEnabled);
+        swSection.hidden = !(hasPi || hasSA);
+        const piWebChip = swSection.querySelector('[data-ws="pi-web"]');
+        const piRoamChip = swSection.querySelector('[data-ws="pi-roam"]');
+        const saChip = swSection.querySelector('[data-ws="superagent"]');
+        if (piWebChip) piWebChip.hidden = !hasPi;
+        if (piRoamChip) piRoamChip.hidden = !hasPi;
+        if (saChip) saChip.hidden = !hasSA;
       }
       const state = s.state || 'stopped';
       if (state === 'running') {

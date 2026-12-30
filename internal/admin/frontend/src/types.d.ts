@@ -1,6 +1,6 @@
 export type ThemePreference = 'dark' | 'light' | 'system';
 export type ViewId = 'instances' | 'users' | 'config' | 'llm' | 'overview';
-export type AgentType = 'dsh' | 'pi';
+export type AgentType = 'dsh' | 'pi' | 'superagent';
 export type InstanceState = 'stopped' | 'starting' | 'running' | 'stopping';
 export type InstanceFilter = 'all' | 'running' | 'stopped' | 'transitioning';
 export type DrawerTab = 'overview' | 'logs';
@@ -33,6 +33,12 @@ export type DynamicFieldKey =
   | 'piEnabled'
   | 'piRoamSharingEnabled'
   | 'piContainerImage'
+  | 'superAgentEnabled'
+  | 'superAgentContainerImage'
+  | 'superAgentCpuMilli'
+  | 'superAgentMemoryBytes'
+  | 'superAgentMaxKeepAlive'
+  | 'superAgentWebhookMinAwake'
   | 'defaultWorkspace'
   | 'cubeSandboxTemplateId'
   | 'llmProxyContainerHost'
@@ -101,6 +107,12 @@ export interface DynamicConfigView {
   piEnabled: boolean;
   piRoamSharingEnabled: boolean;
   piContainerImage: string;
+  superAgentEnabled: boolean;
+  superAgentContainerImage: string;
+  superAgentCpuMilli: number;
+  superAgentMemoryBytes: number;
+  superAgentMaxKeepAlive: number;
+  superAgentWebhookMinAwake: string;
   defaultWorkspace: string;
   cubeSandboxTemplateId: string;
   llmProxyContainerHost: string;
@@ -268,6 +280,10 @@ export interface AdminInstanceView {
   activity?: GuestActivity;
   probeOk?: boolean;
   quiesced?: boolean;
+  keepAlive?: boolean;
+  webhookEnabled?: boolean;
+  lastWebhookAt?: string;
+  collaboratorCount?: number;
   lastError?: string;
 }
 
@@ -285,6 +301,8 @@ export interface InstancesListResponse {
   defaultLlmTokenQuota: number;
   defaultDiskQuotaBytes: number;
   piAvailable?: boolean;
+  superAgentAvailable?: boolean;
+  keepAliveSuperAgents?: number;
 }
 
 export interface DiskUsageView {

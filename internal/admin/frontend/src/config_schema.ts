@@ -101,6 +101,16 @@ export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     desc: 'SIGTERM 后等待优雅退出的宽限时间',
     minSeconds: 1,
   },
+  {
+    key: 'superAgentWebhookMinAwake',
+    group: 'lifecycle',
+    type: 'duration',
+    label: 'SuperAgent Webhook 保活时长',
+    env: 'HARNESS_CLOUD_SUPERAGENT_WEBHOOK_MIN_AWAKE',
+    effect: 'immediate',
+    desc: 'Webhook 唤醒 SuperAgent 实例后的最短保活窗口（默认 5m）',
+    minSeconds: 10,
+  },
 
   // Group 2: Quotas
   {
@@ -188,6 +198,35 @@ export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     minBytes: 1 * MIB,
     defaultUnit: 'MiB',
   },
+  {
+    key: 'superAgentCpuMilli',
+    group: 'quotas',
+    type: 'cpu',
+    label: 'SuperAgent CPU 覆盖配额',
+    env: 'HARNESS_CLOUD_SUPERAGENT_CPU_MILLI',
+    effect: 'nextboot',
+    desc: 'SuperAgent 容器专用 CPU 核数（0 表示继承默认 CPU 配额；适合并发 worktree 编译）',
+  },
+  {
+    key: 'superAgentMemoryBytes',
+    group: 'quotas',
+    type: 'bytes',
+    label: 'SuperAgent 内存上限覆盖',
+    env: 'HARNESS_CLOUD_SUPERAGENT_MEMORY_BYTES',
+    effect: 'nextboot',
+    desc: 'SuperAgent 容器专用内存上限（0 表示继承默认内存上限，非零最低 64 MiB）',
+    minBytes: 0,
+    defaultUnit: 'GiB',
+  },
+  {
+    key: 'superAgentMaxKeepAlive',
+    group: 'quotas',
+    type: 'count',
+    label: 'SuperAgent 常驻实例上限',
+    env: 'HARNESS_CLOUD_SUPERAGENT_MAX_KEEP_ALIVE',
+    effect: 'immediate',
+    desc: '全节点允许开启 Keep-Alive 免休眠的 SuperAgent 实例总数上限（0 表示不限制）',
+  },
 
   // Group 3: Network & Runtime
   {
@@ -270,6 +309,25 @@ export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
     placeholder: 'localhost/harness-cloud-pi:latest',
   },
   {
+    key: 'superAgentEnabled',
+    group: 'network',
+    type: 'bool',
+    label: '启用 SuperAgent 工作区',
+    env: 'HARNESS_CLOUD_SUPERAGENT_ENABLED',
+    effect: 'immediate',
+    desc: '在 Podman/Docker 或 Local 驱动下开放 DeepSeek Super-agent（/s/<tenant>/）与 Webhook 唤醒能力',
+  },
+  {
+    key: 'superAgentContainerImage',
+    group: 'network',
+    type: 'text_required',
+    label: 'SuperAgent 容器镜像',
+    env: 'HARNESS_CLOUD_SUPERAGENT_IMAGE',
+    effect: 'nextboot',
+    desc: 'Podman 驱动拉起 dsh --profile superagent 使用的衍生 OCI 镜像（含 gh 与 dsh-superagent 插件）',
+    placeholder: 'localhost/harness-cloud-superagent:latest',
+  },
+  {
     key: 'cubeSandboxTemplateId',
     group: 'network',
     type: 'text_optional',
@@ -322,6 +380,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldDef[] = [
       { value: 'dsh', label: 'DeepSeek Harness (dsh)' },
       { value: 'pi-web', label: 'Pi Agent · Pi Web (pi-web)' },
       { value: 'pi-roam', label: 'Pi Agent · Pi Roam (pi-roam)' },
+      { value: 'superagent', label: 'DeepSeek Super-agent (superagent)' },
     ],
   },
   {
@@ -455,12 +514,17 @@ export function validateFieldValue(field: ConfigFieldDef, val: unknown): string 
     }
   } else if (field.type === 'cpu') {
     const n = Number(val);
-    if (!Number.isInteger(n) || n < 100 || n > 256000) {
-      return 'CPU 配额需在 0.1 – 256 vCPU 之间';
+    const allowZero = field.key === 'superAgentCpuMilli';
+    if (!Number.isInteger(n) || (allowZero && n === 0 ? false : n < 100 || n > 256000)) {
+      return allowZero ? 'CPU 覆盖值需为 0（继承默认）或 0.1 – 256 vCPU' : 'CPU 配额需在 0.1 – 256 vCPU 之间';
     }
   } else if (field.type === 'bytes') {
     const b = Number(val);
-    if (!Number.isFinite(b) || b < (field.minBytes ?? 0)) {
+    if (field.key === 'superAgentMemoryBytes') {
+      if (!Number.isFinite(b) || (b !== 0 && b < 64 * MIB)) {
+        return '需为 0（继承默认）或不小于 64 MiB';
+      }
+    } else if (!Number.isFinite(b) || b < (field.minBytes ?? 0)) {
       return `最小允许值为 ${formatBytesHuman(field.minBytes ?? 0)}`;
     }
   } else if (field.type === 'percent') {
@@ -628,9 +692,16 @@ export function isDriverIgnoredField(key: DynamicFieldKey, driver: string): bool
     ((key === 'containerImage' ||
       key === 'piContainerImage' ||
       key === 'piEnabled' ||
-      key === 'piRoamSharingEnabled') &&
+      key === 'piRoamSharingEnabled' ||
+      key === 'superAgentContainerImage') &&
       driver !== 'podman') ||
+    (key === 'superAgentEnabled' && driver !== 'podman' && driver !== 'local') ||
     (key === 'cubeSandboxTemplateId' && driver !== 'cubesandbox') ||
-    ((key === 'defaultCpuMilli' || key === 'defaultMemoryBytes' || key === 'outboundHttpProxy') && driver === 'local')
+    ((key === 'defaultCpuMilli' ||
+      key === 'defaultMemoryBytes' ||
+      key === 'superAgentCpuMilli' ||
+      key === 'superAgentMemoryBytes' ||
+      key === 'outboundHttpProxy') &&
+      driver === 'local')
   );
 }

@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check vet test-go test-race test-js build-admin-ui check-admin-assets check-shell build check
+.PHONY: fmt fmt-check vet test-go test-race test-js build-admin-ui check-admin-assets check-shell build check build-superagent-bundle test-superagent-bundle
 
 GO ?= go
 NODE ?= node
@@ -31,6 +31,7 @@ build-admin-ui:
 
 test-js: build-admin-ui test-browser-bridge
 	$(NODE) --test pi-guest-shim/tests/*.test.mjs
+	$(NODE) --test guest-plugin/tests/*.test.mjs
 	$(NODE) --test internal/webassets/tests/cloud-common.test.mjs
 	$(NODE) --test internal/admin/frontend/tests/*.test.mjs
 
@@ -46,6 +47,12 @@ check-admin-assets: build-admin-ui
 
 check-shell:
 	bash -n images/entrypoint.sh images/pi-entrypoint.sh images/cloud-entrypoint.sh deploy/cubesandbox-host-firewall.sh
+
+build-superagent-bundle:
+	pnpm --dir superagent-bundle build
+
+test-superagent-bundle:
+	pnpm --dir superagent-bundle check
 
 build:
 	mkdir -p $(dir $(BIN))

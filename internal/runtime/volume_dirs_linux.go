@@ -166,6 +166,49 @@ func ensurePiTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirC
 	return homeDir, nil
 }
 
+// ensureSuperAgentTenantVolumeTree creates and optionally chowns tenantDir/superagent-home/.dsh/superagent-state
+// and the shared tenantDir/workspaces/default hierarchy using kernel-pinned directory FDs (O_DIRECTORY|O_NOFOLLOW).
+func ensureSuperAgentTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirChownFunc) (string, error) {
+	if err := os.MkdirAll(tenantDir, 0o700); err != nil {
+		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
+	}
+	tenantFD, err := openNoEINTR(tenantDir, dirOpenFlags, 0)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
+	}
+	defer syscall.Close(tenantFD)
+
+	homeDir := filepath.Join(tenantDir, "superagent-home")
+	homeFD, homeReal, err := ensureVolumeSubdirFD(tenantFD, tenantDir, "superagent-home", chownDir)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure superagent tenant dir %s: %w", driverLabel, homeDir, err)
+	}
+	if !homeReal {
+		return "", fmt.Errorf("%s: superagent tenant home dir %s is not a real directory", driverLabel, homeDir)
+	}
+	defer syscall.Close(homeFD)
+
+	dshPath := filepath.Join(homeDir, ".dsh")
+	dshFD, dshReal, err := ensureVolumeSubdirFD(homeFD, homeDir, ".dsh", chownDir)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure superagent tenant dir %s: %w", driverLabel, dshPath, err)
+	}
+	if dshReal {
+		defer syscall.Close(dshFD)
+		stateFD, stateReal, stateErr := ensureVolumeSubdirFD(dshFD, dshPath, "superagent-state", chownDir)
+		if stateErr != nil {
+			return "", fmt.Errorf("%s: ensure superagent state dir %s: %w", driverLabel, filepath.Join(dshPath, "superagent-state"), stateErr)
+		}
+		if stateReal {
+			_ = syscall.Close(stateFD)
+		}
+	}
+	if _, err := ensureSharedWorkspaceUnderFD(driverLabel, tenantFD, tenantDir, chownDir); err != nil {
+		return "", err
+	}
+	return homeDir, nil
+}
+
 // ensureSharedWorkspaceTree creates and optionally chowns tenantDir/workspaces/default shared by DSH and Pi.
 func ensureSharedWorkspaceTree(driverLabel, tenantDir string, chownDir volumeDirChownFunc) (string, error) {
 	if err := os.MkdirAll(tenantDir, 0o700); err != nil {

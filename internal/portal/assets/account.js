@@ -8,6 +8,8 @@
 
   let mustChange = false;
   let piEnabled = false;
+  let superAgentEnabled = false;
+  let superAgentLoaded = false;
   let currentAgent = 'dsh';
   let agentGen = 0;
   let statusAbort = null;
@@ -69,7 +71,7 @@
 
   function syncMustChangeUI() {
     byId('force-change-banner').hidden = !mustChange;
-    ['btn-open-workspace', 'btn-open-pi-web', 'btn-open-pi-roam'].forEach((id) => {
+    ['btn-open-workspace', 'btn-open-pi-web', 'btn-open-pi-roam', 'btn-open-superagent'].forEach((id) => {
       const btn = byId(id);
       if (!btn) return;
       if (mustChange) {
@@ -86,25 +88,50 @@
     });
   }
 
-  function syncPiUI(enabled) {
-    piEnabled = Boolean(enabled);
+  function syncAgentAvailabilityUI(piOn, saOn) {
+    if (typeof piOn === 'boolean') piEnabled = piOn;
+    if (typeof saOn === 'boolean') superAgentEnabled = saOn;
     const piWeb = byId('btn-open-pi-web');
     const piRoam = byId('btn-open-pi-roam');
+    const saBtn = byId('btn-open-superagent');
     const tabs = byId('agent-tabs');
     const wsField = byId('default-workspace-field');
     const shareField = byId('pi-roam-sharing-field');
+    const saCard = byId('superagent-card');
     if (piWeb) piWeb.hidden = !piEnabled;
     if (piRoam) piRoam.hidden = !piEnabled;
-    if (tabs) tabs.hidden = !piEnabled;
-    if (wsField) wsField.hidden = !piEnabled;
+    if (saBtn) saBtn.hidden = !superAgentEnabled;
+    if (tabs) {
+      tabs.hidden = !(piEnabled || superAgentEnabled);
+      const piTab = tabs.querySelector('[data-agent="pi"]');
+      const saTab = tabs.querySelector('[data-agent="superagent"]');
+      if (piTab) piTab.hidden = !piEnabled;
+      if (saTab) saTab.hidden = !superAgentEnabled;
+    }
+    if (wsField) wsField.hidden = !(piEnabled || superAgentEnabled);
+    const optPiWeb = byId('opt-ws-pi-web');
+    const optPiRoam = byId('opt-ws-pi-roam');
+    const optSA = byId('opt-ws-superagent');
+    if (optPiWeb) optPiWeb.hidden = !piEnabled;
+    if (optPiRoam) optPiRoam.hidden = !piEnabled;
+    if (optSA) optSA.hidden = !superAgentEnabled;
     if (shareField) shareField.hidden = !piEnabled;
-    if (!piEnabled && currentAgent !== 'dsh') {
+    if (saCard) saCard.hidden = !superAgentEnabled;
+    if (superAgentEnabled && !superAgentLoaded) {
+      superAgentLoaded = true;
+      loadSuperAgentPanel();
+    }
+    if ((!piEnabled && currentAgent === 'pi') || (!superAgentEnabled && currentAgent === 'superagent')) {
       setActiveAgent('dsh', false);
     }
   }
 
+  function syncPiUI(enabled) {
+    syncAgentAvailabilityUI(Boolean(enabled), undefined);
+  }
+
   function setActiveAgent(agent, reload) {
-    const next = agent === 'pi' && piEnabled ? 'pi' : 'dsh';
+    const next = (agent === 'pi' && piEnabled) ? 'pi' : (agent === 'superagent' && superAgentEnabled) ? 'superagent' : 'dsh';
     const changed = next !== currentAgent;
     currentAgent = next;
     if (changed) {
@@ -136,6 +163,10 @@
       if (heading) heading.textContent = 'Pi Agent (~/.pi) 数据备份与迁移';
       if (sub) sub.textContent = '导出或恢复 Pi Agent 的 ~/.pi 配置、技能与会话历史；操作前会自动静默停止运行中的 Pi 实例。';
       if (dirCode) dirCode.textContent = '~/.pi';
+    } else if (next === 'superagent') {
+      if (heading) heading.textContent = 'SuperAgent (~/.dsh + stateDir) 数据备份与迁移';
+      if (sub) sub.textContent = '导出或恢复 SuperAgent 状态（Tickets、游标与规则）。安全提示：归档可能包含本地 gh 认证态与飞书配置，请妥善加密保管。';
+      if (dirCode) dirCode.textContent = '~/.dsh (superagent)';
     } else {
       if (heading) heading.textContent = '$DSH_HOME 数据备份与迁移';
       if (sub) sub.textContent = '与 DeepSeek Harness 桌面端 ~/.dsh 100% 兼容。导出或恢复时会自动静默停止运行中的实例以确保数据一致性。';
@@ -145,6 +176,148 @@
       loadStatus();
       loadDiskUsage();
     }
+  }
+
+  function renderSharedSuperAgents(list) {
+    const card = byId('shared-superagents-card');
+    const mount = byId('shared-sa-list');
+    if (!card || !mount) return;
+    if (!Array.isArray(list) || list.length === 0) {
+      card.hidden = true;
+      mount.innerHTML = '';
+      return;
+    }
+    card.hidden = false;
+    mount.innerHTML = '';
+    list.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'session-item';
+      const left = document.createElement('div');
+      const strong = document.createElement('strong');
+      strong.textContent = item.tenantId + (item.ownerDisplayName ? ' (' + item.ownerDisplayName + ')' : '');
+      const meta = document.createElement('div');
+      meta.className = 'muted-text';
+      meta.textContent = '角色：' + item.role + ' · 状态：' + Common.stateLabel(item.state, 'stopped') + (item.keepAlive ? ' · 常驻' : '');
+      left.appendChild(strong);
+      left.appendChild(meta);
+      const link = document.createElement('a');
+      link.className = 'btn btn-primary btn-sm';
+      link.href = item.path || ('/s/' + encodeURIComponent(item.tenantId) + '/');
+      link.textContent = '打开面板';
+      row.appendChild(left);
+      row.appendChild(link);
+      mount.appendChild(row);
+    });
+  }
+
+  async function loadSuperAgentPanel() {
+    try {
+      const [sRes, cRes] = await Promise.all([
+        fetch('/cloud-api/v1/me/superagent/settings', { credentials: 'same-origin' }),
+        fetch('/cloud-api/v1/me/superagent/collaborators', { credentials: 'same-origin' }),
+      ]);
+      if (sRes.ok) {
+        const sd = await sRes.json();
+        const st = sd.settings || {};
+        const ka = byId('sa-keep-alive');
+        const wh = byId('sa-webhook-enabled');
+        if (ka) ka.checked = Boolean(st.keepAlive);
+        if (wh) wh.checked = Boolean(st.webhookEnabled);
+        if (byId('sa-gh-url')) byId('sa-gh-url').textContent = st.githubWebhookUrl || '—';
+        if (byId('sa-gl-url')) byId('sa-gl-url').textContent = st.gitlabWebhookUrl || '—';
+        if (byId('sa-fs-url')) byId('sa-fs-url').textContent = st.feishuWebhookUrl || '—';
+        if (byId('sa-last-wh')) {
+          byId('sa-last-wh').textContent = st.lastWebhookAt
+            ? `${Common.formatTime(st.lastWebhookAt)} (${st.lastWebhookSource || ''}/${st.lastWebhookEvent || ''})`
+            : '无';
+        }
+      }
+      if (cRes.ok) {
+        const cd = await cRes.json();
+        renderSuperAgentCollaborators(cd.collaborators || []);
+      }
+    } catch (_) {}
+  }
+
+  function renderSuperAgentCollaborators(list) {
+    const mount = byId('sa-collab-list');
+    if (!mount) return;
+    mount.innerHTML = '';
+    if (!Array.isArray(list) || list.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'muted-text';
+      p.textContent = '尚未添加任何协作者。';
+      mount.appendChild(p);
+      return;
+    }
+    list.forEach((c) => {
+      const row = document.createElement('div');
+      row.className = 'session-item';
+      const left = document.createElement('div');
+      const strong = document.createElement('strong');
+      strong.textContent = c.username + (c.displayName ? ' (' + c.displayName + ')' : '');
+      const meta = document.createElement('div');
+      meta.className = 'muted-text';
+      meta.textContent = '角色：' + c.role + (c.addedBy ? ' · 添加人：' + c.addedBy : '');
+      left.appendChild(strong);
+      left.appendChild(meta);
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'btn btn-danger btn-sm';
+      rmBtn.textContent = '移除';
+      rmBtn.addEventListener('click', async () => {
+        const res = await fetch('/cloud-api/v1/me/superagent/collaborators/' + encodeURIComponent(c.username), {
+          method: 'DELETE',
+          credentials: 'same-origin',
+        });
+        if (res.ok) {
+          showToast('ok', '已移除协作者 ' + c.username + ' 并吊销其活跃连接');
+          loadSuperAgentPanel();
+        } else {
+          const err = await Common.parseApiError(res, '移除失败');
+          showToast('err', err.error || '移除失败');
+        }
+      });
+      row.appendChild(left);
+      row.appendChild(rmBtn);
+      mount.appendChild(row);
+    });
+  }
+
+  async function saveSuperAgentSettings(extra) {
+    const ka = byId('sa-keep-alive');
+    const wh = byId('sa-webhook-enabled');
+    const payload = Object.assign({
+      keepAlive: ka ? ka.checked : false,
+      webhookEnabled: wh ? wh.checked : false,
+      startIfKeepAlive: Boolean(ka && ka.checked),
+    }, extra || {});
+    const res = await fetch('/cloud-api/v1/me/superagent/settings', {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await Common.parseApiError(res, '保存 SuperAgent 设置失败');
+      showMsg(byId('sa-msg'), 'err', err.error || '保存失败');
+      return;
+    }
+    const data = await res.json();
+    const st = data.settings || {};
+    showMsg(byId('sa-msg'), 'ok', 'SuperAgent 设置已保存');
+    const genBox = byId('sa-gen-secret-box');
+    if (genBox) {
+      const lines = [];
+      if (st.generatedGitHubWebhookSecret) lines.push('新 GitHub Webhook Secret（仅展示一次）：' + st.generatedGitHubWebhookSecret);
+      if (st.generatedGitLabWebhookSecret) lines.push('新 GitLab Webhook Token（仅展示一次）：' + st.generatedGitLabWebhookSecret);
+      if (st.generatedFeishuVerificationToken) lines.push('新飞书 Verification Token（仅展示一次）：' + st.generatedFeishuVerificationToken);
+      if (lines.length > 0) {
+        genBox.textContent = lines.join('\n');
+        genBox.hidden = false;
+      }
+    }
+    loadSuperAgentPanel();
   }
 
   // ---------- Data Loaders ----------
@@ -164,9 +337,10 @@
       const p = data.profile || {};
       byId('display-name').value = p.displayName || '';
       byId('email').value = p.email || '';
-      if (typeof p.piEnabled === 'boolean') {
-        syncPiUI(p.piEnabled);
+      if (typeof p.piEnabled === 'boolean' || typeof p.superAgentEnabled === 'boolean') {
+        syncAgentAvailabilityUI(p.piEnabled, p.superAgentEnabled);
       }
+      renderSharedSuperAgents(p.sharedSuperAgents || []);
       const wsSel = byId('default-workspace');
       if (wsSel && p.defaultWorkspace) {
         wsSel.value = p.defaultWorkspace;
@@ -226,8 +400,8 @@
       const s = await res.json();
       if (gen !== agentGen) return;
       statusData = s;
-      if (typeof s.piEnabled === 'boolean') {
-        syncPiUI(s.piEnabled);
+      if (typeof s.piEnabled === 'boolean' || typeof s.superAgentEnabled === 'boolean') {
+        syncAgentAvailabilityUI(s.piEnabled, s.superAgentEnabled);
       }
 
       const badge = byId('ws-state');
@@ -808,6 +982,45 @@
     });
   }
 
+  if (byId('btn-sa-save')) {
+    byId('btn-sa-save').addEventListener('click', () => { saveSuperAgentSettings(); });
+  }
+  if (byId('btn-sa-gen-gh')) {
+    byId('btn-sa-gen-gh').addEventListener('click', () => { saveSuperAgentSettings({ githubWebhookSecretAction: 'generate' }); });
+  }
+  if (byId('btn-sa-gen-gl')) {
+    byId('btn-sa-gen-gl').addEventListener('click', () => { saveSuperAgentSettings({ gitlabWebhookSecretAction: 'generate' }); });
+  }
+  if (byId('btn-sa-gen-fs')) {
+    byId('btn-sa-gen-fs').addEventListener('click', () => { saveSuperAgentSettings({ feishuVerificationTokenAction: 'generate' }); });
+  }
+  if (byId('btn-sa-add-collab')) {
+    byId('btn-sa-add-collab').addEventListener('click', async () => {
+      const userEl = byId('sa-collab-username');
+      const roleEl = byId('sa-collab-role');
+      const username = userEl ? userEl.value.trim() : '';
+      const role = roleEl ? roleEl.value : 'write';
+      if (!username) {
+        showMsg(byId('sa-msg'), 'warn', '请输入要添加的平台用户名');
+        return;
+      }
+      const res = await fetch('/cloud-api/v1/me/superagent/collaborators', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, role }),
+      });
+      if (!res.ok) {
+        const err = await Common.parseApiError(res, '添加协作者失败');
+        showMsg(byId('sa-msg'), 'err', err.error || '添加协作者失败');
+        return;
+      }
+      if (userEl) userEl.value = '';
+      showMsg(byId('sa-msg'), 'ok', '已更新协作者 ' + username + '（' + role + '）');
+      loadSuperAgentPanel();
+    });
+  }
+
   Common.bindThemeSwitcher();
   setInterval(renderLiveTimers, 1000);
   document.addEventListener('visibilitychange', () => {
@@ -815,6 +1028,9 @@
   });
   if (new URLSearchParams(window.location.search).get('piUnavailable') === '1') {
     showToast('warn', '当前节点未启用或不支持 Pi Agent 工作区，请使用 DeepSeek Harness 或联系管理员。');
+  }
+  if (new URLSearchParams(window.location.search).get('superAgentUnavailable') === '1') {
+    showToast('warn', '当前节点未启用或不支持 SuperAgent 工作区，请联系管理员开启 --enable-superagent。');
   }
   Promise.all([loadProfile(), loadStatus(), loadDiskUsage(), loadSessions()]);
 })();

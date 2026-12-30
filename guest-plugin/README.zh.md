@@ -60,5 +60,5 @@ kind: "package-reference"
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **单次启动共享一个 owner Peer**——同一租户容器内经网关鉴权的所有请求共享一个 owner Peer；多用户隔离由容器外部的 `dsh-cloud` 网关与容器/MicroVM 边界保证，而非在单个 DSH Host 进程内做多租户隔离。
+- **多 Principal 协作者隔离（基于 `@deepseek-ai/dsh-api-remote-access`）**——网关验证完用户权限后，剥离客户端伪造的 `x-dsh-cloud-*` 请求头并权威注入 `x-dsh-cloud-actor` 与 `x-dsh-cloud-role`（`owner` | `collaborator-view` | `collaborator-write`）。Owner 继续使用 `owner` Peer；协作者获得独立非 owner `PeerScope`，由默认拒绝策略严格屏蔽 `terminal/*`、`workspaceFiles/*`、`pluginManager/*`、`settings/*`、`credentials/*`、`account/*` 与 `job/kill`，并按档位开放只读或 Super-agent 协作方法。移除或降级协作者时，编排器调用 `POST /_dsh_cloud/peers/revoke` 立即销毁其活跃 Peer 并触发 `remoteAccess.invalidate()`。
 - **一次性密钥文件删除后无法原地无感重载**——当 `unlinkSecretFile` 为 `true` 时，若在同一进程内重载本插件，需由编排器先重新写入新的密钥文件。

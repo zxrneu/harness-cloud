@@ -21,6 +21,7 @@ const (
 	ErrCodeDiskQuotaExceeded      = "DISK_QUOTA_EXCEEDED"
 	ErrCodeRateLimited            = "RATE_LIMITED"
 	ErrCodePiUnavailable          = "PI_UNAVAILABLE"
+	ErrCodeSuperAgentUnavailable  = "SUPERAGENT_UNAVAILABLE"
 	ErrCodeServiceUnavailable     = "SERVICE_UNAVAILABLE"
 	ErrCodeMethodNotAllowed       = "METHOD_NOT_ALLOWED"
 	ErrCodeInternalError          = "INTERNAL_ERROR"

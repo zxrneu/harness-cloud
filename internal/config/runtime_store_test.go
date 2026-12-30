@@ -644,8 +644,8 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 			key: "defaultWorkspace", validJSON: `" pi-web "`, altValidJSON: `"pi-roam"`,
 			badTypeJSONs: strBadTypes, wantTypeErr: "defaultWorkspace must be a string",
 			invalidCases: []invalidCase{
-				{raw: `""`, wantErr: "defaultWorkspace must be one of dsh, pi-web, or pi-roam"},
-				{raw: `"invalid"`, wantErr: "defaultWorkspace must be one of dsh, pi-web, or pi-roam"},
+				{raw: `""`, wantErr: "defaultWorkspace must be one of dsh, pi-web, pi-roam, or superagent"},
+				{raw: `"invalid"`, wantErr: "defaultWorkspace must be one of dsh, pi-web, pi-roam, or superagent"},
 			},
 			verifyMerged: func(t *testing.T, m Config) {
 				if m.DefaultWorkspace != "pi-web" {
@@ -746,18 +746,109 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 				}
 			},
 		},
+		{
+			key:          "superAgentEnabled",
+			validJSON:    `true`,
+			altValidJSON: `false`,
+			badTypeJSONs: []string{`"true"`, `1`},
+			wantTypeErr:  "superAgentEnabled must be a boolean",
+			verifyMerged: func(t *testing.T, m Config) {
+				if !m.SuperAgentEnabled {
+					t.Fatalf("SuperAgentEnabled = false, want true")
+				}
+			},
+		},
+		{
+			key:          "superAgentContainerImage",
+			validJSON:    `"localhost/harness-cloud-superagent:v2"`,
+			altValidJSON: `"localhost/harness-cloud-superagent:v3"`,
+			badTypeJSONs: []string{`123`, `true`},
+			wantTypeErr:  "superAgentContainerImage must be a string",
+			invalidCases: []invalidCase{
+				{raw: `""`, wantErr: "superAgentContainerImage must be a non-empty OCI image reference without leading '-' or whitespace"},
+				{raw: `"-bad"`, wantErr: "superAgentContainerImage must be a non-empty OCI image reference without leading '-' or whitespace"},
+			},
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.SuperAgentContainerImage != "localhost/harness-cloud-superagent:v2" {
+					t.Fatalf("SuperAgentContainerImage = %q", m.SuperAgentContainerImage)
+				}
+			},
+		},
+		{
+			key:          "superAgentCpuMilli",
+			validJSON:    `4000`,
+			altValidJSON: `0`,
+			badTypeJSONs: []string{`"4000"`, `true`},
+			wantTypeErr:  "superAgentCpuMilli must be an integer",
+			invalidCases: []invalidCase{
+				{raw: `50`, wantErr: "superAgentCpuMilli must be 0 (inherit) or between 100 and 256000 (0.1–256 vCPU)"},
+				{raw: `500000`, wantErr: "superAgentCpuMilli must be 0 (inherit) or between 100 and 256000 (0.1–256 vCPU)"},
+			},
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.SuperAgentCPUMilli != 4000 {
+					t.Fatalf("SuperAgentCPUMilli = %d, want 4000", m.SuperAgentCPUMilli)
+				}
+			},
+		},
+		{
+			key:          "superAgentMemoryBytes",
+			validJSON:    `4294967296`,
+			altValidJSON: `0`,
+			badTypeJSONs: []string{`"4GiB"`, `true`},
+			wantTypeErr:  "superAgentMemoryBytes must be an integer",
+			invalidCases: []invalidCase{
+				{raw: `1024`, wantErr: "superAgentMemoryBytes must be 0 (inherit) or at least 64 MiB"},
+			},
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.SuperAgentMemoryBytes != 4294967296 {
+					t.Fatalf("SuperAgentMemoryBytes = %d, want 4294967296", m.SuperAgentMemoryBytes)
+				}
+			},
+		},
+		{
+			key:          "superAgentMaxKeepAlive",
+			validJSON:    `10`,
+			altValidJSON: `0`,
+			badTypeJSONs: []string{`"10"`, `true`},
+			wantTypeErr:  "superAgentMaxKeepAlive must be an integer",
+			invalidCases: []invalidCase{
+				{raw: `-1`, wantErr: "superAgentMaxKeepAlive must be between 0 (unlimited) and 10000"},
+				{raw: `20000`, wantErr: "superAgentMaxKeepAlive must be between 0 (unlimited) and 10000"},
+			},
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.SuperAgentMaxKeepAlive != 10 {
+					t.Fatalf("SuperAgentMaxKeepAlive = %d, want 10", m.SuperAgentMaxKeepAlive)
+				}
+			},
+		},
+		{
+			key:          "superAgentWebhookMinAwake",
+			validJSON:    `"8m"`,
+			altValidJSON: `"2m"`,
+			badTypeJSONs: []string{`300`, `true`},
+			wantTypeErr:  "superAgentWebhookMinAwake must be a duration string",
+			invalidCases: []invalidCase{
+				{raw: `"5s"`, wantErr: "superAgentWebhookMinAwake must be at least 10s"},
+				{raw: `"notaduration"`, wantErr: `superAgentWebhookMinAwake invalid duration "notaduration": time: invalid duration "notaduration"`},
+			},
+			verifyMerged: func(t *testing.T, m Config) {
+				if m.SuperAgentWebhookMinAwake != 8*time.Minute {
+					t.Fatalf("SuperAgentWebhookMinAwake = %v, want 8m", m.SuperAgentWebhookMinAwake)
+				}
+			},
+		},
 	}
 
 	// 1. Field-count & metadata sync guard.
-	if got := reflect.TypeOf(DynamicOverrides{}).NumField(); got != 37 {
-		t.Fatalf("DynamicOverrides field count = %d, want 37", got)
+	if got := reflect.TypeOf(DynamicOverrides{}).NumField(); got != 43 {
+		t.Fatalf("DynamicOverrides field count = %d, want 43", got)
 	}
-	if len(specs) != 37 {
-		t.Fatalf("contract spec count = %d, want 37", len(specs))
+	if len(specs) != 43 {
+		t.Fatalf("contract spec count = %d, want 43", len(specs))
 	}
 	emptyMap := (DynamicOverrides{}).OverriddenMap()
-	if len(emptyMap) != 37 {
-		t.Fatalf("OverriddenMap() length = %d, want 37", len(emptyMap))
+	if len(emptyMap) != 43 {
+		t.Fatalf("OverriddenMap() length = %d, want 43", len(emptyMap))
 	}
 	seenKeys := make(map[string]bool, len(specs))
 	for _, sp := range specs {
@@ -913,8 +1004,8 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 				t.Fatalf("set %q: %v", sp.key, err)
 			}
 		}
-		if all.Count() != 37 {
-			t.Fatalf("Count() = %d, want 37", all.Count())
+		if all.Count() != 43 {
+			t.Fatalf("Count() = %d, want 43", all.Count())
 		}
 		for k, v := range all.OverriddenMap() {
 			if !v {
@@ -950,8 +1041,8 @@ func TestDynamicOverridesAll27FieldsContract(t *testing.T) {
 			t.Fatalf("reopen NewRuntimeStore: %v", err)
 		}
 		snap := reopened.Snapshot()
-		if snap.Overrides.Count() != 37 {
-			t.Fatalf("reopened Count() = %d, want 37", snap.Overrides.Count())
+		if snap.Overrides.Count() != 43 {
+			t.Fatalf("reopened Count() = %d, want 43", snap.Overrides.Count())
 		}
 		for _, sp := range specs {
 			sp.verifyMerged(t, snap.Effective)

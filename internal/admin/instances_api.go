@@ -27,6 +27,8 @@ type instancesListResponse struct {
 	DefaultLLMTokenQuota  int64                            `json:"defaultLlmTokenQuota"`
 	DefaultDiskQuotaBytes int64                            `json:"defaultDiskQuotaBytes"`
 	PiAvailable           bool                             `json:"piAvailable"`
+	SuperAgentAvailable   bool                             `json:"superAgentAvailable"`
+	KeepAliveSuperAgents  int                              `json:"keepAliveSuperAgents"`
 }
 
 type createTenantRequest struct {
@@ -77,9 +79,13 @@ func (h *Handler) handleListInstances(w http.ResponseWriter, r *http.Request) {
 		DefaultLLMTokenQuota:  cfg.DefaultLLMTokenQuota,
 		DefaultDiskQuotaBytes: cfg.DefaultDiskQuotaBytes,
 		PiAvailable:           h.manager.PiAvailable(),
+		SuperAgentAvailable:   h.manager.SuperAgentAvailable(),
 	}
 	seenTokenTenant := make(map[string]bool, len(items))
 	for _, it := range items {
+		if it.AgentType == store.AgentSuperAgent && it.KeepAlive {
+			resp.KeepAliveSuperAgents++
+		}
 		if !seenTokenTenant[it.TenantID] {
 			seenTokenTenant[it.TenantID] = true
 			resp.TotalTokensUsed += it.LLMTokensUsed

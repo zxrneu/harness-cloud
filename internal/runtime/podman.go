@@ -23,6 +23,7 @@ type PodmanConfig struct {
 	Binary           string
 	Image            string
 	PiImage          string
+	SuperAgentImage  string
 	NodeID           string // optional node identifier labeled on managed containers
 	DataDir          string
 	HostDataDir      string // optional host path corresponding to DataDir when dsh-cloud runs inside a container
@@ -69,10 +70,10 @@ func NewPodmanDriver(cfg PodmanConfig) *PodmanDriver {
 // Name returns "podman".
 func (d *PodmanDriver) Name() string { return "podman" }
 
-// SupportsAgent reports whether PodmanDriver supports agentType ("dsh" and "pi").
+// SupportsAgent reports whether PodmanDriver supports agentType ("dsh", "pi", and "superagent").
 func (d *PodmanDriver) SupportsAgent(agentType string) bool {
 	a := normalizeRuntimeAgent(agentType)
-	return a == "dsh" || a == "pi"
+	return a == "dsh" || a == "pi" || a == "superagent"
 }
 
 // EnsureVolume creates the tenant's persistent DSH home and shared workspace hierarchy with 0700 permissions.
@@ -80,14 +81,19 @@ func (d *PodmanDriver) EnsureVolume(ctx context.Context, tenantID string, quotaB
 	return d.EnsureAgentVolume(ctx, tenantID, "dsh", quotaBytes)
 }
 
-// EnsureAgentVolume creates the tenant's persistent home directory for agentType ("dsh" -> home, "pi" -> pi-home)
-// along with the shared tenant workspaces directory (mounted as /workspace in both DSH and Pi containers).
+// EnsureAgentVolume creates the tenant's persistent home directory for agentType
+// ("dsh" -> home, "pi" -> pi-home, "superagent" -> superagent-home)
+// along with the shared tenant workspaces directory (mounted as /workspace).
 func (d *PodmanDriver) EnsureAgentVolume(_ context.Context, tenantID string, agentType string, _ int64) (string, error) {
 	tenantDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID)
-	if normalizeRuntimeAgent(agentType) == "pi" {
+	switch normalizeRuntimeAgent(agentType) {
+	case "pi":
 		return ensurePiTenantVolumeTree("podman", tenantDir, d.volumeChownFunc())
+	case "superagent":
+		return ensureSuperAgentTenantVolumeTree("podman", tenantDir, d.volumeChownFunc())
+	default:
+		return ensureTenantVolumeTree("podman", tenantDir, d.volumeChownFunc())
 	}
-	return ensureTenantVolumeTree("podman", tenantDir, d.volumeChownFunc())
 }
 
 // ResolveWorkspaceRoot ensures the tenant's shared /workspace host directory exists and returns its
@@ -224,10 +230,14 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 
 func (d *PodmanDriver) secretsRootFor(tenantID, agentType string) string {
 	base := filepath.Join(d.cfg.DataDir, "runtime-secrets", tenantID)
-	if normalizeRuntimeAgent(agentType) == "pi" {
+	switch normalizeRuntimeAgent(agentType) {
+	case "pi":
 		return filepath.Join(base, "pi")
+	case "superagent":
+		return filepath.Join(base, "superagent")
+	default:
+		return base
 	}
-	return base
 }
 
 func (d *PodmanDriver) prepareStartMounts(spec StartSpec, agentType string) (podmanStartMounts, error) {
@@ -438,6 +448,15 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, agentTy
 			"-e", "DSH_HOME=/home/harness/.dsh",
 			"-e", "DSH_CLOUD_DEFAULT_WORKSPACE=/workspace/default",
 		)
+		if agentType == "superagent" {
+			args = append(args,
+				"--hostname", containerHostnameForTenantAgent(spec.TenantID, agentType),
+				"-e", "DSH_CLOUD_PROFILE=superagent",
+				"-e", "DSH_CLOUD_PATCH=/opt/dsh-cloud/images/superagent-guest.patch.yml",
+				"-e", "DSH_SUPERAGENT_STATE_DIR=/home/harness/.dsh/superagent-state",
+				"-e", "DSH_CLOUD_BROWSER_BRIDGE_DISABLED=1",
+			)
+		}
 		if mounts.llmPatchContainerPath != "" {
 			args = append(args,
 				"-v", fmt.Sprintf("%s:/run/dsh-cloud-llm:ro", mounts.llmMountSrc),
@@ -468,12 +487,18 @@ func (d *PodmanDriver) buildRunArgs(ctx context.Context, spec StartSpec, agentTy
 
 	image := strings.TrimSpace(spec.ContainerImage)
 	if image == "" {
-		if agentType == "pi" {
+		switch agentType {
+		case "pi":
 			image = strings.TrimSpace(d.cfg.PiImage)
 			if image == "" {
 				image = "localhost/harness-cloud-pi:latest"
 			}
-		} else {
+		case "superagent":
+			image = strings.TrimSpace(d.cfg.SuperAgentImage)
+			if image == "" {
+				image = "localhost/harness-cloud-superagent:latest"
+			}
+		default:
 			image = strings.TrimSpace(d.cfg.Image)
 		}
 	}
@@ -912,18 +937,25 @@ func containerNameForTenant(tenantID string) string {
 }
 
 func containerNameForTenantAgent(tenantID, agentType string) string {
-	if normalizeRuntimeAgent(agentType) == "pi" {
+	switch normalizeRuntimeAgent(agentType) {
+	case "pi":
 		return "dsh-cloud-" + tenantID + "-pi"
+	case "superagent":
+		return "dsh-cloud-" + tenantID + "-superagent"
+	default:
+		return containerNameForTenant(tenantID)
 	}
-	return containerNameForTenant(tenantID)
 }
 
 // containerHostnameForTenantAgent returns a readable RFC-1123 container hostname (<= 63 chars)
-// for a tenant's Pi container (e.g. "alice-pi"), avoiding random container-ID hex hostnames in Pi Roam.
+// for a tenant's Pi or Super-agent container (e.g. "alice-pi", "alice-sa").
 func containerHostnameForTenantAgent(tenantID, agentType string) string {
 	suffix := ""
-	if normalizeRuntimeAgent(agentType) == "pi" {
+	switch normalizeRuntimeAgent(agentType) {
+	case "pi":
 		suffix = "-pi"
+	case "superagent":
+		suffix = "-sa"
 	}
 	var b strings.Builder
 	for _, r := range strings.ToLower(strings.TrimSpace(tenantID)) {
@@ -940,17 +972,25 @@ func containerHostnameForTenantAgent(tenantID, agentType string) string {
 		prefix = strings.TrimRight(prefix[:maxPrefix], "-")
 	}
 	if prefix == "" {
-		if suffix == "-pi" {
+		switch suffix {
+		case "-pi":
 			return "pi-tenant"
+		case "-sa":
+			return "sa-tenant"
+		default:
+			return "tenant"
 		}
-		return "tenant"
 	}
 	return prefix + suffix
 }
 
 func normalizeRuntimeAgent(raw string) string {
-	if strings.EqualFold(strings.TrimSpace(raw), "pi") {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "pi":
 		return "pi"
+	case "superagent":
+		return "superagent"
+	default:
+		return "dsh"
 	}
-	return "dsh"
 }

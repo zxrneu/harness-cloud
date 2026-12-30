@@ -9,17 +9,19 @@ import (
 type AgentType string
 
 const (
-	AgentDSH AgentType = "dsh"
-	AgentPi  AgentType = "pi"
+	AgentDSH        AgentType = "dsh"
+	AgentPi         AgentType = "pi"
+	AgentSuperAgent AgentType = "superagent"
 )
 
 // WorkspaceKind identifies a user-facing web workspace surface.
 type WorkspaceKind string
 
 const (
-	WorkspaceDSH    WorkspaceKind = "dsh"
-	WorkspacePiWeb  WorkspaceKind = "pi-web"
-	WorkspacePiRoam WorkspaceKind = "pi-roam"
+	WorkspaceDSH        WorkspaceKind = "dsh"
+	WorkspacePiWeb      WorkspaceKind = "pi-web"
+	WorkspacePiRoam     WorkspaceKind = "pi-roam"
+	WorkspaceSuperAgent WorkspaceKind = "superagent"
 )
 
 // InstanceKey uniquely identifies one tenant's runtime instance for a specific AgentType.
@@ -36,21 +38,28 @@ func (k InstanceKey) String() string {
 // NormalizeAgentType validates and normalizes an AgentType string. Empty defaults to AgentDSH.
 func NormalizeAgentType(raw string) (AgentType, error) {
 	v := strings.ToLower(strings.TrimSpace(raw))
-	if v == "" || v == string(AgentDSH) {
+	switch v {
+	case "", string(AgentDSH):
 		return AgentDSH, nil
-	}
-	if v == string(AgentPi) {
+	case string(AgentPi):
 		return AgentPi, nil
+	case string(AgentSuperAgent):
+		return AgentSuperAgent, nil
+	default:
+		return "", fmt.Errorf("unsupported agent type %q (expected dsh, pi, or superagent)", raw)
 	}
-	return "", fmt.Errorf("unsupported agent type %q (expected dsh or pi)", raw)
 }
 
-// NormalizeAgentTypeOrDefault returns AgentPi when raw is "pi", otherwise AgentDSH.
+// NormalizeAgentTypeOrDefault returns AgentPi for "pi", AgentSuperAgent for "superagent", otherwise AgentDSH.
 func NormalizeAgentTypeOrDefault(raw string) AgentType {
-	if strings.EqualFold(strings.TrimSpace(raw), string(AgentPi)) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(AgentPi):
 		return AgentPi
+	case string(AgentSuperAgent):
+		return AgentSuperAgent
+	default:
+		return AgentDSH
 	}
-	return AgentDSH
 }
 
 // NormalizeWorkspaceKind validates and normalizes a WorkspaceKind string. Empty defaults to WorkspaceDSH.
@@ -63,8 +72,10 @@ func NormalizeWorkspaceKind(raw string) (WorkspaceKind, error) {
 		return WorkspacePiWeb, nil
 	case string(WorkspacePiRoam):
 		return WorkspacePiRoam, nil
+	case string(WorkspaceSuperAgent):
+		return WorkspaceSuperAgent, nil
 	default:
-		return "", fmt.Errorf("unsupported workspace %q (expected dsh, pi-web, or pi-roam)", raw)
+		return "", fmt.Errorf("unsupported workspace %q (expected dsh, pi-web, pi-roam, or superagent)", raw)
 	}
 }
 
@@ -82,6 +93,8 @@ func AgentForWorkspace(ws WorkspaceKind) AgentType {
 	switch NormalizeWorkspaceKindOrDefault(string(ws)) {
 	case WorkspacePiWeb, WorkspacePiRoam:
 		return AgentPi
+	case WorkspaceSuperAgent:
+		return AgentSuperAgent
 	default:
 		return AgentDSH
 	}
@@ -90,4 +103,9 @@ func AgentForWorkspace(ws WorkspaceKind) AgentType {
 // IsPiWorkspace reports whether ws runs on the Pi Agent engine.
 func IsPiWorkspace(ws WorkspaceKind) bool {
 	return AgentForWorkspace(ws) == AgentPi
+}
+
+// IsSuperAgentWorkspace reports whether ws runs on the Super-agent engine.
+func IsSuperAgentWorkspace(ws WorkspaceKind) bool {
+	return AgentForWorkspace(ws) == AgentSuperAgent
 }

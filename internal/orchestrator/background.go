@@ -34,6 +34,20 @@ func (m *Manager) ReapIdleOnce(ctx context.Context) {
 	if len(candidates) == 0 {
 		return
 	}
+	// Filter out Super-agent instances configured with keep_alive=true so always-on routers stay online.
+	filtered := candidates[:0]
+	for _, inst := range candidates {
+		if inst.AgentType == store.AgentSuperAgent && m.store != nil {
+			if saSettings, err := m.store.GetSuperAgentSettings(ctx, inst.TenantID); err == nil && saSettings.KeepAlive {
+				continue
+			}
+		}
+		filtered = append(filtered, inst)
+	}
+	candidates = filtered
+	if len(candidates) == 0 {
+		return
+	}
 	const maxReapConcurrency = 4
 	sem := make(chan struct{}, maxReapConcurrency)
 	var wg sync.WaitGroup

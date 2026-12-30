@@ -19,7 +19,9 @@
     let selectedFile = null;
 
     function activeAgent() {
-      return typeof getAgent === 'function' && getAgent() === 'pi' ? 'pi' : 'dsh';
+      const a = typeof getAgent === 'function' ? getAgent() : 'dsh';
+      if (a === 'pi' || a === 'superagent') return a;
+      return 'dsh';
     }
 
     function metaForAgent(agent) {
@@ -31,6 +33,16 @@
           importUrl: '/cloud-api/v1/me/pi-home/import',
           filename: `pi-home-${username}.tar.gz`,
           launchUrl: '/w/pi-web',
+        };
+      }
+      if (agent === 'superagent') {
+        return {
+          title: 'SuperAgent Home (~/.dsh + stateDir)',
+          dir: '.dsh',
+          exportUrl: '/cloud-api/v1/me/superagent-home/export',
+          importUrl: '/cloud-api/v1/me/superagent-home/import',
+          filename: `superagent-home-${username}.tar.gz`,
+          launchUrl: '/s/' + encodeURIComponent(username) + '/',
         };
       }
       return {

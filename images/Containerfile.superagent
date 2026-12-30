@@ -1,0 +1,83 @@
+# Derivative OCI image for harness-cloud Super-agent instances (`dsh --profile superagent`).
+# Built on top of `harness-cloud-dsh`, adding GitHub CLI (`gh`), GitLab CLI (`glab`),
+# Feishu CLI (`lark-cli`), the in-repo `superagent-bundle/` plugin bundle (multi-source:
+# GitHub / GitLab / Feishu), and `images/superagent-guest.patch.yml`.
+#
+# Example build (self-contained from the harness-cloud repository root):
+#   docker build \
+#     -f images/Containerfile.superagent \
+#     --build-arg BASE_IMAGE=localhost/harness-cloud-dsh:latest \
+#     --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+#     -t localhost/harness-cloud-superagent:latest \
+#     .
+
+ARG BASE_IMAGE=localhost/harness-cloud-dsh:latest
+ARG GH_VERSION=2.70.0
+ARG GLAB_VERSION=1.53.0
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG TARGETARCH
+
+FROM ${BASE_IMAGE}
+
+ARG GH_VERSION=2.70.0
+ARG GLAB_VERSION=1.53.0
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG TARGETARCH
+
+USER 0
+
+# Install GitHub CLI (`gh`), GitLab CLI (`glab`), and Feishu CLI (`lark-cli`) for autonomous workflows.
+RUN set -eux; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "${arch}" in \
+      amd64|x86_64) bin_arch="amd64" ;; \
+      arm64|aarch64) bin_arch="arm64" ;; \
+      *) echo "unsupported arch: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${bin_arch}.tar.gz" \
+      -o /tmp/gh.tar.gz; \
+    tar -xzf /tmp/gh.tar.gz -C /tmp; \
+    install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${bin_arch}/bin/gh" /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${bin_arch}"; \
+    curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_${bin_arch}.tar.gz" \
+      -o /tmp/glab.tar.gz; \
+    tar -xzf /tmp/glab.tar.gz -C /tmp; \
+    install -m 0755 /tmp/bin/glab /usr/local/bin/glab; \
+    rm -rf /tmp/glab.tar.gz /tmp/bin; \
+    npm install -g --registry="${NPM_REGISTRY}" @larksuite/cli; \
+    npm cache clean --force; \
+    gh --version; \
+    glab --version; \
+    lark-cli --version
+
+# Overlay Super-agent Cordis patch and self-contained in-repo `superagent-bundle/`.
+COPY images/superagent-guest.patch.yml /opt/dsh-cloud/images/superagent-guest.patch.yml
+RUN mkdir -p /opt/dsh-cloud/dsh-superagent
+COPY superagent-bundle/package.json superagent-bundle/cordis.patch.yml superagent-bundle/README.md /opt/dsh-cloud/dsh-superagent/
+COPY superagent-bundle/lib /opt/dsh-cloud/dsh-superagent/lib
+COPY superagent-bundle/locale /opt/dsh-cloud/dsh-superagent/locale
+COPY superagent-bundle/prompts /opt/dsh-cloud/dsh-superagent/prompts
+COPY superagent-bundle/skills /opt/dsh-cloud/dsh-superagent/skills
+
+RUN cd /opt/dsh-cloud/dsh-superagent \
+    && npm install --omit=dev --legacy-peer-deps --registry="${NPM_REGISTRY}" --no-audit --no-fund \
+    && npm cache clean --force \
+    && chown -R 1000:1000 /opt/dsh-cloud/images/superagent-guest.patch.yml /opt/dsh-cloud/dsh-superagent \
+    && mkdir -p /home/harness/.dsh/superagent-state \
+    && chown -R 1000:1000 /home/harness/.dsh
+
+USER 1000:1000
+
+ENV DSH_CLOUD_PROFILE=superagent \
+    DSH_CLOUD_PATCH=/opt/dsh-cloud/images/superagent-guest.patch.yml \
+    DSH_SUPERAGENT_STATE_DIR=/home/harness/.dsh/superagent-state \
+    DSH_SUPERAGENT_ALLOW_NON_LOOPBACK=1 \
+    DSH_SUPERAGENT_DEFAULT_GH_CLI=/home/harness/.local/bin/gh-agent \
+    DSH_SUPERAGENT_DEFAULT_GLAB_CLI=/home/harness/.local/bin/glab-agent \
+    DSH_SUPERAGENT_DEFAULT_LARK_CLI=/home/harness/.local/bin/lark-bot \
+    DSH_SUPERAGENT_LARK_BOT_DIR=/home/harness/.lark-cli-dsh-superagent \
+    DSH_SUPERAGENT_FEISHU_CONNECTOR_DIR=/home/harness/.lark-cli \
+    DSH_CLOUD_BROWSER_BRIDGE_DISABLED=1
+
+EXPOSE 3080
+ENTRYPOINT ["/usr/local/bin/dsh-cloud-entrypoint"]

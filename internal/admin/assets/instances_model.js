@@ -2,13 +2,22 @@ import { GIB, MIB } from './format.js';
 export const POLL_INTERVAL_MS = 5000;
 export const TENANT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 export function normalizeAgentType(agent) {
-    return agent === 'pi' ? 'pi' : 'dsh';
+    if (agent === 'pi')
+        return 'pi';
+    if (agent === 'superagent')
+        return 'superagent';
+    return 'dsh';
 }
 export function instanceKey(tenantId, agent) {
     return `${tenantId}:${normalizeAgentType(agent)}`;
 }
 export function agentBadgeLabel(agent) {
-    return normalizeAgentType(agent) === 'pi' ? 'Pi' : 'DSH';
+    const norm = normalizeAgentType(agent);
+    if (norm === 'pi')
+        return 'Pi';
+    if (norm === 'superagent')
+        return 'SuperAgent';
+    return 'DSH';
 }
 export function stateLabel(st) {
     switch (st) {

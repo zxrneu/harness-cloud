@@ -75,6 +75,11 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /cloud-api/v1/admin/instances/{tenantId}/quotas", updateQuotas)
 	mux.HandleFunc("GET /cloud-api/v1/admin/instances/{tenantId}/disk-usage", h.requireAdmin(h.requireManager(h.withTenantID(h.handleInstanceDiskUsage))))
 	mux.HandleFunc("GET /cloud-api/v1/admin/instances/{tenantId}/logs", h.requireAdmin(h.requireManager(h.withTenantID(h.handleInstanceLogs))))
+	mux.HandleFunc("GET /cloud-api/v1/admin/instances/{tenantId}/superagent/settings", h.requireAdmin(h.requireManager(h.withTenantID(h.handleAdminGetSuperAgentSettings))))
+	mux.HandleFunc("PUT /cloud-api/v1/admin/instances/{tenantId}/superagent/settings", h.requireAdminMutate(h.requireManager(h.withTenantID(h.handleAdminUpdateSuperAgentSettings))))
+	mux.HandleFunc("GET /cloud-api/v1/admin/instances/{tenantId}/superagent/collaborators", h.requireAdmin(h.requireManager(h.withTenantID(h.handleAdminListSuperAgentCollaborators))))
+	mux.HandleFunc("POST /cloud-api/v1/admin/instances/{tenantId}/superagent/collaborators", h.requireAdminMutate(h.requireManager(h.withTenantID(h.handleAdminUpsertSuperAgentCollaborator))))
+	mux.HandleFunc("DELETE /cloud-api/v1/admin/instances/{tenantId}/superagent/collaborators/{username}", h.requireAdminMutate(h.requireManager(h.withTenantID(h.handleAdminRemoveSuperAgentCollaborator))))
 
 	// User management API.
 	mux.HandleFunc("GET /cloud-api/v1/admin/users", h.requireAdmin(h.requireStore(h.handleListUsers)))

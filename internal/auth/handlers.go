@@ -51,8 +51,11 @@ func (a *Authenticator) postLoginRedirect(tenantID, defaultWorkspace, rawNext st
 		return safe
 	}
 	ws := store.NormalizeWorkspaceKindOrDefault(defaultWorkspace)
-	if ws != store.WorkspaceDSH && a.PiEnabled() {
+	if store.IsPiWorkspace(ws) && a.PiEnabled() {
 		return "/w/" + string(ws)
+	}
+	if store.IsSuperAgentWorkspace(ws) && a.SuperAgentEnabled() {
+		return "/w/superagent"
 	}
 	return "/u/" + tenantID + "/"
 }
@@ -261,12 +264,20 @@ func (a *Authenticator) handleRegisterSubmit(w http.ResponseWriter, r *http.Requ
 			a.serveRegisterPage(w, http.StatusBadRequest, "无效的默认工作区类型", username, displayName, email, string(chosenWS), nextURL)
 			return
 		}
-		if ws != store.WorkspaceDSH && !a.PiEnabled() {
+		if store.IsPiWorkspace(ws) && !a.PiEnabled() {
 			if isJSON || wantsJSON(r) {
 				httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "当前节点未启用 Pi Agent 工作区"})
 				return
 			}
 			a.serveRegisterPage(w, http.StatusBadRequest, "当前节点未启用 Pi Agent 工作区", username, displayName, email, string(store.WorkspaceDSH), nextURL)
+			return
+		}
+		if store.IsSuperAgentWorkspace(ws) && !a.SuperAgentEnabled() {
+			if isJSON || wantsJSON(r) {
+				httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "当前节点未启用 SuperAgent 工作区"})
+				return
+			}
+			a.serveRegisterPage(w, http.StatusBadRequest, "当前节点未启用 SuperAgent 工作区", username, displayName, email, string(store.WorkspaceDSH), nextURL)
 			return
 		}
 		chosenWS = ws

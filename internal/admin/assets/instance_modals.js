@@ -28,7 +28,14 @@ export function createInstanceModals(deps) {
         createForm.reset();
         ctErrorEl.hidden = true;
         const piAvailable = deps.isPiAvailable();
-        ctAgentWrap.hidden = !piAvailable;
+        const saAvailable = deps.isSuperAgentAvailable();
+        ctAgentWrap.hidden = !(piAvailable || saAvailable);
+        const piOpt = ctAgentSelect.querySelector('option[value="pi"]');
+        const saOpt = ctAgentSelect.querySelector('option[value="superagent"]');
+        if (piOpt)
+            piOpt.hidden = !piAvailable;
+        if (saOpt)
+            saOpt.hidden = !saAvailable;
         ctAgentSelect.value = 'dsh';
         ctTokenInput.placeholder =
             tokenQuota > 0 ? `默认：${tokenQuota.toLocaleString('en-US')}` : '默认：0（不限）';
@@ -80,7 +87,7 @@ export function createInstanceModals(deps) {
             ctErrorEl.hidden = true;
             const checked = validateCreateTenantInput({
                 tenantId: ctIdInput.value,
-                agentType: deps.isPiAvailable() ? ctAgentSelect.value : undefined,
+                agentType: deps.isPiAvailable() || deps.isSuperAgentAvailable() ? ctAgentSelect.value : undefined,
                 tokenQuotaRaw: ctTokenInput.value,
                 diskNumRaw: ctDiskNumInput.value,
                 diskUnit: ctDiskUnitSelect.value,

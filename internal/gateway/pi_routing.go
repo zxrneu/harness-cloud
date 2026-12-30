@@ -42,21 +42,32 @@ func (p *Proxy) readWorkspaceCookie(r *http.Request) store.WorkspaceKind {
 
 func (p *Proxy) resolveEffectiveWorkspace(r *http.Request, principal auth.Principal) store.WorkspaceKind {
 	piAvail := p.manager.PiAvailable()
+	saAvail := p.manager.SuperAgentAvailable()
+	isAvail := func(ws store.WorkspaceKind) bool {
+		switch ws {
+		case store.WorkspaceDSH:
+			return true
+		case store.WorkspaceSuperAgent:
+			return saAvail
+		default:
+			return piAvail
+		}
+	}
 	if ws := p.readWorkspaceCookie(r); ws != "" {
-		if ws == store.WorkspaceDSH || piAvail {
+		if isAvail(ws) {
 			return ws
 		}
 		return store.WorkspaceDSH
 	}
 	if principal.DefaultWorkspace != "" {
 		ws := store.NormalizeWorkspaceKindOrDefault(string(principal.DefaultWorkspace))
-		if ws == store.WorkspaceDSH || piAvail {
+		if isAvail(ws) {
 			return ws
 		}
 		return store.WorkspaceDSH
 	}
 	cfgWS := store.NormalizeWorkspaceKindOrDefault(p.manager.ConfigSnapshot().DefaultWorkspace)
-	if cfgWS == store.WorkspaceDSH || piAvail {
+	if isAvail(cfgWS) {
 		return cfgWS
 	}
 	return store.WorkspaceDSH
@@ -108,6 +119,21 @@ func (p *Proxy) ServeWorkspaceSwitch(w http.ResponseWriter, r *http.Request) {
 		p.clearRoamTargetCookie(w)
 		p.setWorkspaceCookie(w, store.WorkspaceDSH)
 		http.Redirect(w, r, "/u/"+principal.TenantID+"/", http.StatusFound)
+		return
+	}
+
+	if ws == store.WorkspaceSuperAgent {
+		if !p.manager.SuperAgentAvailable() {
+			if wantsHTML(r) {
+				http.Redirect(w, r, "/account?superAgentUnavailable=1", http.StatusFound)
+				return
+			}
+			http.Error(w, "super-agent is unavailable on this node", http.StatusServiceUnavailable)
+			return
+		}
+		p.clearRoamTargetCookie(w)
+		p.setWorkspaceCookie(w, store.WorkspaceSuperAgent)
+		http.Redirect(w, r, "/s/"+principal.TenantID+"/", http.StatusFound)
 		return
 	}
 
@@ -311,6 +337,15 @@ func (p *Proxy) ServeRootOrPi(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			http.Redirect(w, r, "/u/"+principal.TenantID+"/", http.StatusFound)
+			return
+		}
+		if ws == store.WorkspaceSuperAgent {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Allow", "GET, HEAD")
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			http.Redirect(w, r, "/s/"+principal.TenantID+"/", http.StatusFound)
 			return
 		}
 		// When a user whose default workspace is pi-roam visits "/" without an active pi-roam workspace

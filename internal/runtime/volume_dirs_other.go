@@ -99,6 +99,45 @@ func ensurePiTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirC
 	return homeDir, nil
 }
 
+// ensureSuperAgentTenantVolumeTree creates and optionally chowns tenantDir/superagent-home/.dsh/superagent-state
+// and the shared tenantDir/workspaces/default hierarchy.
+func ensureSuperAgentTenantVolumeTree(driverLabel, tenantDir string, chownDir volumeDirChownFunc) (string, error) {
+	if err := os.MkdirAll(tenantDir, 0o700); err != nil {
+		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
+	}
+	fi, err := os.Lstat(tenantDir)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure tenant dir %s: %w", driverLabel, tenantDir, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", fmt.Errorf("%s: tenant dir %s is not a real directory", driverLabel, tenantDir)
+	}
+
+	homeDir := filepath.Join(tenantDir, "superagent-home")
+	homeReal, err := ensureVolumeSubdirNoFollow(tenantDir, "superagent-home", chownDir)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure superagent tenant dir %s: %w", driverLabel, homeDir, err)
+	}
+	if !homeReal {
+		return "", fmt.Errorf("%s: superagent tenant home dir %s is not a real directory", driverLabel, homeDir)
+	}
+
+	dshDir := filepath.Join(homeDir, ".dsh")
+	dshReal, err := ensureVolumeSubdirNoFollow(homeDir, ".dsh", chownDir)
+	if err != nil {
+		return "", fmt.Errorf("%s: ensure superagent tenant dir %s: %w", driverLabel, dshDir, err)
+	}
+	if dshReal {
+		if _, err := ensureVolumeSubdirNoFollow(dshDir, "superagent-state", chownDir); err != nil {
+			return "", fmt.Errorf("%s: ensure superagent state dir %s: %w", driverLabel, filepath.Join(dshDir, "superagent-state"), err)
+		}
+	}
+	if _, err := ensureSharedWorkspaceUnderDir(driverLabel, tenantDir, chownDir); err != nil {
+		return "", err
+	}
+	return homeDir, nil
+}
+
 // ensureSharedWorkspaceTree creates and optionally chowns tenantDir/workspaces/default shared by DSH and Pi.
 func ensureSharedWorkspaceTree(driverLabel, tenantDir string, chownDir volumeDirChownFunc) (string, error) {
 	if err := os.MkdirAll(tenantDir, 0o700); err != nil {

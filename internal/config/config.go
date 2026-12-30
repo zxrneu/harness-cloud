@@ -36,7 +36,14 @@ type Config struct {
 	PiEnabled                  bool
 	PiRoamSharingEnabled       bool
 	PiContainerImage           string
-	DefaultWorkspace           string // "dsh", "pi-web", or "pi-roam"
+	SuperAgentEnabled          bool
+	SuperAgentContainerImage   string
+	SuperAgentRepoRoot         string // optional local path to built dsh-superagent plugin for --driver local
+	SuperAgentCPUMilli         int    // 0 = inherit DefaultCPUMilli
+	SuperAgentMemoryBytes      int64  // 0 = inherit DefaultMemoryBytes
+	SuperAgentMaxKeepAlive     int    // 0 = unlimited
+	SuperAgentWebhookMinAwake  time.Duration
+	DefaultWorkspace           string // "dsh", "pi-web", "pi-roam", or "superagent"
 	HostDataDir                string // optional host path mapped to DataDir when harness-cloud runs inside a container
 	ContainerNetwork           string // optional shared container network for sibling containers (skips loopback -p)
 	CloudRoot                  string // standalone harness-cloud root containing images/ and guest-plugin/
@@ -116,6 +123,13 @@ func Default() Config {
 		PiEnabled:                  cloudEnvBool("PI_ENABLED", true, recordErr),
 		PiRoamSharingEnabled:       cloudEnvBool("PI_ROAM_SHARING_ENABLED", false, recordErr),
 		PiContainerImage:           cloudEnvOr("PI_IMAGE", "localhost/harness-cloud-pi:latest"),
+		SuperAgentEnabled:          cloudEnvBool("SUPERAGENT_ENABLED", false, recordErr),
+		SuperAgentContainerImage:   cloudEnvOr("SUPERAGENT_IMAGE", "localhost/harness-cloud-superagent:latest"),
+		SuperAgentRepoRoot:         strings.TrimSpace(cloudEnv("SUPERAGENT_REPO")),
+		SuperAgentCPUMilli:         cloudEnvInt("SUPERAGENT_CPU_MILLI", 0, recordErr),
+		SuperAgentMemoryBytes:      cloudEnvInt64("SUPERAGENT_MEMORY_BYTES", 0, recordErr),
+		SuperAgentMaxKeepAlive:     cloudEnvInt("SUPERAGENT_MAX_KEEP_ALIVE", 0, recordErr),
+		SuperAgentWebhookMinAwake:  cloudEnvDuration("SUPERAGENT_WEBHOOK_MIN_AWAKE", 5*time.Minute, recordErr),
 		DefaultWorkspace:           cloudEnvOr("DEFAULT_WORKSPACE", "dsh"),
 		HostDataDir:                strings.TrimSpace(cloudEnv("HOST_DATA_DIR")),
 		ContainerNetwork:           strings.TrimSpace(cloudEnv("CONTAINER_NETWORK")),
@@ -272,19 +286,47 @@ func (c *Config) Validate() error {
 	if c.PiContainerImage != "" && (strings.HasPrefix(c.PiContainerImage, "-") || strings.ContainsAny(c.PiContainerImage, " \t\r\n")) {
 		return fmt.Errorf("config: invalid PiContainerImage %q", c.PiContainerImage)
 	}
+	c.SuperAgentContainerImage = strings.TrimSpace(c.SuperAgentContainerImage)
+	if c.SuperAgentContainerImage != "" && (strings.HasPrefix(c.SuperAgentContainerImage, "-") || strings.ContainsAny(c.SuperAgentContainerImage, " \t\r\n")) {
+		return fmt.Errorf("config: invalid SuperAgentContainerImage %q", c.SuperAgentContainerImage)
+	}
+	c.SuperAgentRepoRoot = strings.TrimSpace(c.SuperAgentRepoRoot)
+	if c.SuperAgentCPUMilli != 0 && (c.SuperAgentCPUMilli < 100 || c.SuperAgentCPUMilli > 256000) {
+		return errors.New("config: SuperAgentCPUMilli must be 0 (inherit) or between 100 and 256000")
+	}
+	if c.SuperAgentMemoryBytes != 0 && c.SuperAgentMemoryBytes < 64*1024*1024 {
+		return errors.New("config: SuperAgentMemoryBytes must be 0 (inherit) or at least 64 MiB")
+	}
+	if c.SuperAgentMaxKeepAlive < 0 || c.SuperAgentMaxKeepAlive > 10000 {
+		return errors.New("config: SuperAgentMaxKeepAlive must be between 0 and 10000")
+	}
+	if c.SuperAgentWebhookMinAwake == 0 {
+		c.SuperAgentWebhookMinAwake = 5 * time.Minute
+	}
+	if c.SuperAgentWebhookMinAwake < 10*time.Second {
+		return errors.New("config: SuperAgentWebhookMinAwake must be at least 10s")
+	}
 	c.DefaultWorkspace = strings.ToLower(strings.TrimSpace(c.DefaultWorkspace))
 	if c.DefaultWorkspace == "" {
 		c.DefaultWorkspace = "dsh"
 	}
-	if c.DefaultWorkspace != "dsh" && c.DefaultWorkspace != "pi-web" && c.DefaultWorkspace != "pi-roam" {
-		return fmt.Errorf("config: unsupported DefaultWorkspace %q (expected dsh, pi-web, or pi-roam)", c.DefaultWorkspace)
+	if c.DefaultWorkspace != "dsh" && c.DefaultWorkspace != "pi-web" && c.DefaultWorkspace != "pi-roam" && c.DefaultWorkspace != "superagent" {
+		return fmt.Errorf("config: unsupported DefaultWorkspace %q (expected dsh, pi-web, pi-roam, or superagent)", c.DefaultWorkspace)
 	}
-	if c.DefaultWorkspace != "dsh" {
+	if c.DefaultWorkspace == "pi-web" || c.DefaultWorkspace == "pi-roam" {
 		if !c.PiEnabled {
 			return fmt.Errorf("config: DefaultWorkspace %q requires PiEnabled=true", c.DefaultWorkspace)
 		}
 		if c.Driver != "podman" {
 			return fmt.Errorf("config: DefaultWorkspace %q requires Driver=podman (current driver=%q)", c.DefaultWorkspace, c.Driver)
+		}
+	}
+	if c.DefaultWorkspace == "superagent" {
+		if !c.SuperAgentEnabled {
+			return fmt.Errorf("config: DefaultWorkspace %q requires SuperAgentEnabled=true", c.DefaultWorkspace)
+		}
+		if c.Driver != "podman" && c.Driver != "local" {
+			return fmt.Errorf("config: DefaultWorkspace %q requires Driver=podman or local (current driver=%q)", c.DefaultWorkspace, c.Driver)
 		}
 	}
 

@@ -4,7 +4,7 @@
 
 ## 配置优先级
 
-所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数；支持热更新的 37 项动态配置还可在运行期通过 `/admin` 管理台或宿主机上的 `<data-dir>/runtime-config.json` 覆盖。
+所有配置项均支持通过环境变量设置，常用项同时支持 CLI 参数；支持热更新的 43 项动态配置还可在运行期通过 `/admin` 管理台或宿主机上的 `<data-dir>/runtime-config.json` 覆盖。
 
 优先级从高到低为：
 
@@ -32,7 +32,14 @@
 | `--enable-pi` | `HARNESS_CLOUD_PI_ENABLED` | `true` | 是否启用 Pi Agent（`Pi Web` + `Pi Roam`）工作区（支持 `/admin` 热开关） |
 | `--pi-roam-sharing` | `HARNESS_CLOUD_PI_ROAM_SHARING_ENABLED` | `false` | 按需开启单域名 Pi Roam 邀请协作（全局与新用户均默认关闭；开启后首次访问 `/r/<tenant>/*` 需同源 `POST` 显式确认） |
 | `--pi-image` | `HARNESS_CLOUD_PI_IMAGE` | `localhost/harness-cloud-pi:latest` | 运行 Pi Agent（`pi` CLI、`@agegr/pi-web`、官方 Pi Roam，含租户 Owner 名称智能同步与 `<tenant>-pi` 容器主机名）的共享 OCI 镜像 |
-| `--default-workspace` | `HARNESS_CLOUD_DEFAULT_WORKSPACE` | `dsh` | 新用户默认工作区（`dsh`、`pi-web` 或 `pi-roam`；Pi 选项需 `--driver podman`） |
+| `--enable-superagent` | `HARNESS_CLOUD_SUPERAGENT_ENABLED` | `false` | 是否启用 DeepSeek Super-agent 工作区（`/s/<tenant>/` 与 Webhook 唤醒，默认关闭，支持 `podman` / `local` 驱动与 `/admin` 热开关） |
+| `--superagent-image` | `HARNESS_CLOUD_SUPERAGENT_IMAGE` | `localhost/harness-cloud-superagent:latest` | 运行 `dsh --profile superagent` 的衍生 OCI 镜像（基于 `harness-cloud-dsh` 叠加 `gh` CLI 与 `dsh-superagent` 插件） |
+| `--superagent-repo` | `HARNESS_CLOUD_SUPERAGENT_REPO` | `""` | `--driver local` 模式下指向本地已构建 `dsh-superagent-prototype` 插件目录的路径 |
+| `--superagent-cpu-milli` | `HARNESS_CLOUD_SUPERAGENT_CPU_MILLI` | `0` | Super-agent 容器专用 CPU 覆盖配额（毫核，`0` 表示继承默认 CPU 配额，支持 `/admin` 热更新） |
+| `--superagent-memory-bytes` | `HARNESS_CLOUD_SUPERAGENT_MEMORY_BYTES` | `0` | Super-agent 容器专用内存上限覆盖（字节，`0` 表示继承默认内存上限，非零最低 `64 MiB`，支持 `/admin` 热更新） |
+| `--superagent-max-keep-alive` | `HARNESS_CLOUD_SUPERAGENT_MAX_KEEP_ALIVE` | `0` | 全节点允许开启 Keep-Alive 免休眠的 Super-agent 实例总数上限（`0` 表示不限制，支持 `/admin` 热更新） |
+| `--superagent-webhook-min-awake` | `HARNESS_CLOUD_SUPERAGENT_WEBHOOK_MIN_AWAKE` | `5m` | Webhook 唤醒 Super-agent 后的最短保活窗口（最低 `10s`，支持 `/admin` 热更新） |
+| `--default-workspace` | `HARNESS_CLOUD_DEFAULT_WORKSPACE` | `dsh` | 新用户默认工作区（`dsh`、`pi-web`、`pi-roam` 或 `superagent`；Pi 选项需 `--driver podman`，`superagent` 需 `podman` 或 `local` 且已启用） |
 | `--cloud-root` | `HARNESS_CLOUD_ROOT` | 当前工作目录 | 包含 `images/` 与 `guest-plugin/` 的 `harness-cloud` 根目录 |
 | `--dev-repo-mount` | `HARNESS_CLOUD_DEV_REPO_MOUNT` | `""` | 可选的宿主机 `deepseek-harness` 仓库路径（`local` 驱动默认优先使用 `third_party/deepseek-harness` 子模块，也可用于 `podman` 只读挂载） |
 
@@ -103,14 +110,14 @@
 | `HARNESS_CLOUD_FC_JAILER` | `""` | Firecracker `jailer` 可执行文件路径 |
 | `HARNESS_CLOUD_FC_SNAPSHOT` | `false` | 是否启用 Firecracker 快照状态支持 |
 
-## 动态热更新配置（37 项）
+## 动态热更新配置（43 项）
 
-通过 `/admin` 的「动态配置中心」或 `<data-dir>/runtime-config.json`（`0600` 权限，仅保存被覆盖的字段，重启自动保持）可免重启调整以下 37 项配置，按生效时机分为三类：
+通过 `/admin` 的「动态配置中心」或 `<data-dir>/runtime-config.json`（`0600` 权限，仅保存被覆盖的字段，重启自动保持）可免重启调整以下 43 项配置，按生效时机分为三类：
 
-- **立即生效（24 项）**：
-  `idleTimeout`、`idleCheckInterval`（自动重置后台巡检定时器）、`scheduleWakeLead`（自动重置定时唤醒定时器）、`scheduleMinAwake`、`wakeHoldTimeout`、`maxRunningInstances`、`maxImportArchiveBytes`、`maxWorkspaceUploadBytes`、`piEnabled`、`piRoamSharingEnabled`（默认关闭）、`llmProxyAllowAllPaths`（默认关闭）、`allowSelfRegistration`、`workspaceShellEnabled`（控制工作区悬浮云控外壳注入）、`allowUserLogs`（控制用户自助查看脱敏实例日志）、`previewBaseDomain`（独立预览子域根域名）、`previewPathFallbackEnabled`（同域路径预览回退，默认开启）、`previewSharingEnabled`（临时对外预览分享，默认关闭）、`sessionTtl`、`rememberSessionTtl`、`oidcIssuer`、`oidcJwksUrl`（变更时自动清空 JWKS 缓存）、`oidcAudience`、`upstreamLlmBaseUrl`、`masterDeepSeekApiKey`（宿主机隔离存储，API 永不回传明文，并防跨 Origin 外泄）。
-- **下次启动 / 停机生效（9 项）**：
-  `bootTimeout`、`stopGracePeriod`、`defaultCpuMilli`、`defaultMemoryBytes`、`nodeMaxOldSpacePercent`、`outboundHttpProxy`、`containerImage`（Podman）、`piContainerImage`（Podman）、`llmProxyContainerHost`。修改容器启动参数且存在运行中实例时，管理台会提示一键滚动刷新运行中实例。
+- **立即生效（27 项）**：
+  `idleTimeout`、`idleCheckInterval`（自动重置后台巡检定时器）、`scheduleWakeLead`（自动重置定时唤醒定时器）、`scheduleMinAwake`、`wakeHoldTimeout`、`superAgentWebhookMinAwake`、`maxRunningInstances`、`superAgentMaxKeepAlive`、`maxImportArchiveBytes`、`maxWorkspaceUploadBytes`、`piEnabled`、`piRoamSharingEnabled`（默认关闭）、`superAgentEnabled`（默认关闭）、`llmProxyAllowAllPaths`（默认关闭）、`allowSelfRegistration`、`workspaceShellEnabled`（控制工作区悬浮云控外壳注入）、`allowUserLogs`（控制用户自助查看脱敏实例日志）、`previewBaseDomain`（独立预览子域根域名）、`previewPathFallbackEnabled`（同域路径预览回退，默认开启）、`previewSharingEnabled`（临时对外预览分享，默认关闭）、`sessionTtl`、`rememberSessionTtl`、`oidcIssuer`、`oidcJwksUrl`（变更时自动清空 JWKS 缓存）、`oidcAudience`、`upstreamLlmBaseUrl`、`masterDeepSeekApiKey`（宿主机隔离存储，API 永不回传明文，并防跨 Origin 外泄）。
+- **下次启动 / 停机生效（12 项）**：
+  `bootTimeout`、`stopGracePeriod`、`defaultCpuMilli`、`defaultMemoryBytes`、`superAgentCpuMilli`、`superAgentMemoryBytes`、`nodeMaxOldSpacePercent`、`outboundHttpProxy`、`containerImage`（Podman）、`piContainerImage`（Podman）、`superAgentContainerImage`（Podman）、`llmProxyContainerHost`。修改容器启动参数且存在运行中实例时，管理台会提示一键滚动刷新运行中实例。
 - **新租户生效（4 项）**：
   `defaultDiskQuotaBytes`、`defaultLlmTokenQuota`、`defaultWorkspace`、`cubeSandboxTemplateId`（仅作为新租户初始配置，不强改老租户记录）。
 
@@ -128,11 +135,15 @@
 │   ├── pi-home/                     # Pi 持久化家目录（挂载为容器 /home/harness）
 │   │   ├── .pi/agent/               # Pi Agent 配置、会话与合并后的 models.json
 │   │   └── .config/pi/server/default/
-│   └── workspaces/                  # DSH 与 Pi 共享的项目工作区（容器内均挂载为 /workspace）
+│   ├── superagent-home/             # Super-agent 持久化家目录（挂载为容器 /home/harness）
+│   │   └── .dsh/superagent-state/   # Tickets、游标、规则与原生 Source 状态
+│   └── workspaces/                  # DSH、Pi 与 Super-agent 共享的项目工作区（容器内均挂载为 /workspace）
 │       └── default/                 # 默认工作目录（/workspace/default）
 └── runtime-secrets/<tenant>/        # 单次启动临时文件目录（0700/0600，每次启动前清理重建）
     ├── secret/gateway-secret        # 以 :rw 挂载至 /run/dsh-cloud，由 @deepseek-ai/dsh-cloud-guest 读取后立即 unlink
     ├── llm/cloud-llm.patch.yml      # 以只读 :ro 挂载至 /run/dsh-cloud-llm（Podman 模式）
+    ├── pi/                          # Pi 实例独立的 secret 与 models.json 目录
+    ├── superagent/                  # Super-agent 实例独立的 secret 与 cloud-llm.patch.yml 目录
     └── cloud-llm.patch.yml          # 动态生成的统一 LLM Cordis 补丁文件
 ```
 

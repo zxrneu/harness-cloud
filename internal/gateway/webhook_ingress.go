@@ -1,0 +1,393 @@
+package gateway
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/zxrneu/harness-cloud/internal/auth"
+	"github.com/zxrneu/harness-cloud/internal/httputil"
+	"github.com/zxrneu/harness-cloud/internal/orchestrator"
+	"github.com/zxrneu/harness-cloud/internal/store"
+)
+
+const (
+	maxWebhookBodyBytes = 2 << 20 // 2 MiB
+	webhookDedupTTL     = 10 * time.Minute
+	webhookDedupMaxSize = 4096
+	feishuMaxClockSkew  = 5 * time.Minute
+)
+
+// ServeSuperAgentWebhook handles POST /webhooks/superagent/{tenant}/{source} (github | feishu).
+// It verifies platform signatures on the control plane, deduplicates deliveries, responds
+// immediately (avoiding GitHub's 10s webhook timeout), and wakes the target Super-agent instance
+// asynchronously so its native checkpointed Source catches up on all new events.
+func (p *Proxy) ServeSuperAgentWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		httputil.WriteAPIError(w, http.StatusMethodNotAllowed, httputil.ErrCodeMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	tenantID := strings.TrimSpace(r.PathValue("tenant"))
+	source := strings.ToLower(strings.TrimSpace(r.PathValue("source")))
+	if err := auth.ValidateTenantID(tenantID); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if source != "github" && source != "gitlab" && source != "feishu" {
+		http.NotFound(w, r)
+		return
+	}
+
+	clientIP := p.auth.ClientIP(r)
+	if ok, retryAfter := p.webhookLimiter.Allow(clientIP + ":" + tenantID); !ok {
+		sec := int(retryAfter.Seconds())
+		if sec < 1 {
+			sec = 10
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		httputil.WriteAPIError(w, http.StatusTooManyRequests, httputil.ErrCodeRateLimited, "too many webhook deliveries")
+		return
+	}
+
+	if !p.manager.SuperAgentAvailable() {
+		http.NotFound(w, r)
+		return
+	}
+
+	settings, err := p.manager.GetSuperAgentSettings(r.Context(), tenantID)
+	if err != nil || !settings.WebhookEnabled {
+		// Return 404 uniformly so external probes cannot enumerate tenants or webhook state.
+		http.NotFound(w, r)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBodyBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			httputil.WriteAPIError(w, http.StatusRequestEntityTooLarge, httputil.ErrCodeInvalidRequest, "webhook payload exceeds limit")
+			return
+		}
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, "failed to read webhook body")
+		return
+	}
+
+	switch source {
+	case "github":
+		p.handleGitHubWebhook(w, r, tenantID, settings, body)
+	case "gitlab":
+		p.handleGitLabWebhook(w, r, tenantID, settings, body)
+	case "feishu":
+		p.handleFeishuWebhook(w, r, tenantID, settings, body)
+	}
+}
+
+func (p *Proxy) handleGitHubWebhook(w http.ResponseWriter, r *http.Request, tenantID string, settings store.SuperAgentSettingsRecord, body []byte) {
+	secret := strings.TrimSpace(settings.GitHubWebhookSecret)
+	if secret == "" {
+		http.NotFound(w, r)
+		return
+	}
+	sigHeader := strings.TrimSpace(r.Header.Get("X-Hub-Signature-256"))
+	if !verifyGitHubSignature256(secret, body, sigHeader) {
+		httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid github webhook signature")
+		return
+	}
+
+	event := strings.TrimSpace(r.Header.Get("X-GitHub-Event"))
+	if event == "" {
+		event = "unknown"
+	}
+	deliveryID := strings.TrimSpace(r.Header.Get("X-GitHub-Delivery"))
+
+	// Respond to GitHub ping checks immediately without cold-starting the container.
+	if strings.EqualFold(event, "ping") {
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"event":  "ping",
+			"tenant": tenantID,
+		})
+		return
+	}
+
+	if deliveryID != "" && p.isDuplicateWebhook("gh:"+tenantID+":"+deliveryID) {
+		httputil.WriteJSON(w, http.StatusAccepted, map[string]any{
+			"accepted":  true,
+			"duplicate": true,
+			"event":     event,
+		})
+		return
+	}
+
+	state, err := p.manager.WakeSuperAgentFromWebhook(r.Context(), tenantID, "github", event)
+	if err != nil {
+		if errors.Is(err, orchestrator.ErrMaxRunningInstancesReached) {
+			w.Header().Set("Retry-After", "15")
+			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
+			return
+		}
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
+		return
+	}
+	httputil.WriteJSON(w, http.StatusAccepted, map[string]any{
+		"accepted": true,
+		"source":   "github",
+		"event":    event,
+		"state":    state,
+	})
+}
+
+func (p *Proxy) handleGitLabWebhook(w http.ResponseWriter, r *http.Request, tenantID string, settings store.SuperAgentSettingsRecord, body []byte) {
+	secret := strings.TrimSpace(settings.GitLabWebhookSecret)
+	if secret == "" {
+		http.NotFound(w, r)
+		return
+	}
+	tokHeader := strings.TrimSpace(r.Header.Get("X-Gitlab-Token"))
+	if tokHeader == "" || subtle.ConstantTimeCompare([]byte(tokHeader), []byte(secret)) != 1 {
+		httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid gitlab webhook token")
+		return
+	}
+
+	event := strings.TrimSpace(r.Header.Get("X-Gitlab-Event"))
+	if event == "" {
+		event = "unknown"
+	}
+	dedupKey := strings.TrimSpace(r.Header.Get("X-Gitlab-Event-UUID"))
+	if dedupKey == "" {
+		sum := sha256.Sum256(body)
+		dedupKey = hex.EncodeToString(sum[:16])
+	}
+	if p.isDuplicateWebhook("gl:" + tenantID + ":" + dedupKey) {
+		httputil.WriteJSON(w, http.StatusAccepted, map[string]any{
+			"accepted":  true,
+			"duplicate": true,
+			"source":    "gitlab",
+			"event":     event,
+		})
+		return
+	}
+
+	state, err := p.manager.WakeSuperAgentFromWebhook(r.Context(), tenantID, "gitlab", event)
+	if err != nil {
+		if errors.Is(err, orchestrator.ErrMaxRunningInstancesReached) {
+			w.Header().Set("Retry-After", "15")
+			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
+			return
+		}
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
+		return
+	}
+	httputil.WriteJSON(w, http.StatusAccepted, map[string]any{
+		"accepted": true,
+		"source":   "gitlab",
+		"event":    event,
+		"state":    state,
+	})
+}
+
+func (p *Proxy) handleFeishuWebhook(w http.ResponseWriter, r *http.Request, tenantID string, settings store.SuperAgentSettingsRecord, rawBody []byte) {
+	verifyTok := strings.TrimSpace(settings.FeishuVerificationToken)
+	encryptKey := strings.TrimSpace(settings.FeishuEncryptKey)
+	if verifyTok == "" && encryptKey == "" {
+		http.NotFound(w, r)
+		return
+	}
+
+	// Verify X-Lark-Signature when encryptKey and signature headers are present.
+	sig := strings.TrimSpace(r.Header.Get("X-Lark-Signature"))
+	tsHeader := strings.TrimSpace(r.Header.Get("X-Lark-Request-Timestamp"))
+	nonce := strings.TrimSpace(r.Header.Get("X-Lark-Request-Nonce"))
+	if sig != "" && encryptKey != "" {
+		if !verifyFeishuSignature(tsHeader, nonce, encryptKey, rawBody, sig) {
+			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu webhook signature")
+			return
+		}
+	}
+
+	payloadBytes := rawBody
+	var encEnv struct {
+		Encrypt string `json:"encrypt"`
+	}
+	if err := json.Unmarshal(rawBody, &encEnv); err == nil && strings.TrimSpace(encEnv.Encrypt) != "" {
+		if encryptKey == "" {
+			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "feishu encrypt key not configured")
+			return
+		}
+		decrypted, decErr := decryptFeishuPayload(encryptKey, encEnv.Encrypt)
+		if decErr != nil {
+			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "failed to decrypt feishu webhook payload")
+			return
+		}
+		payloadBytes = decrypted
+	} else if sig == "" && verifyTok == "" {
+		httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "missing feishu verification signature")
+		return
+	}
+
+	var evt struct {
+		Type      string `json:"type"`
+		Challenge string `json:"challenge"`
+		Token     string `json:"token"`
+		Header    struct {
+			EventID   string `json:"event_id"`
+			EventType string `json:"event_type"`
+			Token     string `json:"token"`
+		} `json:"header"`
+	}
+	if err := json.Unmarshal(payloadBytes, &evt); err != nil {
+		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid feishu webhook JSON")
+		return
+	}
+
+	// Verify token when configured.
+	if verifyTok != "" {
+		gotTok := strings.TrimSpace(evt.Token)
+		if gotTok == "" {
+			gotTok = strings.TrimSpace(evt.Header.Token)
+		}
+		if subtle.ConstantTimeCompare([]byte(gotTok), []byte(verifyTok)) != 1 {
+			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu verification token")
+			return
+		}
+	}
+
+	// Handle Feishu URL verification handshake immediately without waking the container.
+	if evt.Type == "url_verification" {
+		httputil.WriteJSON(w, http.StatusOK, map[string]string{
+			"challenge": evt.Challenge,
+		})
+		return
+	}
+
+	eventType := strings.TrimSpace(evt.Header.EventType)
+	if eventType == "" {
+		eventType = strings.TrimSpace(evt.Type)
+	}
+	if eventType == "" {
+		eventType = "event"
+	}
+
+	if evt.Header.EventID != "" && p.isDuplicateWebhook("fs:"+tenantID+":"+evt.Header.EventID) {
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"duplicate": true,
+		})
+		return
+	}
+
+	state, err := p.manager.WakeSuperAgentFromWebhook(r.Context(), tenantID, "feishu", eventType)
+	if err != nil {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"source": "feishu",
+		"event":  eventType,
+		"state":  state,
+	})
+}
+
+func verifyGitHubSignature256(secret string, body []byte, sigHeader string) bool {
+	if !strings.HasPrefix(sigHeader, "sha256=") {
+		return false
+	}
+	gotHex := strings.TrimPrefix(sigHeader, "sha256=")
+	gotBytes, err := hex.DecodeString(gotHex)
+	if err != nil || len(gotBytes) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	expected := mac.Sum(nil)
+	return hmac.Equal(gotBytes, expected)
+}
+
+func verifyFeishuSignature(timestamp, nonce, encryptKey string, body []byte, sigHex string) bool {
+	if timestamp == "" || nonce == "" || sigHex == "" {
+		return false
+	}
+	ts, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil {
+		return false
+	}
+	skew := math.Abs(time.Since(time.Unix(ts, 0)).Seconds())
+	if skew > feishuMaxClockSkew.Seconds() {
+		return false
+	}
+	h := sha256.New()
+	h.Write([]byte(timestamp))
+	h.Write([]byte(nonce))
+	h.Write([]byte(encryptKey))
+	h.Write(body)
+	expected := hex.EncodeToString(h.Sum(nil))
+	return subtle.ConstantTimeCompare([]byte(strings.ToLower(sigHex)), []byte(expected)) == 1
+}
+
+// decryptFeishuPayload decrypts a Feishu AES-256-CBC base64 envelope (key = sha256(encryptKey), IV = first 16 bytes).
+func decryptFeishuPayload(encryptKey, encoded string) ([]byte, error) {
+	cipherText, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return nil, err
+	}
+	if len(cipherText) < aes.BlockSize*2 || len(cipherText)%aes.BlockSize != 0 {
+		return nil, errors.New("invalid ciphertext block length")
+	}
+	key := sha256.Sum256([]byte(encryptKey))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	iv := cipherText[:aes.BlockSize]
+	src := cipherText[aes.BlockSize:]
+	plain := make([]byte, len(src))
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plain, src)
+	// Strip PKCS#7 padding safely.
+	padLen := int(plain[len(plain)-1])
+	if padLen == 0 || padLen > aes.BlockSize || padLen > len(plain) {
+		return nil, errors.New("invalid pkcs7 padding")
+	}
+	for i := len(plain) - padLen; i < len(plain); i++ {
+		if int(plain[i]) != padLen {
+			return nil, errors.New("invalid pkcs7 padding byte")
+		}
+	}
+	return plain[:len(plain)-padLen], nil
+}
+
+func (p *Proxy) isDuplicateWebhook(key string) bool {
+	now := time.Now()
+	p.webhookDedupMu.Lock()
+	defer p.webhookDedupMu.Unlock()
+	if exp, ok := p.webhookDedup[key]; ok && now.Before(exp) {
+		return true
+	}
+	if len(p.webhookDedup) >= webhookDedupMaxSize {
+		for k, exp := range p.webhookDedup {
+			if !now.Before(exp) {
+				delete(p.webhookDedup, k)
+			}
+		}
+		if len(p.webhookDedup) >= webhookDedupMaxSize {
+			clear(p.webhookDedup)
+		}
+	}
+	p.webhookDedup[key] = now.Add(webhookDedupTTL)
+	return false
+}

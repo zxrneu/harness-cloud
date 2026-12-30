@@ -151,6 +151,8 @@ func (m *Manager) ResolvePreviewURL(tenantID, previewSlug string, agent store.Ag
 	pathPrefix := fmt.Sprintf("/u/%s/p/%d/", tenantID, port)
 	if a == store.AgentPi {
 		pathPrefix = fmt.Sprintf("/u/%s/p/pi/%d/", tenantID, port)
+	} else if a == store.AgentSuperAgent {
+		pathPrefix = fmt.Sprintf("/u/%s/p/superagent/%d/", tenantID, port)
 	}
 
 	res := PreviewURLResolution{
@@ -265,6 +267,9 @@ func (m *Manager) CreatePreviewShare(ctx context.Context, tenantID string, agent
 	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
 	if agent == store.AgentPi && !m.PiAvailable() {
 		return store.PreviewShareRecord{}, "", ErrPiDisabled
+	}
+	if agent == store.AgentSuperAgent && !m.SuperAgentAvailable() {
+		return store.PreviewShareRecord{}, "", ErrSuperAgentDisabled
 	}
 	if _, err := m.EnsureTenantRecordForAgent(ctx, tenantID, agent); err != nil {
 		return store.PreviewShareRecord{}, "", err
@@ -405,7 +410,7 @@ func ParsePreviewSubdomainHost(rawHost, baseDomain string) (port int, agent stor
 		return 0, "", "", false
 	}
 	agentRaw := rest[:dash2]
-	if agentRaw != "dsh" && agentRaw != "pi" {
+	if agentRaw != "dsh" && agentRaw != "pi" && agentRaw != "superagent" {
 		return 0, "", "", false
 	}
 	slugPart := rest[dash2+1:]

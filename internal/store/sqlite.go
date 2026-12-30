@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 5
+const currentSchemaVersion = 7
 
 // sqliteTimeFormat uses fixed-width UTC RFC3339 nanoseconds so SQLite TEXT comparisons
 // match chronological order even on exact whole seconds (where time.RFC3339Nano omits ".000").
@@ -256,6 +256,33 @@ CREATE TABLE IF NOT EXISTS preview_shares (
 
 CREATE INDEX IF NOT EXISTS idx_preview_shares_tenant
 	ON preview_shares(tenant_id, agent_type, revoked_at, expires_at);
+
+CREATE TABLE IF NOT EXISTS superagent_settings (
+	tenant_id TEXT PRIMARY KEY REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+	keep_alive INTEGER NOT NULL DEFAULT 0,
+	webhook_enabled INTEGER NOT NULL DEFAULT 0,
+	github_webhook_secret TEXT NOT NULL DEFAULT '',
+	gitlab_webhook_secret TEXT NOT NULL DEFAULT '',
+	feishu_verification_token TEXT NOT NULL DEFAULT '',
+	feishu_encrypt_key TEXT NOT NULL DEFAULT '',
+	last_webhook_at TEXT,
+	last_webhook_source TEXT NOT NULL DEFAULT '',
+	last_webhook_event TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS superagent_collaborators (
+	tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+	username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+	role TEXT NOT NULL DEFAULT 'write' CHECK (role IN ('view', 'write')),
+	added_by TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (tenant_id, username)
+);
+
+CREATE INDEX IF NOT EXISTS idx_superagent_collab_username
+	ON superagent_collaborators(username);
 `
 	if _, err := db.Exec(ddl); err != nil {
 		return fmt.Errorf("store: migrate schema: %w", err)
@@ -279,6 +306,11 @@ CREATE INDEX IF NOT EXISTS idx_preview_shares_tenant
 	}
 	if userVersion < 5 {
 		if err := migrateTenantsPreviewSlug(db); err != nil {
+			return err
+		}
+	}
+	if userVersion < 7 {
+		if err := migrateSuperAgentGitLabWebhook(db); err != nil {
 			return err
 		}
 	}
@@ -336,6 +368,20 @@ func migrateUsersPiRoamSharing(db *sql.DB) error {
 	}
 	if _, err := db.Exec(`ALTER TABLE users ADD COLUMN pi_roam_sharing_enabled INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return fmt.Errorf("store: add users.pi_roam_sharing_enabled: %w", err)
+	}
+	return nil
+}
+
+func migrateSuperAgentGitLabWebhook(db *sql.DB) error {
+	hasCol, err := tableHasColumn(db, "superagent_settings", "gitlab_webhook_secret")
+	if err != nil {
+		return fmt.Errorf("store: inspect superagent_settings columns: %w", err)
+	}
+	if hasCol {
+		return nil
+	}
+	if _, err := db.Exec(`ALTER TABLE superagent_settings ADD COLUMN gitlab_webhook_secret TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("store: add superagent_settings.gitlab_webhook_secret: %w", err)
 	}
 	return nil
 }

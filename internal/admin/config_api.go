@@ -64,6 +64,12 @@ type DynamicConfigView struct {
 	PiEnabled                   bool   `json:"piEnabled"`
 	PiRoamSharingEnabled        bool   `json:"piRoamSharingEnabled"`
 	PiContainerImage            string `json:"piContainerImage"`
+	SuperAgentEnabled           bool   `json:"superAgentEnabled"`
+	SuperAgentContainerImage    string `json:"superAgentContainerImage"`
+	SuperAgentCPUMilli          int    `json:"superAgentCpuMilli"`
+	SuperAgentMemoryBytes       int64  `json:"superAgentMemoryBytes"`
+	SuperAgentMaxKeepAlive      int    `json:"superAgentMaxKeepAlive"`
+	SuperAgentWebhookMinAwake   string `json:"superAgentWebhookMinAwake"`
 	DefaultWorkspace            string `json:"defaultWorkspace"`
 	CubeSandboxTemplateID       string `json:"cubeSandboxTemplateId"`
 	LLMProxyContainerHost       string `json:"llmProxyContainerHost"`
@@ -312,6 +318,12 @@ func toDynamicConfigView(c config.Config) DynamicConfigView {
 		PiEnabled:                   c.PiEnabled,
 		PiRoamSharingEnabled:        c.PiRoamSharingEnabled,
 		PiContainerImage:            c.PiContainerImage,
+		SuperAgentEnabled:           c.SuperAgentEnabled,
+		SuperAgentContainerImage:    c.SuperAgentContainerImage,
+		SuperAgentCPUMilli:          c.SuperAgentCPUMilli,
+		SuperAgentMemoryBytes:       c.SuperAgentMemoryBytes,
+		SuperAgentMaxKeepAlive:      c.SuperAgentMaxKeepAlive,
+		SuperAgentWebhookMinAwake:   config.FormatDuration(c.SuperAgentWebhookMinAwake),
 		DefaultWorkspace:            c.DefaultWorkspace,
 		CubeSandboxTemplateID:       c.CubeSandboxTemplateID,
 		LLMProxyContainerHost:       c.LLMProxyContainerHost,
@@ -371,6 +383,15 @@ func diffContainerFields(oldCfg, newCfg config.Config) []string {
 	}
 	if oldCfg.PiContainerImage != newCfg.PiContainerImage {
 		affected = append(affected, "piContainerImage")
+	}
+	if oldCfg.SuperAgentContainerImage != newCfg.SuperAgentContainerImage {
+		affected = append(affected, "superAgentContainerImage")
+	}
+	if oldCfg.SuperAgentCPUMilli != newCfg.SuperAgentCPUMilli {
+		affected = append(affected, "superAgentCpuMilli")
+	}
+	if oldCfg.SuperAgentMemoryBytes != newCfg.SuperAgentMemoryBytes {
+		affected = append(affected, "superAgentMemoryBytes")
 	}
 	if oldCfg.LLMProxyContainerHost != newCfg.LLMProxyContainerHost {
 		affected = append(affected, "llmProxyContainerHost")

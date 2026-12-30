@@ -158,6 +158,16 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /cloud-api/v1/me/pi-home/export", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleExportPiHome))
 	mux.HandleFunc("HEAD /cloud-api/v1/me/pi-home/export", methodNotAllowed(http.MethodGet))
 	mux.HandleFunc("POST /cloud-api/v1/me/pi-home/import", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleImportPiHome))
+	mux.HandleFunc("GET /cloud-api/v1/me/superagent-home/export", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleExportSuperAgentHome))
+	mux.HandleFunc("HEAD /cloud-api/v1/me/superagent-home/export", methodNotAllowed(http.MethodGet))
+	mux.HandleFunc("POST /cloud-api/v1/me/superagent-home/import", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleImportSuperAgentHome))
+
+	// Owner-only Super-agent lifecycle, webhook verification settings, and collaborator allowlist APIs.
+	mux.HandleFunc("GET /cloud-api/v1/me/superagent/settings", h.withUser(authOpts{renew: true, blockMustChangePassword: true}, h.handleGetSuperAgentSettings))
+	mux.HandleFunc("PUT /cloud-api/v1/me/superagent/settings", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleUpdateSuperAgentSettings))
+	mux.HandleFunc("GET /cloud-api/v1/me/superagent/collaborators", h.withUser(authOpts{renew: true, blockMustChangePassword: true}, h.handleListSuperAgentCollaborators))
+	mux.HandleFunc("POST /cloud-api/v1/me/superagent/collaborators", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleUpsertSuperAgentCollaborator))
+	mux.HandleFunc("DELETE /cloud-api/v1/me/superagent/collaborators/{username}", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleRemoveSuperAgentCollaborator))
 
 	// Standalone widescreen workspace file manager UI and public static assets.
 	mux.HandleFunc("GET /files", h.handleFilesPage)
@@ -184,10 +194,11 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 type meStatusView struct {
 	orchestrator.TenantStatus
-	AllowUserLogs    bool                           `json:"allowUserLogs"`
-	PiEnabled        bool                           `json:"piEnabled"`
-	DefaultWorkspace store.WorkspaceKind            `json:"defaultWorkspace"`
-	Workspaces       map[string]store.InstanceState `json:"workspaces,omitempty"`
+	AllowUserLogs     bool                           `json:"allowUserLogs"`
+	PiEnabled         bool                           `json:"piEnabled"`
+	SuperAgentEnabled bool                           `json:"superAgentEnabled"`
+	DefaultWorkspace  store.WorkspaceKind            `json:"defaultWorkspace"`
+	Workspaces        map[string]store.InstanceState `json:"workspaces,omitempty"`
 }
 
 type meDiskUsageView struct {
@@ -207,8 +218,13 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request, principal
 		return
 	}
 	piAvail := h.manager.PiAvailable()
+	saAvail := h.manager.SuperAgentAvailable()
 	if agent == store.AgentPi && !piAvail {
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
+		return
+	}
+	if agent == store.AgentSuperAgent && !saAvail {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
 		return
 	}
 	status, err := h.manager.StatusForAgent(r.Context(), principal.TenantID, agent)
@@ -221,7 +237,10 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request, principal
 	if defWS == "" {
 		defWS = store.NormalizeWorkspaceKindOrDefault(h.manager.ConfigSnapshot().DefaultWorkspace)
 	}
-	if !piAvail && defWS != store.WorkspaceDSH {
+	if store.IsPiWorkspace(defWS) && !piAvail {
+		defWS = store.WorkspaceDSH
+	}
+	if store.IsSuperAgentWorkspace(defWS) && !saAvail {
 		defWS = store.WorkspaceDSH
 	}
 	workspaces := map[string]store.InstanceState{
@@ -241,12 +260,22 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request, principal
 			workspaces[string(store.AgentPi)] = store.StateStopped
 		}
 	}
+	if saAvail {
+		if agent == store.AgentSuperAgent {
+			workspaces[string(store.AgentSuperAgent)] = status.State
+		} else if _, running := h.manager.GetRunningForAgent(principal.TenantID, store.AgentSuperAgent); running {
+			workspaces[string(store.AgentSuperAgent)] = store.StateRunning
+		} else {
+			workspaces[string(store.AgentSuperAgent)] = store.StateStopped
+		}
+	}
 	httputil.WriteJSON(w, http.StatusOK, meStatusView{
-		TenantStatus:     status,
-		AllowUserLogs:    h.allowUserLogs.Load(),
-		PiEnabled:        piAvail,
-		DefaultWorkspace: defWS,
-		Workspaces:       workspaces,
+		TenantStatus:      status,
+		AllowUserLogs:     h.allowUserLogs.Load(),
+		PiEnabled:         piAvail,
+		SuperAgentEnabled: saAvail,
+		DefaultWorkspace:  defWS,
+		Workspaces:        workspaces,
 	})
 }
 
@@ -258,6 +287,10 @@ func (h *Handler) handleDiskUsage(w http.ResponseWriter, r *http.Request, princi
 	}
 	if agent == store.AgentPi && !h.manager.PiAvailable() {
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
+		return
+	}
+	if agent == store.AgentSuperAgent && !h.manager.SuperAgentAvailable() {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
 		return
 	}
 	// Ensure the tenant and agent instance row exist without triggering an unnecessary live guest HTTP probe.
@@ -303,6 +336,10 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request, principal a
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
 		return
 	}
+	if agent == store.AgentSuperAgent && !h.manager.SuperAgentAvailable() {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
+		return
+	}
 	tail := 200
 	if rawTail := strings.TrimSpace(r.URL.Query().Get("tail")); rawTail != "" {
 		parsed, parseErr := strconv.Atoi(rawTail)
@@ -341,6 +378,10 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request, principal 
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
 		return
 	}
+	if agent == store.AgentSuperAgent && !h.manager.SuperAgentAvailable() {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
+		return
+	}
 	if _, err := h.manager.EnsureRunningForAgent(r.Context(), principal.TenantID, agent); err != nil {
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
 		return
@@ -357,6 +398,10 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request, principal a
 	}
 	if agent == store.AgentPi && !h.manager.PiAvailable() {
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
+		return
+	}
+	if agent == store.AgentSuperAgent && !h.manager.SuperAgentAvailable() {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
 		return
 	}
 	force := r.URL.Query().Get("force") == "1"
@@ -380,6 +425,10 @@ func (h *Handler) handleRestart(w http.ResponseWriter, r *http.Request, principa
 	}
 	if agent == store.AgentPi && !h.manager.PiAvailable() {
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
+		return
+	}
+	if agent == store.AgentSuperAgent && !h.manager.SuperAgentAvailable() {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
 		return
 	}
 	force := r.URL.Query().Get("force") == "1"
@@ -434,17 +483,29 @@ func (h *Handler) handleExportPiHome(w http.ResponseWriter, r *http.Request, pri
 	h.exportAgentHome(w, r, principal, store.AgentPi)
 }
 
+func (h *Handler) handleExportSuperAgentHome(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	h.exportAgentHome(w, r, principal, store.AgentSuperAgent)
+}
+
 func (h *Handler) exportAgentHome(w http.ResponseWriter, r *http.Request, principal auth.Principal, agent store.AgentType) {
 	if agent == store.AgentPi && !h.manager.PiAvailable() {
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
 		return
 	}
+	if agent == store.AgentSuperAgent && !h.manager.SuperAgentAvailable() {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
+		return
+	}
 	force := r.URL.Query().Get("force") == "1"
 	dotDir := ".dsh"
 	filenamePrefix := "dsh-home-"
-	if agent == store.AgentPi {
+	switch agent {
+	case store.AgentPi:
 		dotDir = ".pi"
 		filenamePrefix = "pi-home-"
+	case store.AgentSuperAgent:
+		dotDir = ".dsh"
+		filenamePrefix = "superagent-home-"
 	}
 	lw := &lazyArchiveWriter{
 		w:        w,
@@ -502,9 +563,17 @@ func (h *Handler) handleImportPiHome(w http.ResponseWriter, r *http.Request, pri
 	h.importAgentHome(w, r, principal, store.AgentPi)
 }
 
+func (h *Handler) handleImportSuperAgentHome(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	h.importAgentHome(w, r, principal, store.AgentSuperAgent)
+}
+
 func (h *Handler) importAgentHome(w http.ResponseWriter, r *http.Request, principal auth.Principal, agent store.AgentType) {
 	if agent == store.AgentPi && !h.manager.PiAvailable() {
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
+		return
+	}
+	if agent == store.AgentSuperAgent && !h.manager.SuperAgentAvailable() {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
 		return
 	}
 	force := r.URL.Query().Get("force") == "1"

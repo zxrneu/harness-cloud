@@ -5,7 +5,9 @@ export const POLL_INTERVAL_MS = 5000;
 export const TENANT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 
 export function normalizeAgentType(agent?: string): AgentType {
-  return agent === 'pi' ? 'pi' : 'dsh';
+  if (agent === 'pi') return 'pi';
+  if (agent === 'superagent') return 'superagent';
+  return 'dsh';
 }
 
 export function instanceKey(tenantId: string, agent?: string): string {
@@ -13,7 +15,10 @@ export function instanceKey(tenantId: string, agent?: string): string {
 }
 
 export function agentBadgeLabel(agent?: string): string {
-  return normalizeAgentType(agent) === 'pi' ? 'Pi' : 'DSH';
+  const norm = normalizeAgentType(agent);
+  if (norm === 'pi') return 'Pi';
+  if (norm === 'superagent') return 'SuperAgent';
+  return 'DSH';
 }
 
 export interface QuotaBarState {

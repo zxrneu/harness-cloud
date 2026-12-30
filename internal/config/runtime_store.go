@@ -41,6 +41,12 @@ type DynamicOverrides struct {
 	PiEnabled                  *bool   `json:"piEnabled,omitempty"`
 	PiRoamSharingEnabled       *bool   `json:"piRoamSharingEnabled,omitempty"`
 	PiContainerImage           *string `json:"piContainerImage,omitempty"`
+	SuperAgentEnabled          *bool   `json:"superAgentEnabled,omitempty"`
+	SuperAgentContainerImage   *string `json:"superAgentContainerImage,omitempty"`
+	SuperAgentCPUMilli         *int    `json:"superAgentCpuMilli,omitempty"`
+	SuperAgentMemoryBytes      *int64  `json:"superAgentMemoryBytes,omitempty"`
+	SuperAgentMaxKeepAlive     *int    `json:"superAgentMaxKeepAlive,omitempty"`
+	SuperAgentWebhookMinAwake  *string `json:"superAgentWebhookMinAwake,omitempty"`
 	DefaultWorkspace           *string `json:"defaultWorkspace,omitempty"`
 	CubeSandboxTemplateID      *string `json:"cubeSandboxTemplateId,omitempty"`
 	LLMProxyContainerHost      *string `json:"llmProxyContainerHost,omitempty"`
@@ -85,15 +91,16 @@ var (
 	boolPtrType   = reflect.TypeOf((*bool)(nil))
 
 	durationOverrideKeys = map[string]bool{
-		"idleTimeout":        true,
-		"idleCheckInterval":  true,
-		"scheduleWakeLead":   true,
-		"scheduleMinAwake":   true,
-		"bootTimeout":        true,
-		"wakeHoldTimeout":    true,
-		"stopGracePeriod":    true,
-		"sessionTtl":         true,
-		"rememberSessionTtl": true,
+		"idleTimeout":               true,
+		"idleCheckInterval":         true,
+		"scheduleWakeLead":          true,
+		"scheduleMinAwake":          true,
+		"bootTimeout":               true,
+		"wakeHoldTimeout":           true,
+		"stopGracePeriod":           true,
+		"superAgentWebhookMinAwake": true,
+		"sessionTtl":                true,
+		"rememberSessionTtl":        true,
 	}
 
 	overrideFields     []overrideFieldMeta
@@ -395,6 +402,7 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		{"bootTimeout", time.Second, norm.BootTimeout, &merged.BootTimeout},
 		{"wakeHoldTimeout", time.Second, norm.WakeHoldTimeout, &merged.WakeHoldTimeout},
 		{"stopGracePeriod", time.Second, norm.StopGracePeriod, &merged.StopGracePeriod},
+		{"superAgentWebhookMinAwake", 10 * time.Second, norm.SuperAgentWebhookMinAwake, &merged.SuperAgentWebhookMinAwake},
 		{"sessionTtl", 5 * time.Minute, norm.SessionTTL, &merged.SessionTTL},
 		{"rememberSessionTtl", 5 * time.Minute, norm.RememberSessionTTL, &merged.RememberSessionTTL},
 	}
@@ -460,20 +468,54 @@ func MergeAndValidate(base Config, overrides DynamicOverrides) (DynamicOverrides
 		*norm.PiContainerImage = v
 		merged.PiContainerImage = v
 	}
+	applyBool(norm.SuperAgentEnabled, &merged.SuperAgentEnabled)
+	if norm.SuperAgentContainerImage != nil {
+		v := strings.TrimSpace(*norm.SuperAgentContainerImage)
+		if v == "" || strings.HasPrefix(v, "-") || strings.ContainsAny(v, " \t\r\n") {
+			return DynamicOverrides{}, Config{}, errors.New("superAgentContainerImage must be a non-empty OCI image reference without leading '-' or whitespace")
+		}
+		*norm.SuperAgentContainerImage = v
+		merged.SuperAgentContainerImage = v
+	}
+	if norm.SuperAgentCPUMilli != nil {
+		v := *norm.SuperAgentCPUMilli
+		if v != 0 && (v < 100 || v > 256000) {
+			return DynamicOverrides{}, Config{}, errors.New("superAgentCpuMilli must be 0 (inherit) or between 100 and 256000 (0.1–256 vCPU)")
+		}
+		merged.SuperAgentCPUMilli = v
+	}
+	if norm.SuperAgentMemoryBytes != nil {
+		v := *norm.SuperAgentMemoryBytes
+		if v != 0 && v < 64*1024*1024 {
+			return DynamicOverrides{}, Config{}, errors.New("superAgentMemoryBytes must be 0 (inherit) or at least 64 MiB")
+		}
+		merged.SuperAgentMemoryBytes = v
+	}
+	if err := applyRange(norm.SuperAgentMaxKeepAlive, &merged.SuperAgentMaxKeepAlive, 0, 10000, "superAgentMaxKeepAlive must be between 0 (unlimited) and 10000"); err != nil {
+		return DynamicOverrides{}, Config{}, err
+	}
 	if norm.DefaultWorkspace != nil {
 		v := strings.ToLower(strings.TrimSpace(*norm.DefaultWorkspace))
-		if v != "dsh" && v != "pi-web" && v != "pi-roam" {
-			return DynamicOverrides{}, Config{}, errors.New("defaultWorkspace must be one of dsh, pi-web, or pi-roam")
+		if v != "dsh" && v != "pi-web" && v != "pi-roam" && v != "superagent" {
+			return DynamicOverrides{}, Config{}, errors.New("defaultWorkspace must be one of dsh, pi-web, pi-roam, or superagent")
 		}
 		*norm.DefaultWorkspace = v
 		merged.DefaultWorkspace = v
 	}
-	if merged.DefaultWorkspace != "dsh" {
+	if merged.DefaultWorkspace == "pi-web" || merged.DefaultWorkspace == "pi-roam" {
 		if !merged.PiEnabled {
 			return DynamicOverrides{}, Config{}, errors.New("defaultWorkspace requires piEnabled=true when set to pi-web or pi-roam")
 		}
 		if merged.Driver != "podman" {
 			return DynamicOverrides{}, Config{}, errors.New("defaultWorkspace requires driver=podman when set to pi-web or pi-roam")
+		}
+	}
+	if merged.DefaultWorkspace == "superagent" {
+		if !merged.SuperAgentEnabled {
+			return DynamicOverrides{}, Config{}, errors.New("defaultWorkspace requires superAgentEnabled=true when set to superagent")
+		}
+		if merged.Driver != "podman" && merged.Driver != "local" {
+			return DynamicOverrides{}, Config{}, errors.New("defaultWorkspace requires driver=podman or local when set to superagent")
 		}
 	}
 	if norm.CubeSandboxTemplateID != nil {

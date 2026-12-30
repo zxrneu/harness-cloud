@@ -8,6 +8,16 @@ import { timingSafeEqual } from 'node:crypto';
 import { readFileSync, unlinkSync } from 'node:fs';
 import { inspectCloudGuestStatus } from './activity.js';
 import {
+    CLOUD_COLLABORATOR_PRINCIPAL_KIND,
+    CollaboratorPeerRegistry,
+    DEFAULT_ACTOR_HEADER,
+    DEFAULT_PEER_REVOKE_PATH,
+    DEFAULT_ROLE_HEADER,
+    createCollaboratorAccessPolicy,
+    isValidActorName,
+    isValidCollaboratorRole,
+} from './collaborator-access.js';
+import {
     DEFAULT_PORTS_PATH,
     DEFAULT_PORT_PROXY_PREFIX,
     DEFAULT_PORT_WS_PATH,
@@ -107,11 +117,57 @@ export function apply(ctx, config) {
     const resolved = resolveConfig(config);
     const headerName = resolved.secretHeader;
     const expectedSecret = loadGatewaySecret(resolved.secretFile, resolved.unlinkSecretFile);
-    const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } });
+    const ownerPeer = ctx.connection.createPeer({ principal: { kind: 'owner' } });
+    let remoteAccessService;
+    const getRemoteAccess = () => {
+        if (remoteAccessService)
+            return remoteAccessService;
+        const svc = typeof ctx.get === 'function' ? ctx.get('remoteAccess') : ctx.remoteAccess;
+        if (svc)
+            remoteAccessService = svc;
+        return remoteAccessService;
+    };
+    const collaboratorPeers = new CollaboratorPeerRegistry(ctx.connection, getRemoteAccess);
+    const mountPolicy = (targetCtx) => {
+        const ra = getRemoteAccess();
+        if (ra && typeof ra.registerPolicy === 'function') {
+            try {
+                ra.registerPolicy(CLOUD_COLLABORATOR_PRINCIPAL_KIND, createCollaboratorAccessPolicy(targetCtx));
+            }
+            catch {
+                // Policy already registered or remoteAccess unavailable in minimal test host.
+            }
+        }
+    };
+    if (getRemoteAccess()) {
+        mountPolicy(ctx);
+    }
+    else if (typeof ctx.inject === 'function') {
+        ctx.inject(['remoteAccess'], (scopedCtx) => {
+            remoteAccessService = undefined;
+            mountPolicy(scopedCtx);
+        });
+    }
+    if (typeof ctx.effect === 'function') {
+        ctx.effect(() => () => {
+            collaboratorPeers.disposeAll();
+        });
+    }
     ctx.connection.authentication.register({
         authenticate(request) {
             const candidate = readSingleHeader(request.headers, headerName);
-            return matchesSecret(candidate, expectedSecret) ? peer : undefined;
+            if (!matchesSecret(candidate, expectedSecret))
+                return undefined;
+            const role = readSingleHeader(request.headers, DEFAULT_ROLE_HEADER);
+            if (!role || role === 'owner')
+                return ownerPeer;
+            if (isValidCollaboratorRole(role)) {
+                const actor = readSingleHeader(request.headers, DEFAULT_ACTOR_HEADER);
+                if (isValidActorName(actor)) {
+                    return collaboratorPeers.resolvePeer(actor, role);
+                }
+            }
+            return undefined;
         },
     });
     if (typeof ctx.on === 'function') {
@@ -119,6 +175,7 @@ export function apply(ctx, config) {
             const pathname = request?.url?.pathname || '';
             if (pathname !== DEFAULT_PORTS_PATH &&
                 pathname !== DEFAULT_PORT_WS_PATH &&
+                pathname !== DEFAULT_PEER_REVOKE_PATH &&
                 !pathname.startsWith(DEFAULT_PORT_PROXY_PREFIX)) {
                 return undefined;
             }
@@ -126,6 +183,60 @@ export function apply(ctx, config) {
             return matchesSecret(candidate, expectedSecret) ? { kind: 'allow' } : { kind: 'deny', status: 401 };
         }, { prepend: true });
     }
+    ctx.webServer.register({
+        kind: 'exact',
+        path: DEFAULT_PEER_REVOKE_PATH,
+        auth: 'anonymous',
+        handler: async (req, res) => {
+            if (req.method !== 'POST') {
+                res.writeHead(405, { allow: 'POST', 'cache-control': 'no-store' });
+                res.end();
+                return;
+            }
+            const candidate = readSingleHeader(req.headers, headerName);
+            if (!matchesSecret(candidate, expectedSecret)) {
+                res.writeHead(401, { 'cache-control': 'no-store' });
+                res.end();
+                return;
+            }
+            const chunks = [];
+            let total = 0;
+            for await (const chunk of req) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                total += buf.length;
+                if (total > 8192) {
+                    res.writeHead(413, { 'cache-control': 'no-store' });
+                    res.end();
+                    return;
+                }
+                chunks.push(buf);
+            }
+            let actor = '';
+            try {
+                const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                if (typeof parsed?.actor === 'string')
+                    actor = parsed.actor.trim();
+            }
+            catch {
+                res.writeHead(400, { 'cache-control': 'no-store' });
+                res.end();
+                return;
+            }
+            if (!isValidActorName(actor)) {
+                res.writeHead(400, { 'cache-control': 'no-store' });
+                res.end();
+                return;
+            }
+            const revoked = collaboratorPeers.revokeActor(actor);
+            const body = JSON.stringify({ revoked, actor });
+            res.writeHead(200, {
+                'content-type': 'application/json; charset=utf-8',
+                'content-length': String(Buffer.byteLength(body)),
+                'cache-control': 'no-store',
+            });
+            res.end(body);
+        },
+    });
     ctx.webServer.register({
         kind: 'exact',
         path: resolved.statusPath,

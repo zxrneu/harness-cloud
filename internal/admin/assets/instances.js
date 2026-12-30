@@ -152,8 +152,15 @@ export function initInstancesModule(deps) {
             const key = instanceKey(inst.tenantId, agent);
             const busy = busyInstances.has(key) || Boolean(inst.quiesced);
             const selected = drawer.isOpenFor(inst.tenantId, agent);
-            const agentChipClass = agent === 'pi' ? 'chip chip-nextboot' : 'chip chip-muted';
-            const agentChip = `<span class="${agentChipClass}">${esc(agentBadgeLabel(agent))}</span>`;
+            const agentChipClass = agent === 'pi' ? 'chip chip-nextboot' : agent === 'superagent' ? 'chip chip-immediate' : 'chip chip-muted';
+            const saBadges = agent === 'superagent'
+                ? (inst.keepAlive ? '<span class="chip chip-immediate" title="已开启常驻（免空闲休眠）">常驻</span>' : '') +
+                    (inst.webhookEnabled ? '<span class="chip chip-nextboot" title="已开启 Webhook 唤醒">Webhook</span>' : '') +
+                    (inst.collaboratorCount && inst.collaboratorCount > 0
+                        ? `<span class="chip chip-muted" title="已授权协作者人数">协作 ${inst.collaboratorCount}</span>`
+                        : '')
+                : '';
+            const agentChip = `<span class="${agentChipClass}">${esc(agentBadgeLabel(agent))}</span>${saBadges}`;
             const actSummary = buildActivityChip(inst);
             const probeWarn = inst.state === 'running' && inst.probeOk === false
                 ? '<span class="chip chip-override" title="状态探针超时或未响应">探针异常</span>'
@@ -317,6 +324,7 @@ export function initInstancesModule(deps) {
     const modals = createInstanceModals({
         getDefaults: () => ({ tokenQuota: defaultTokenQuota, diskQuotaBytes: defaultDiskQuotaBytes }),
         isPiAvailable: () => Boolean(data?.piAvailable),
+        isSuperAgentAvailable: () => Boolean(data?.superAgentAvailable),
         onMutated: () => loadInstances({ silent: true }),
         onTenantDeleted: (tenantId) => {
             drawer.invalidateDiskCache(tenantId);

@@ -182,12 +182,30 @@ export function createInstanceDrawer(deps: InstanceDrawerDeps): InstanceDrawerCo
     const publicUrl =
       agent === 'pi'
         ? `${baseUrl || ''}/w/pi-web  |  ${baseUrl || ''}/w/pi-roam`
-        : baseUrl
-          ? `${baseUrl}/u/${inst.tenantId}/`
-          : `/u/${inst.tenantId}/`;
+        : agent === 'superagent'
+          ? baseUrl
+            ? `${baseUrl}/s/${inst.tenantId}/`
+            : `/s/${inst.tenantId}/`
+          : baseUrl
+            ? `${baseUrl}/u/${inst.tenantId}/`
+            : `/u/${inst.tenantId}/`;
+    const engineLabel =
+      agent === 'pi'
+        ? 'Pi Agent (Pi Web / Pi Roam)'
+        : agent === 'superagent'
+          ? 'DeepSeek Super-agent (superagent)'
+          : 'DeepSeek Harness (DSH)';
+    const saMetaRows =
+      agent === 'superagent'
+        ? kvRow('常驻模式 (Keep-Alive)', inst.keepAlive ? '已开启（免空闲休眠）' : '关闭（按空闲策略休眠）') +
+          kvRow('Webhook 唤醒', inst.webhookEnabled ? '已启用' : '未启用') +
+          kvRow('最近 Webhook', inst.lastWebhookAt ? formatAbsoluteTime(inst.lastWebhookAt) : '无') +
+          kvRow('授权协作者数', `${inst.collaboratorCount ?? 0} 人`)
+        : '';
     byId<HTMLDivElement>('drawer-meta-kv').innerHTML =
-      kvRow('引擎类型', agent === 'pi' ? 'Pi Agent (Pi Web / Pi Roam)' : 'DeepSeek Harness (DSH)') +
+      kvRow('引擎类型', engineLabel) +
       kvRow('访问入口', publicUrl) +
+      saMetaRows +
       kvRow('Runtime ID', inst.runtimeId || '—') +
       kvRow('内部 Endpoint', inst.endpoint || '—') +
       kvRow('数据卷路径', inst.volumePath || '—') +

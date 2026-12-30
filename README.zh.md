@@ -33,15 +33,16 @@ flowchart LR
 | 工作区引擎 | 切换入口 | 特点 |
 |---|---|---|
 | **DeepSeek Harness (`dsh`)** | `/w/dsh` | 运行标准未分叉 `dsh --profile web`，兼容桌面端 `.dsh` 数据，支持 Browser Bridge |
+| **DeepSeek Super-agent (`superagent`)** | `/w/superagent` (`/s/<tenant>/`) | 运行独立 `dsh --profile superagent`，内置 `gh` CLI、Keep-Alive 常驻 + GitHub/飞书 Webhook 唤醒，支持基于 DSH `remoteAccess` 的 `view`/`write` 协作者强隔离 |
 | **Pi Web** | `/w/pi-web` | `@earendil-works/pi-coding-agent` Web 界面，与 DSH 共享 `/workspace` 及平台模型目录 |
 | **Pi Roam** | `/w/pi-roam` | 官方 Pi Roam 工作区，支持自动 Owner 登录与按需开启的邀请协作 |
 
 | 运行时后端 | 启动参数 | 适用场景 |
 |---|---|---|
-| **Podman / Docker** | `--driver podman` | 团队自托管默认推荐（完整支持 DSH + Pi Agent 双引擎） |
+| **Podman / Docker** | `--driver podman` | 团队自托管默认推荐（完整支持 DSH + Pi Agent + Super-agent 引擎） |
 | **Firecracker MicroVM** | `--driver firecracker` | 需要 Linux KVM 虚拟机级内核隔离的场景 |
 | **CubeSandbox MicroVM** | `--driver cubesandbox` | 将租户 MicroVM 托管到远程 E2B 兼容 CubeSandbox 集群 |
-| **本地进程模式** | `--driver local` | macOS / Linux 上免构建容器镜像，快速本地调试 DSH |
+| **本地进程模式** | `--driver local` | macOS / Linux 上免构建容器镜像，快速本地调试 DSH 与 Super-agent |
 
 ## 快速开始（Podman / Docker）
 
@@ -69,6 +70,14 @@ podman build \
 podman build \
   -f images/Containerfile.pi \
   -t localhost/harness-cloud-pi:latest \
+  .
+
+# 可选：构建 DeepSeek Super-agent 衍生镜像（基于 harness-cloud-dsh 叠加 gh CLI 与 dsh-superagent 插件）
+podman build \
+  -f images/Containerfile.superagent \
+  --build-arg BASE_IMAGE=localhost/harness-cloud-dsh:latest \
+  --build-context superagent=/path/to/dsh-superagent-prototype \
+  -t localhost/harness-cloud-superagent:latest \
   .
 ```
 
@@ -102,7 +111,7 @@ go run ./cmd/harness-cloud \
 | **部署运维** | [运行时驱动原理与选型](docs/runtime-drivers.zh.md) | `local`、`podman`、`firecracker` 驱动实现原理、对比与选型建议 |
 | **部署运维** | [CubeSandbox 驱动指南](docs/cubesandbox-driver.zh.md) | 远程 MicroVM 模板制作、防火墙护栏与运维流程 |
 | **管理使用** | [管理控制台与模型管理指南](docs/admin-guide.zh.md) | `/admin` 实例运维、动态配置中心、统一 LLM 目录与 `/account` 自助台 |
-| **配置清单** | [配置参考与生产检查清单](docs/configuration.zh.md) | 全量 CLI/环境变量、37 项热更新字段、数据目录、生产清单与 `dsh-cloud` 平滑升级 |
+| **配置清单** | [配置参考与生产检查清单](docs/configuration.zh.md) | 全量 CLI/环境变量、43 项热更新字段、数据目录、生产清单与 `dsh-cloud` 平滑升级 |
 | **接口参考** | [HTTP 路由与 API 参考](docs/api.zh.md) | 网关路由、租户自助 Portal API（`/cloud-api/v1/me/*`）与管理员 REST API |
 | **架构开发** | [架构细节与本地开发指南](docs/development.zh.md) | 架构要点、仓库目录结构、`--driver local`、`make check` 与 Firecracker rootfs 构建 |
 | **扩展组件** | [DSH Browser Bridge](dsh-browser-bridge/README.md) | 本地 Chrome 浏览器安全桥接扩展与插件使用说明 |

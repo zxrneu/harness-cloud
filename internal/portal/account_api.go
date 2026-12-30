@@ -14,27 +14,32 @@ import (
 )
 
 type profileView struct {
-	Username                 string              `json:"username"`
-	TenantID                 string              `json:"tenantId"`
-	DisplayName              string              `json:"displayName"`
-	Email                    string              `json:"email"`
-	DefaultWorkspace         store.WorkspaceKind `json:"defaultWorkspace"`
-	PiEnabled                bool                `json:"piEnabled"`
-	PiRoamSharingEnabled     bool                `json:"piRoamSharingEnabled"`
-	NodePiRoamSharingEnabled bool                `json:"nodePiRoamSharingEnabled"`
-	MustChangePassword       bool                `json:"mustChangePassword"`
-	LastLoginAt              *time.Time          `json:"lastLoginAt,omitempty"`
-	CreatedAt                time.Time           `json:"createdAt"`
-	WorkspaceURL             string              `json:"workspaceUrl"`
+	Username                 string                          `json:"username"`
+	TenantID                 string                          `json:"tenantId"`
+	DisplayName              string                          `json:"displayName"`
+	Email                    string                          `json:"email"`
+	DefaultWorkspace         store.WorkspaceKind             `json:"defaultWorkspace"`
+	PiEnabled                bool                            `json:"piEnabled"`
+	SuperAgentEnabled        bool                            `json:"superAgentEnabled"`
+	PiRoamSharingEnabled     bool                            `json:"piRoamSharingEnabled"`
+	NodePiRoamSharingEnabled bool                            `json:"nodePiRoamSharingEnabled"`
+	MustChangePassword       bool                            `json:"mustChangePassword"`
+	LastLoginAt              *time.Time                      `json:"lastLoginAt,omitempty"`
+	CreatedAt                time.Time                       `json:"createdAt"`
+	WorkspaceURL             string                          `json:"workspaceUrl"`
+	SharedSuperAgents        []store.SharedSuperAgentSummary `json:"sharedSuperAgents,omitempty"`
 }
 
 func (h *Handler) buildProfileView(user store.UserRecord) profileView {
 	piAvail := h.manager != nil && h.manager.PiAvailable()
+	saAvail := h.manager != nil && h.manager.SuperAgentAvailable()
 	nodeSharing := piAvail && h.manager.ConfigSnapshot().PiRoamSharingEnabled
 	defWS := store.NormalizeWorkspaceKindOrDefault(user.DefaultWorkspace)
 	wsURL := "/u/" + user.Username + "/"
-	if defWS != store.WorkspaceDSH && piAvail {
+	if store.IsPiWorkspace(defWS) && piAvail {
 		wsURL = "/w/" + string(defWS)
+	} else if store.IsSuperAgentWorkspace(defWS) && saAvail {
+		wsURL = "/w/superagent"
 	}
 	return profileView{
 		Username:                 user.Username,
@@ -43,6 +48,7 @@ func (h *Handler) buildProfileView(user store.UserRecord) profileView {
 		Email:                    user.Email,
 		DefaultWorkspace:         defWS,
 		PiEnabled:                piAvail,
+		SuperAgentEnabled:        saAvail,
 		PiRoamSharingEnabled:     user.PiRoamSharingEnabled,
 		NodePiRoamSharingEnabled: nodeSharing,
 		MustChangePassword:       user.MustChangePassword,
@@ -87,8 +93,14 @@ func (h *Handler) handleGetProfile(w http.ResponseWriter, r *http.Request, princ
 		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
+	pv := h.buildProfileView(user)
+	if h.manager != nil && h.manager.SuperAgentAvailable() {
+		if shared, sErr := h.manager.ListSharedSuperAgentsForUser(r.Context(), principal.TenantID); sErr == nil {
+			pv.SharedSuperAgents = shared
+		}
+	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
-		"profile": h.buildProfileView(user),
+		"profile": pv,
 	})
 }
 
@@ -135,8 +147,12 @@ func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request, pr
 			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 			return
 		}
-		if ws != store.WorkspaceDSH && (h.manager == nil || !h.manager.PiAvailable()) {
+		if store.IsPiWorkspace(ws) && (h.manager == nil || !h.manager.PiAvailable()) {
 			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
+			return
+		}
+		if store.IsSuperAgentWorkspace(ws) && (h.manager == nil || !h.manager.SuperAgentAvailable()) {
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
 			return
 		}
 		wsPtr = &ws

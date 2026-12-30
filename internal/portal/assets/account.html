@@ -35,6 +35,7 @@
         <a id="btn-open-workspace" href="/u/{{USERNAME}}/" class="btn btn-primary">进入工作区</a>
         <a id="btn-open-pi-web" href="/w/pi-web" class="btn btn-secondary" hidden>Pi Web</a>
         <a id="btn-open-pi-roam" href="/w/pi-roam" class="btn btn-secondary" hidden>Pi Roam</a>
+        <a id="btn-open-superagent" href="/w/superagent" class="btn btn-secondary" hidden>SuperAgent</a>
         <form method="POST" action="/auth/logout" style="margin:0;">
           <button type="submit" class="btn btn-secondary">退出登录</button>
         </form>
@@ -58,7 +59,8 @@
           <div class="btn-group">
             <div id="agent-tabs" class="theme-switcher" role="group" aria-label="选择工作区引擎" hidden>
               <button type="button" class="theme-btn" data-agent="dsh" aria-pressed="true">DSH</button>
-              <button type="button" class="theme-btn" data-agent="pi" aria-pressed="false">Pi Agent</button>
+              <button type="button" class="theme-btn" data-agent="pi" aria-pressed="false" hidden>Pi Agent</button>
+              <button type="button" class="theme-btn" data-agent="superagent" aria-pressed="false" hidden>SuperAgent</button>
             </div>
             <button type="button" id="btn-refresh-status" class="btn btn-secondary btn-sm">刷新状态</button>
           </div>
@@ -151,6 +153,59 @@
 
     <!-- Row 2: Workspace Files & Logs -->
     <div class="acct-stack">
+      <section id="shared-superagents-card" class="card" aria-labelledby="shared-sa-heading" hidden>
+        <h2 id="shared-sa-heading">共享给我的 SuperAgent 协作面板</h2>
+        <p class="card-sub">其他租户授权你协作访问的 SuperAgent 面板（按 <code>view</code>/<code>write</code> 角色经 DSH <code>remoteAccess</code> 强隔离，无容器终端权限）。</p>
+        <div id="shared-sa-list" class="session-list"></div>
+      </section>
+
+      <section id="superagent-card" class="card" aria-labelledby="sa-heading" hidden>
+        <div class="card-head-row" style="margin-bottom:0.5rem;">
+          <div>
+            <h2 id="sa-heading">SuperAgent 生命周期、Webhook 唤醒与协作者</h2>
+            <p class="card-sub" style="margin-bottom:0;">独立容器运行 <code>dsh --profile superagent</code>（面板入口 <code>/s/{{USERNAME}}/</code>）；支持常驻（Keep-Alive）与 Webhook 按需唤醒双模式。</p>
+          </div>
+          <a href="/s/{{USERNAME}}/" class="btn btn-primary btn-sm">打开 SuperAgent 面板</a>
+        </div>
+        <div id="sa-msg" class="inline-msg" hidden></div>
+        <div class="field" style="margin-top:0.75rem;">
+          <label style="display:flex;align-items:center;gap:0.5rem;cursor:pointer;">
+            <input id="sa-keep-alive" type="checkbox" style="width:auto;margin:0;" />
+            <span>开启常驻模式（Keep-Alive）：跳过空闲休眠并在节点重启后自动恢复</span>
+          </label>
+        </div>
+        <div class="field">
+          <label style="display:flex;align-items:center;gap:0.5rem;cursor:pointer;">
+            <input id="sa-webhook-enabled" type="checkbox" style="width:auto;margin:0;" />
+            <span>启用宿主机 Webhook 验签唤醒（GitHub / GitLab / 飞书事件毫秒级接单并唤醒休眠实例）</span>
+          </label>
+        </div>
+        <div class="stat-row"><span class="stat-label">GitHub Webhook URL</span><code id="sa-gh-url" class="stat-val">—</code></div>
+        <div class="stat-row"><span class="stat-label">GitLab Webhook URL</span><code id="sa-gl-url" class="stat-val">—</code></div>
+        <div class="stat-row"><span class="stat-label">飞书 Webhook URL</span><code id="sa-fs-url" class="stat-val">—</code></div>
+        <div class="stat-row"><span class="stat-label">最近 Webhook 唤醒</span><span id="sa-last-wh" class="stat-val">无</span></div>
+        <div class="btn-group" style="margin-top:0.75rem;">
+          <button type="button" id="btn-sa-save" class="btn btn-primary btn-sm">保存设置</button>
+          <button type="button" id="btn-sa-gen-gh" class="btn btn-secondary btn-sm">生成/轮换 GitHub Secret</button>
+          <button type="button" id="btn-sa-gen-gl" class="btn btn-secondary btn-sm">生成/轮换 GitLab Token</button>
+          <button type="button" id="btn-sa-gen-fs" class="btn btn-secondary btn-sm">生成/轮换飞书 Token</button>
+        </div>
+        <div id="sa-gen-secret-box" class="alert alert-warn" style="margin-top:0.75rem;margin-bottom:0;" hidden></div>
+        <div style="margin-top:1rem;padding-top:1rem;border-top:1px solid var(--border);">
+          <strong style="display:block;font-size:0.88rem;margin-bottom:0.4rem;">协作者白名单（容器内经 DSH remoteAccess 隔离）</strong>
+          <p class="field-hint" style="margin-top:0;"><code>view</code> 仅允许只读查看面板与会话；<code>write</code> 允许审批 Ticket 与协作交互；两档均禁用终端、插件管理与宿主机控制面操作。</p>
+          <div class="btn-group" style="margin-bottom:0.65rem;">
+            <input id="sa-collab-username" type="text" maxlength="64" placeholder="输入平台用户名（如 bob）" style="max-width:220px;" />
+            <select id="sa-collab-role" class="select-input" aria-label="协作者角色">
+              <option value="write" selected>协作审批 (write)</option>
+              <option value="view">只读查看 (view)</option>
+            </select>
+            <button type="button" id="btn-sa-add-collab" class="btn btn-secondary btn-sm">添加/更新协作者</button>
+          </div>
+          <div id="sa-collab-list" class="session-list"></div>
+        </div>
+      </section>
+
       <section class="card" aria-labelledby="ws-files-heading">
         <div class="card-head-row" style="margin-bottom:0;">
           <div>
@@ -204,8 +259,9 @@
             <label for="default-workspace">默认进入工作区</label>
             <select id="default-workspace" name="defaultWorkspace">
               <option value="dsh">DeepSeek Harness（DSH）</option>
-              <option value="pi-web">Pi Agent · Pi Web</option>
-              <option value="pi-roam">Pi Agent · Pi Roam</option>
+              <option value="pi-web" id="opt-ws-pi-web">Pi Agent · Pi Web</option>
+              <option value="pi-roam" id="opt-ws-pi-roam">Pi Agent · Pi Roam</option>
+              <option value="superagent" id="opt-ws-superagent" hidden>DeepSeek Super-agent</option>
             </select>
           </div>
           <div class="field" id="pi-roam-sharing-field" hidden>

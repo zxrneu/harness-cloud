@@ -18,10 +18,11 @@ import (
 
 // LocalConfig configures LocalProcessDriver for macOS/host development without Linux native container addons.
 type LocalConfig struct {
-	DataDir   string
-	RepoRoot  string // path to unmodified deepseek-harness repository
-	CloudRoot string // path to standalone dsh-cloud repository containing images/ and guest-plugin/
-	NodeBin   string
+	DataDir            string
+	RepoRoot           string // path to unmodified deepseek-harness repository
+	CloudRoot          string // path to standalone dsh-cloud repository containing images/ and guest-plugin/
+	SuperAgentRepoRoot string // optional local path to built dsh-superagent plugin checkout
+	NodeBin            string
 }
 
 type localProc struct {
@@ -53,10 +54,44 @@ func NewLocalProcessDriver(cfg LocalConfig) *LocalProcessDriver {
 // Name returns "local".
 func (d *LocalProcessDriver) Name() string { return "local" }
 
+// SupportsAgent reports whether LocalProcessDriver supports agentType ("dsh" and "superagent").
+func (d *LocalProcessDriver) SupportsAgent(agentType string) bool {
+	a := normalizeRuntimeAgent(agentType)
+	return a == "dsh" || a == "superagent"
+}
+
 // EnsureVolume creates the tenant's isolated home and shared workspace directories with 0700 permissions.
-func (d *LocalProcessDriver) EnsureVolume(_ context.Context, tenantID string, _ int64) (string, error) {
+func (d *LocalProcessDriver) EnsureVolume(ctx context.Context, tenantID string, quotaBytes int64) (string, error) {
+	return d.EnsureAgentVolume(ctx, tenantID, "dsh", quotaBytes)
+}
+
+// EnsureAgentVolume creates the tenant's isolated home directory for agentType ("dsh" -> home, "superagent" -> superagent-home)
+// along with the shared tenant workspaces directory.
+func (d *LocalProcessDriver) EnsureAgentVolume(_ context.Context, tenantID string, agentType string, _ int64) (string, error) {
 	tenantDir := filepath.Join(d.cfg.DataDir, "tenants", tenantID)
-	return ensureTenantVolumeTree("local", tenantDir, nil)
+	switch normalizeRuntimeAgent(agentType) {
+	case "superagent":
+		return ensureSuperAgentTenantVolumeTree("local", tenantDir, nil)
+	case "pi":
+		return "", fmt.Errorf("local: unsupported agent type %q", agentType)
+	default:
+		return ensureTenantVolumeTree("local", tenantDir, nil)
+	}
+}
+
+func (d *LocalProcessDriver) secretDirFor(tenantID, agentType string) string {
+	base := filepath.Join(d.cfg.DataDir, "runtime-secrets", tenantID)
+	if normalizeRuntimeAgent(agentType) == "superagent" {
+		return filepath.Join(base, "superagent", "secret")
+	}
+	return filepath.Join(base, "secret")
+}
+
+func localLogKey(tenantID, agentType string) string {
+	if normalizeRuntimeAgent(agentType) == "superagent" {
+		return tenantID + ":superagent"
+	}
+	return tenantID
 }
 
 // ResolveWorkspaceRoot ensures the tenant's shared /workspace host directory exists for sleep-safe file access.
@@ -67,9 +102,18 @@ func (d *LocalProcessDriver) ResolveWorkspaceRoot(ctx context.Context, tenantID 
 	return filepath.Join(d.cfg.DataDir, "tenants", tenantID, "workspaces"), -1, -1, nil
 }
 
-// Start spawns one standard `dsh --profile web --no-open` child process isolated to spec.VolumePath.
+// Start spawns one standard `dsh --profile web|superagent --no-open` child process isolated to spec.VolumePath.
 func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*InstanceHandle, error) {
-	secretDir := filepath.Join(d.cfg.DataDir, "runtime-secrets", spec.TenantID, "secret")
+	agentType := normalizeRuntimeAgent(spec.AgentType)
+	if !d.SupportsAgent(agentType) {
+		return nil, fmt.Errorf("local: unsupported agent type %q", spec.AgentType)
+	}
+	profileName := "web"
+	if agentType == "superagent" {
+		profileName = "superagent"
+	}
+
+	secretDir := d.secretDirFor(spec.TenantID, agentType)
 	if err := resetCleanDir(secretDir); err != nil {
 		return nil, fmt.Errorf("local: reset secret dir: %w", err)
 	}
@@ -86,7 +130,7 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	}
 
 	dshHome := filepath.Join(spec.VolumePath, ".dsh")
-	profileScope, err := ensureContainedDirPath(spec.VolumePath, ".dsh", "profiles", "web", "node_modules", "@deepseek-ai")
+	profileScope, err := ensureContainedDirPath(spec.VolumePath, ".dsh", "profiles", profileName, "node_modules", "@deepseek-ai")
 	if err != nil {
 		_ = os.RemoveAll(secretDir)
 		return nil, fmt.Errorf("local: verify profile scope dir: %w", err)
@@ -100,16 +144,29 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 			return nil, fmt.Errorf("local: symlink cloud-guest: %w", err)
 		}
 	}
-	browserBridgeSrc := filepath.Join(cloudRoot, "dsh-browser-bridge", "plugin")
 	browserBridgeAvailable := false
-	if fi, statErr := os.Stat(browserBridgeSrc); statErr == nil && fi.IsDir() {
-		browserBridgeAvailable = true
-		browserBridgeLink := filepath.Join(profileScope, "dsh-browser-bridge")
-		if target, err := os.Readlink(browserBridgeLink); err != nil || target != browserBridgeSrc {
-			_ = os.RemoveAll(browserBridgeLink)
-			if err := os.Symlink(browserBridgeSrc, browserBridgeLink); err != nil {
-				_ = os.RemoveAll(secretDir)
-				return nil, fmt.Errorf("local: symlink browser-bridge: %w", err)
+	if agentType != "superagent" {
+		browserBridgeSrc := filepath.Join(cloudRoot, "dsh-browser-bridge", "plugin")
+		if fi, statErr := os.Stat(browserBridgeSrc); statErr == nil && fi.IsDir() {
+			browserBridgeAvailable = true
+			browserBridgeLink := filepath.Join(profileScope, "dsh-browser-bridge")
+			if target, err := os.Readlink(browserBridgeLink); err != nil || target != browserBridgeSrc {
+				_ = os.RemoveAll(browserBridgeLink)
+				if err := os.Symlink(browserBridgeSrc, browserBridgeLink); err != nil {
+					_ = os.RemoveAll(secretDir)
+					return nil, fmt.Errorf("local: symlink browser-bridge: %w", err)
+				}
+			}
+		}
+	} else if saSrc := strings.TrimSpace(d.cfg.SuperAgentRepoRoot); saSrc != "" {
+		if fi, statErr := os.Stat(saSrc); statErr == nil && fi.IsDir() {
+			saLink := filepath.Join(profileScope, "dsh-superagent")
+			if target, err := os.Readlink(saLink); err != nil || target != saSrc {
+				_ = os.RemoveAll(saLink)
+				if err := os.Symlink(saSrc, saLink); err != nil {
+					_ = os.RemoveAll(secretDir)
+					return nil, fmt.Errorf("local: symlink dsh-superagent: %w", err)
+				}
 			}
 		}
 	}
@@ -122,6 +179,9 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 
 	binPath := filepath.Join(d.cfg.RepoRoot, "apps", "cli", "lib", "bin.js")
 	patchPath := filepath.Join(cloudRoot, "images", "cloud-guest.patch.yml")
+	if agentType == "superagent" {
+		patchPath = filepath.Join(cloudRoot, "images", "superagent-guest.patch.yml")
+	}
 	workspaceRoot := strings.TrimSpace(spec.WorkspacePath)
 	if workspaceRoot == "" {
 		if d.cfg.DataDir != "" && strings.TrimSpace(spec.TenantID) != "" {
@@ -138,7 +198,7 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	}
 	cmdArgs = append(cmdArgs,
 		binPath,
-		"--profile", "web",
+		"--profile", profileName,
 		"--patch", patchPath,
 	)
 	if spec.LLMPatchFile != "" {
@@ -161,12 +221,19 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 		"DEEPSEEK_API_KEY="+spec.LLMVirtualToken,
 		"DEEPSEEK_BASE_URL="+spec.LLMProxyBaseURL,
 	)
-	if !browserBridgeAvailable {
+	if agentType == "superagent" {
+		stateDir := filepath.Join(dshHome, "superagent-state")
+		_ = os.MkdirAll(stateDir, 0o700)
+		cmd.Env = append(cmd.Env,
+			"DSH_SUPERAGENT_STATE_DIR="+stateDir,
+			"DSH_CLOUD_BROWSER_BRIDGE_DISABLED=1",
+		)
+	} else if !browserBridgeAvailable {
 		cmd.Env = append(cmd.Env, "DSH_CLOUD_BROWSER_BRIDGE_DISABLED=1")
 	}
 	ringBuf := newLogRingBuffer(1000, 256*1024)
 	d.mu.Lock()
-	d.logs[spec.TenantID] = ringBuf
+	d.logs[localLogKey(spec.TenantID, agentType)] = ringBuf
 	d.mu.Unlock()
 
 	logWriter := io.MultiWriter(os.Stderr, ringBuf)
@@ -175,10 +242,10 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 
 	if err := cmd.Start(); err != nil {
 		_ = os.RemoveAll(secretDir)
-		return nil, fmt.Errorf("local: spawn dsh web: %w", err)
+		return nil, fmt.Errorf("local: spawn dsh %s: %w", profileName, err)
 	}
 
-	runtimeID := fmt.Sprintf("local-%s-%d", spec.TenantID, cmd.Process.Pid)
+	runtimeID := fmt.Sprintf("local-%s-%s-%d", spec.TenantID, agentType, cmd.Process.Pid)
 	lp := &localProc{cmd: cmd, done: make(chan struct{})}
 	d.mu.Lock()
 	d.procs[runtimeID] = lp
@@ -196,10 +263,14 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	return newTCPHandle(runtimeID, addr), nil
 }
 
-// Stop sends SIGTERM to the local tenant child process and escalates to SIGKILL after grace,
-// awaiting process exit briefly after SIGKILL so quiesced operations do not race with teardown.
-func (d *LocalProcessDriver) Stop(_ context.Context, tenantID string, runtimeID string, grace time.Duration) error {
-	_ = os.RemoveAll(filepath.Join(d.cfg.DataDir, "runtime-secrets", tenantID, "secret"))
+// Stop sends SIGTERM to the local tenant's DSH child process and escalates to SIGKILL after grace.
+func (d *LocalProcessDriver) Stop(ctx context.Context, tenantID string, runtimeID string, grace time.Duration) error {
+	return d.StopForAgent(ctx, tenantID, "dsh", runtimeID, grace)
+}
+
+// StopForAgent sends SIGTERM to the local tenant's agent-specific child process and cleans up its secret directory.
+func (d *LocalProcessDriver) StopForAgent(_ context.Context, tenantID string, agentType string, runtimeID string, grace time.Duration) error {
+	_ = os.RemoveAll(d.secretDirFor(tenantID, agentType))
 	d.mu.Lock()
 	lp, ok := d.procs[runtimeID]
 	d.mu.Unlock()
@@ -289,8 +360,13 @@ func (d *LocalProcessDriver) ListManaged(_ context.Context) ([]ManagedInstance, 
 	return nil, nil
 }
 
-// ReadLogs returns up to tail recent lines captured from the tenant's local child process.
-func (d *LocalProcessDriver) ReadLogs(_ context.Context, tenantID string, _ string, tail int) (string, error) {
+// ReadLogs returns up to tail recent lines captured from the tenant's local DSH child process.
+func (d *LocalProcessDriver) ReadLogs(ctx context.Context, tenantID string, runtimeID string, tail int) (string, error) {
+	return d.ReadLogsForAgent(ctx, tenantID, "dsh", runtimeID, tail)
+}
+
+// ReadLogsForAgent returns up to tail recent lines captured from the tenant's agent-specific local child process.
+func (d *LocalProcessDriver) ReadLogsForAgent(_ context.Context, tenantID string, agentType string, _ string, tail int) (string, error) {
 	if tail <= 0 {
 		tail = 200
 	}
@@ -298,7 +374,7 @@ func (d *LocalProcessDriver) ReadLogs(_ context.Context, tenantID string, _ stri
 		tail = 2000
 	}
 	d.mu.Lock()
-	buf := d.logs[tenantID]
+	buf := d.logs[localLogKey(tenantID, agentType)]
 	d.mu.Unlock()
 	if buf == nil {
 		return "", nil
@@ -306,10 +382,11 @@ func (d *LocalProcessDriver) ReadLogs(_ context.Context, tenantID string, _ stri
 	return buf.Tail(tail), nil
 }
 
-// ClearLogs drops any buffered in-memory log lines for tenantID.
+// ClearLogs drops any buffered in-memory log lines for tenantID (both DSH and Super-agent).
 func (d *LocalProcessDriver) ClearLogs(tenantID string) {
 	d.mu.Lock()
 	delete(d.logs, tenantID)
+	delete(d.logs, localLogKey(tenantID, "superagent"))
 	d.mu.Unlock()
 }
 
