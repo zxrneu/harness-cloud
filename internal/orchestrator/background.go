@@ -51,6 +51,8 @@ func (m *Manager) ReapIdleOnce(ctx context.Context) {
 			err := m.stopInstance(ctx, target.TenantID, target.AgentType, false, idleTimeout, false)
 			if errors.Is(err, ErrActiveTasksBlockStop) {
 				m.logger.Debug("reaper: deferring stop because guest reports activeTasks", "tenant", target.TenantID, "agent", target.AgentType)
+			} else if errors.Is(err, ErrIdleProbeFailed) {
+				m.logger.Warn("reaper: deferring stop because guest status probe failed", "tenant", target.TenantID, "agent", target.AgentType, "error", err)
 			} else if err != nil {
 				m.logger.Warn("reaper: stop idle instance failed", "tenant", target.TenantID, "agent", target.AgentType, "error", err)
 			}

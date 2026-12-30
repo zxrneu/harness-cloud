@@ -20,6 +20,16 @@ import (
 	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
+var (
+	// evictProbeAttempts, evictProbeTimeout, and evictProbeRetryDelay bound health verification
+	// before EvictIfUnhealthy terminates an instance, preventing false-positive kills during brief
+	// Node.js GC pauses or heavy synchronous work. Overridden to shorter values in unit tests.
+	evictProbeAttempts    = 3
+	evictProbeTimeout     = 2500 * time.Millisecond
+	evictProbeRetryDelay  = 400 * time.Millisecond
+	idleReapMaxProbeFails = 3
+)
+
 // EnsureRunning guarantees tenantID has a ready, healthy DSH instance, deduplicating concurrent boots.
 func (m *Manager) EnsureRunning(ctx context.Context, tenantID string) (*ActiveInstance, error) {
 	return m.EnsureRunningForAgent(ctx, tenantID, store.AgentDSH)
@@ -492,6 +502,11 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, agentType s
 		cancel()
 		if probeErr == nil {
 			if status.ActiveTasks && !force {
+				m.mu.Lock()
+				if cur, still := m.active[key]; still && cur == inst {
+					cur.idleProbeFailures = 0
+				}
+				m.mu.Unlock()
 				return ErrActiveTasksBlockStop
 			}
 			nextScheduled = parseGuestScheduledAt(status.NextScheduledAt)
@@ -526,8 +541,24 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, agentType s
 		}
 		// If fresh traffic arrived while the status probe was in flight, abort idle reaping.
 		if requireIdle > 0 && time.Since(inst.LastTrafficAt) < requireIdle {
+			inst.idleProbeFailures = 0
 			m.mu.Unlock()
 			return nil
+		}
+		if probeErr != nil && requireIdle > 0 && !force {
+			maxFails := idleReapMaxProbeFails
+			if maxFails < 1 {
+				maxFails = 1
+			}
+			inst.idleProbeFailures++
+			if inst.idleProbeFailures < maxFails {
+				fails := inst.idleProbeFailures
+				m.mu.Unlock()
+				return fmt.Errorf("%w (%d/%d): %v", ErrIdleProbeFailed, fails, maxFails, probeErr)
+			}
+			m.lastError[key] = fmt.Sprintf("instance failed %d consecutive idle health probes and was stopped (%s)", inst.idleProbeFailures, summarizeProbeError(probeErr))
+		} else {
+			inst.idleProbeFailures = 0
 		}
 		lastTrafficAt := inst.LastTrafficAt
 		delete(m.active, key)
@@ -607,8 +638,9 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, agentType s
 	}
 }
 
-// EvictIfUnhealthy probes inst once and, if unreachable, cleans up and evicts it from active tracking
-// so crashed tenant containers/processes automatically recover on the next request instead of looping 502s.
+// EvictIfUnhealthy probes inst across multiple bounded retries and, if persistently unreachable,
+// cleans up and evicts it from active tracking with a recorded lastError so crashed tenant
+// containers/processes recover cleanly without being misreported as idle sleep or killed on a brief stall.
 func (m *Manager) EvictIfUnhealthy(tenantID string, inst *ActiveInstance) {
 	if inst == nil {
 		return
@@ -632,20 +664,55 @@ func (m *Manager) EvictIfUnhealthy(tenantID string, inst *ActiveInstance) {
 		m.mu.Unlock()
 	}()
 
-	probeCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	status, probeErr := probeGuest(probeCtx, inst.Handle, inst.GatewaySecret)
-	cancel()
-	if probeErr == nil && status.Ready {
-		return
+	attempts := evictProbeAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	timeout := evictProbeTimeout
+	if timeout <= 0 {
+		timeout = 2500 * time.Millisecond
+	}
+	var probeErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 && evictProbeRetryDelay > 0 {
+			timer := time.NewTimer(evictProbeRetryDelay)
+			select {
+			case <-timer.C:
+			case <-m.shutdownCtx.Done():
+				timer.Stop()
+				return
+			}
+		}
+		m.mu.Lock()
+		cur, still := m.active[key]
+		shuttingDown := m.shuttingDown
+		m.mu.Unlock()
+		if !still || cur != inst || shuttingDown {
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(m.shutdownCtx, timeout)
+		status, err := probeGuest(probeCtx, inst.Handle, inst.GatewaySecret)
+		cancel()
+		if err == nil && status.Ready {
+			return
+		}
+		if m.shutdownCtx.Err() != nil {
+			return
+		}
+		if err == nil {
+			err = errors.New("guest status probe reported ready=false")
+		}
+		probeErr = err
 	}
 
 	m.mu.Lock()
-	if cur, ok := m.active[key]; !ok || cur != inst {
+	if cur, ok := m.active[key]; !ok || cur != inst || m.shuttingDown {
 		m.mu.Unlock()
 		return
 	}
 	lastTrafficAt := inst.LastTrafficAt
 	delete(m.active, key)
+	m.lastError[key] = fmt.Sprintf("instance became unreachable and was stopped (%s)", summarizeProbeError(probeErr))
 	stopCh := make(chan struct{})
 	m.stopping[key] = stopCh
 	m.mu.Unlock()
@@ -664,6 +731,31 @@ func (m *Manager) EvictIfUnhealthy(tenantID string, inst *ActiveInstance) {
 	closeHandleTransport(inst.Handle)
 	_ = m.store.UpdateInstanceStateForAgent(context.Background(), tenantID, key.AgentType, store.StateStopped, "", "", lastTrafficAt)
 	m.logger.Warn("evicted unreachable tenant instance", "tenant", tenantID, "agent", key.AgentType, "runtimeId", inst.Handle.RuntimeID, "probeError", probeErr)
+}
+
+// summarizeProbeError produces a sanitized, user-safe failure reason for TenantStatus.LastError
+// without leaking internal loopback/container/proxy URLs, IP addresses, or status probe paths.
+func summarizeProbeError(err error) string {
+	if err == nil {
+		return "guest health probe failed"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "health probe timed out"
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "connection refused"):
+		return "guest process exited or refused connections"
+	case strings.Contains(lower, "connection reset"), strings.Contains(lower, "eof"):
+		return "guest connection closed unexpectedly"
+	case strings.Contains(lower, "ready=false"):
+		return "guest reported not ready"
+	case strings.HasPrefix(msg, "status probe returned HTTP "):
+		return msg
+	default:
+		return "guest health probe failed"
+	}
 }
 
 // WithQuiescedTenant stops tenantID's DSH instance (respecting force) and blocks concurrent wakes while fn runs.

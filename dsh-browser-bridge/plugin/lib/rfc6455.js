@@ -40,7 +40,10 @@ export class ServerWebSocket extends EventEmitter {
     this.socket = socket;
     this.maxPayloadBytes = opts.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
     this.readyState = 1; // OPEN
-    this._buffer = Buffer.alloc(0);
+    this._chunks = [];
+    this._chunkStart = 0;
+    this._headOffset = 0;
+    this._bufferedBytes = 0;
     this._fragOpcode = null;
     this._fragChunks = [];
     this._fragBytes = 0;
@@ -49,6 +52,7 @@ export class ServerWebSocket extends EventEmitter {
     socket.on('end', () => {
       if (this.readyState !== 3) {
         this.readyState = 3;
+        this._clearBuffers();
         this.emit('close', 1006, '');
       }
       socket.destroy();
@@ -57,17 +61,86 @@ export class ServerWebSocket extends EventEmitter {
       if (this.readyState !== 3) {
         this.emit('error', err);
       }
+      this._clearBuffers();
       socket.destroy();
     });
     socket.on('close', () => {
       if (this.readyState !== 3) {
         this.readyState = 3;
+        this._clearBuffers();
         this.emit('close', 1006, '');
       }
     });
 
     if (head && head.length > 0) {
       this._onData(head);
+    }
+  }
+
+  _clearBuffers() {
+    this._chunks = [];
+    this._chunkStart = 0;
+    this._headOffset = 0;
+    this._bufferedBytes = 0;
+    this._fragOpcode = null;
+    this._fragChunks = [];
+    this._fragBytes = 0;
+  }
+
+  _peekByte(index) {
+    let remaining = index;
+    for (let i = this._chunkStart; i < this._chunks.length; i += 1) {
+      const buf = this._chunks[i];
+      const start = i === this._chunkStart ? this._headOffset : 0;
+      const avail = buf.length - start;
+      if (remaining < avail) {
+        return buf[start + remaining];
+      }
+      remaining -= avail;
+    }
+    return 0;
+  }
+
+  _readBytesInto(target, offset, length) {
+    let written = 0;
+    let skip = offset;
+    for (let i = this._chunkStart; i < this._chunks.length && written < length; i += 1) {
+      const buf = this._chunks[i];
+      const start = i === this._chunkStart ? this._headOffset : 0;
+      const avail = buf.length - start;
+      if (skip >= avail) {
+        skip -= avail;
+        continue;
+      }
+      const copyStart = start + skip;
+      const toCopy = Math.min(avail - skip, length - written);
+      buf.copy(target, written, copyStart, copyStart + toCopy);
+      written += toCopy;
+      skip = 0;
+    }
+  }
+
+  _consume(count) {
+    let remaining = count;
+    this._bufferedBytes -= count;
+    while (remaining > 0 && this._chunkStart < this._chunks.length) {
+      const head = this._chunks[this._chunkStart];
+      const avail = head.length - this._headOffset;
+      if (remaining < avail) {
+        this._headOffset += remaining;
+        return;
+      }
+      remaining -= avail;
+      this._chunks[this._chunkStart] = null;
+      this._chunkStart += 1;
+      this._headOffset = 0;
+    }
+    if (this._chunkStart >= this._chunks.length) {
+      this._chunks = [];
+      this._chunkStart = 0;
+    } else if (this._chunkStart >= 64 && this._chunkStart * 2 >= this._chunks.length) {
+      this._chunks = this._chunks.slice(this._chunkStart);
+      this._chunkStart = 0;
     }
   }
 
@@ -87,16 +160,16 @@ export class ServerWebSocket extends EventEmitter {
   close(code = 1000, reason = '') {
     if (this.readyState >= 2) return;
     this.readyState = 2;
+    this._clearBuffers();
     const reasonBuf = Buffer.from(String(reason).slice(0, 120), 'utf8');
     const body = Buffer.allocUnsafe(2 + reasonBuf.length);
     body.writeUInt16BE(code, 0);
     reasonBuf.copy(body, 2);
     try {
-      this.socket.end(encodeServerFrame(0x8, body), () => {
-        this.socket.destroy();
-      });
+      this.socket.end(encodeServerFrame(0x8, body));
       const fallback = setTimeout(() => this.socket.destroy(), 200);
       fallback.unref?.();
+      this.socket.once?.('close', () => clearTimeout(fallback));
     } catch {
       this.socket.destroy();
     }
@@ -105,10 +178,14 @@ export class ServerWebSocket extends EventEmitter {
   }
 
   _onData(chunk) {
-    this._buffer = this._buffer.length === 0 ? chunk : Buffer.concat([this._buffer, chunk]);
-    while (this._buffer.length >= 2) {
-      const b0 = this._buffer[0];
-      const b1 = this._buffer[1];
+    if (!chunk || chunk.length === 0 || this.readyState >= 2) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    this._chunks.push(buf);
+    this._bufferedBytes += buf.length;
+
+    while (this.readyState === 1 && this._bufferedBytes >= 2) {
+      const b0 = this._peekByte(0);
+      const b1 = this._peekByte(1);
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
@@ -116,12 +193,14 @@ export class ServerWebSocket extends EventEmitter {
       let offset = 2;
 
       if (payloadLen === 126) {
-        if (this._buffer.length < 4) return;
-        payloadLen = this._buffer.readUInt16BE(2);
+        if (this._bufferedBytes < 4) return;
+        payloadLen = (this._peekByte(2) << 8) | this._peekByte(3);
         offset = 4;
       } else if (payloadLen === 127) {
-        if (this._buffer.length < 10) return;
-        const bigLen = this._buffer.readBigUInt64BE(2);
+        if (this._bufferedBytes < 10) return;
+        const lenBuf = Buffer.allocUnsafe(8);
+        this._readBytesInto(lenBuf, 2, 8);
+        const bigLen = lenBuf.readBigUInt64BE(0);
         if (bigLen > BigInt(this.maxPayloadBytes)) {
           this.close(1009, 'frame too large');
           return;
@@ -135,24 +214,39 @@ export class ServerWebSocket extends EventEmitter {
         return;
       }
 
-      const maskLen = masked ? 4 : 0;
-      if (this._buffer.length < offset + maskLen + payloadLen) return;
-
-      let maskKey = null;
-      if (masked) {
-        maskKey = this._buffer.subarray(offset, offset + 4);
-        offset += 4;
-      } else {
+      if (!masked) {
         // RFC 6455 section 5.1: client-to-server frames MUST be masked.
         this.close(1002, 'client frame must be masked');
         return;
       }
 
+      const frameBytes = offset + 4 + payloadLen;
+      if (this._bufferedBytes < frameBytes) return;
+
+      const maskKey = Buffer.allocUnsafe(4);
+      this._readBytesInto(maskKey, offset, 4);
+
       const payload = Buffer.allocUnsafe(payloadLen);
-      for (let i = 0; i < payloadLen; i += 1) {
-        payload[i] = this._buffer[offset + i] ^ maskKey[i & 3];
+      if (payloadLen > 0) {
+        this._readBytesInto(payload, offset + 4, payloadLen);
       }
-      this._buffer = this._buffer.subarray(offset + payloadLen);
+      this._consume(frameBytes);
+
+      const m0 = maskKey[0];
+      const m1 = maskKey[1];
+      const m2 = maskKey[2];
+      const m3 = maskKey[3];
+      let i = 0;
+      const limit4 = payloadLen - 3;
+      for (; i < limit4; i += 4) {
+        payload[i] ^= m0;
+        payload[i + 1] ^= m1;
+        payload[i + 2] ^= m2;
+        payload[i + 3] ^= m3;
+      }
+      for (; i < payloadLen; i += 1) {
+        payload[i] ^= maskKey[i & 3];
+      }
 
       if (!this._handleFrame(fin, opcode, payload)) return;
     }

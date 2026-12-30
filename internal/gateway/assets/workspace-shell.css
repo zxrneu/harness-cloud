@@ -632,6 +632,10 @@ dialog.wake-dialog {
   place-items: center;
   margin-bottom: 12px;
 }
+.wake-icon.danger {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
 .wake-title {
   margin: 0 0 6px;
   font-size: 16px;

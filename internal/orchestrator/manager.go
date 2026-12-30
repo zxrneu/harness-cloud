@@ -44,14 +44,15 @@ type GuestStatus struct {
 
 // ActiveInstance holds the live handle and per-boot gateway secret for one running (tenant, agent) instance.
 type ActiveInstance struct {
-	TenantID        string
-	AgentType       store.AgentType
-	GatewaySecret   string
-	Handle          *runtime.InstanceHandle
-	StartedAt       time.Time
-	LastTrafficAt   time.Time
-	LastPersistedAt time.Time
-	MinAwakeUntil   time.Time
+	TenantID          string
+	AgentType         store.AgentType
+	GatewaySecret     string
+	Handle            *runtime.InstanceHandle
+	StartedAt         time.Time
+	LastTrafficAt     time.Time
+	LastPersistedAt   time.Time
+	MinAwakeUntil     time.Time
+	idleProbeFailures int
 }
 
 // TenantStatus summarizes both durable store state and live runtime state for Portal APIs.
@@ -78,6 +79,9 @@ type TenantStatus struct {
 
 // ErrActiveTasksBlockStop indicates a portal export/stop refused to interrupt active work without force.
 var ErrActiveTasksBlockStop = errors.New("tenant instance has active tasks; pass force=1 to interrupt")
+
+// ErrIdleProbeFailed indicates an idle reaper status probe failed transiently and reaping was deferred.
+var ErrIdleProbeFailed = errors.New("guest status probe failed during idle check; deferring stop")
 
 // ErrTenantDeleted indicates an in-flight wake was aborted because the tenant was deleted.
 var ErrTenantDeleted = errors.New("tenant was deleted")
@@ -377,6 +381,7 @@ func (m *Manager) TouchTrafficForAgent(tenantID string, agentType store.AgentTyp
 	m.mu.Lock()
 	if inst, ok := m.active[key]; ok {
 		inst.LastTrafficAt = now
+		inst.idleProbeFailures = 0
 		if now.Sub(inst.LastPersistedAt) >= 10*time.Second {
 			inst.LastPersistedAt = now
 			shouldPersist = true

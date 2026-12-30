@@ -83,9 +83,11 @@ func pickFreeLoopbackPort() (int, error) {
 func newTCPHandle(runtimeID, addr string) *InstanceHandle {
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       60 * time.Second,
+		DialContext:  dialer.DialContext,
+		MaxIdleConns: 16,
+		// Stay below Node.js http.Server's default 5s keepAliveTimeout so pooled connections
+		// are retired before the guest closes them and causes EOF on non-idempotent POST RPCs.
+		IdleConnTimeout:       3 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	return &InstanceHandle{

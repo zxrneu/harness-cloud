@@ -32,6 +32,7 @@ type fakeDriver struct {
 	failStart       atomic.Bool
 	onStart         func()
 	onProbe         func()
+	probeOverride   func(w http.ResponseWriter) bool
 	onStop          func()
 	servers         map[string]*httptest.Server
 	lastVolumeQuota int64
@@ -70,6 +71,9 @@ func (d *fakeDriver) Start(_ context.Context, spec runtime.StartSpec) (*runtime.
 			}
 			if d.onProbe != nil {
 				d.onProbe()
+			}
+			if d.probeOverride != nil && d.probeOverride(w) {
+				return
 			}
 			var schedPtr *string
 			if v, ok := d.nextSched.Load().(string); ok && v != "" {
@@ -971,14 +975,31 @@ func TestEvictIfUnhealthy(t *testing.T) {
 	if rec.State != store.StateStopped || rec.RuntimeID != "" || rec.Endpoint != "" {
 		t.Fatalf("expected stopped/cleared DB record after eviction, got %+v", rec)
 	}
+	stAfterEvict, err := mgr.Status(ctx, "alice")
+	if err != nil {
+		t.Fatalf("Status after eviction: %v", err)
+	}
+	if stAfterEvict.State != store.StateStopped || !strings.Contains(stAfterEvict.LastError, "unreachable") {
+		t.Fatalf("expected stopped status with unreachable lastError after eviction, got state=%q lastError=%q", stAfterEvict.State, stAfterEvict.LastError)
+	}
+	if strings.Contains(stAfterEvict.LastError, "127.0.0.1") || strings.Contains(stAfterEvict.LastError, GuestStatusPath) {
+		t.Fatalf("expected sanitized lastError without internal endpoints, got %q", stAfterEvict.LastError)
+	}
 
-	// Case D: next EnsureRunning recovers cleanly and stale pointer eviction does not disturb new instance.
+	// Case D: next EnsureRunning recovers cleanly, clears LastError, and stale pointer eviction does not disturb new instance.
 	newInst, err := mgr.EnsureRunning(ctx, "alice")
 	if err != nil {
 		t.Fatalf("EnsureRunning recovery: %v", err)
 	}
 	if newInst == inst || drv.startCount.Load() != 2 {
 		t.Fatalf("expected fresh replacement instance (startCount=%d)", drv.startCount.Load())
+	}
+	stRecovered, err := mgr.Status(ctx, "alice")
+	if err != nil {
+		t.Fatalf("Status after recovery: %v", err)
+	}
+	if stRecovered.LastError != "" {
+		t.Fatalf("expected EnsureRunning recovery to clear LastError, got %q", stRecovered.LastError)
 	}
 	mgr.EvictIfUnhealthy("alice", inst)
 	if cur, ok := mgr.GetRunning("alice"); !ok || cur != newInst {
@@ -1165,5 +1186,133 @@ func TestBootInstanceHonorsPersistedPerTenantDiskQuota(t *testing.T) {
 	}
 	if startQuota != customQuota {
 		t.Fatalf("Start received DiskQuotaBytes=%d, want %d", startQuota, customQuota)
+	}
+}
+
+func TestEvictIfUnhealthySurvivesTransientProbeFailures(t *testing.T) {
+	origDelay := evictProbeRetryDelay
+	evictProbeRetryDelay = 10 * time.Millisecond
+	defer func() { evictProbeRetryDelay = origDelay }()
+
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.BootTimeout = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "dsh-cloud.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	proxy, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+
+	var probeCalls atomic.Int32
+	var failNext atomic.Int32
+	drv := &fakeDriver{
+		dataDir: dir,
+		probeOverride: func(w http.ResponseWriter) bool {
+			probeCalls.Add(1)
+			if failNext.Add(-1) >= 0 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
+			return false
+		},
+	}
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	inst, err := mgr.EnsureRunning(ctx, "alice")
+	if err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+
+	// Fail the first 2 eviction probes, then recover on attempt #3 -> must NOT evict.
+	failNext.Store(2)
+	callsBefore := probeCalls.Load()
+	mgr.EvictIfUnhealthy("alice", inst)
+
+	if cur, ok := mgr.GetRunning("alice"); !ok || cur != inst {
+		t.Fatalf("expected instance to survive 2 transient probe failures")
+	}
+	if got := drv.stopCount.Load(); got != 0 {
+		t.Fatalf("expected stopCount=0 after transient recovery, got %d", got)
+	}
+	if delta := probeCalls.Load() - callsBefore; delta != 3 {
+		t.Fatalf("expected 3 probe calls (2 fails + 1 recovery), got %d", delta)
+	}
+	status, err := mgr.Status(ctx, "alice")
+	if err != nil || status.LastError != "" {
+		t.Fatalf("expected clean status after transient recovery, got err=%v lastError=%q", err, status.LastError)
+	}
+}
+
+func TestReapIdleDefersTransientProbeFailureAndReapsPersistentFailure(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.IdleTimeout = 30 * time.Millisecond
+	cfg.BootTimeout = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "dsh-cloud.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	proxy, _ := llmproxy.New("https://api.deepseek.com", "sk-test", st)
+
+	var failProbe atomic.Bool
+	drv := &fakeDriver{
+		dataDir: dir,
+		probeOverride: func(w http.ResponseWriter) bool {
+			if failProbe.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
+			return false
+		},
+	}
+	mgr := NewManager(cfg, st, drv, proxy, nil)
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	if _, err := mgr.EnsureRunning(ctx, "alice"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	// First 2 failed idle probes must defer reaping rather than killing a busy guest.
+	failProbe.Store(true)
+	mgr.ReapIdleOnce(ctx)
+	mgr.ReapIdleOnce(ctx)
+	if _, ok := mgr.GetRunning("alice"); !ok {
+		t.Fatalf("expected reaper to defer stop on first 2 probe failures")
+	}
+
+	// Fresh traffic resets consecutive probe failure counter.
+	mgr.TouchTraffic("alice")
+	time.Sleep(50 * time.Millisecond)
+	mgr.ReapIdleOnce(ctx)
+	mgr.ReapIdleOnce(ctx)
+	if _, ok := mgr.GetRunning("alice"); !ok {
+		t.Fatalf("expected TouchTraffic to reset idle probe failure counter")
+	}
+
+	// 3rd consecutive probe failure finally reaps the unreachable idle instance and records LastError.
+	mgr.ReapIdleOnce(ctx)
+	if _, ok := mgr.GetRunning("alice"); ok {
+		t.Fatalf("expected 3rd consecutive idle probe failure to stop unreachable instance")
+	}
+	status, err := mgr.Status(ctx, "alice")
+	if err != nil {
+		t.Fatalf("Status after idle probe reap: %v", err)
+	}
+	if status.State != store.StateStopped || !strings.Contains(status.LastError, "idle health probes") {
+		t.Fatalf("expected stopped status with idle health probe lastError, got state=%q lastError=%q", status.State, status.LastError)
 	}
 }

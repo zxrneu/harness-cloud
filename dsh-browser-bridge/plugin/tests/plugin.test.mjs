@@ -23,6 +23,7 @@ import { FileTransferManager } from '../lib/file-transfer.js';
 import { GuardrailEngine } from '../lib/guard.js';
 import { createBrowserBridgeController } from '../lib/index.js';
 import { buildAccessibilitySnapshot } from '../lib/ax-snapshot.js';
+import { ServerWebSocket } from '../lib/rfc6455.js';
 
 function makeTmpDir() {
   return mkdtempSync(join(tmpdir(), 'dsh-bridge-test-'));
@@ -640,4 +641,90 @@ test('Regression: Cordis inject arrays, DSH __ModuleLoader__ client bundle, JSON
     await host.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('ServerWebSocket parses large multi-chunk frames and byte-split headers without quadratic concat corruption', () => {
+  function encodeClientMaskedFrame(opcode, payloadBuf, fin = true) {
+    const mask = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+    const len = payloadBuf.length;
+    let header;
+    if (len < 126) {
+      header = Buffer.allocUnsafe(2);
+      header[0] = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+      header[1] = 0x80 | len;
+    } else if (len <= 0xffff) {
+      header = Buffer.allocUnsafe(4);
+      header[0] = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+      header[1] = 0x80 | 126;
+      header.writeUInt16BE(len, 2);
+    } else {
+      header = Buffer.allocUnsafe(10);
+      header[0] = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+      header[1] = 0x80 | 127;
+      header.writeBigUInt64BE(BigInt(len), 2);
+    }
+    const masked = Buffer.allocUnsafe(len);
+    for (let i = 0; i < len; i += 1) {
+      masked[i] = payloadBuf[i] ^ mask[i & 3];
+    }
+    return Buffer.concat([header, mask, masked]);
+  }
+
+  const fakeSocket = new (class extends Object {
+    constructor() {
+      super();
+      this.handlers = new Map();
+      this.written = [];
+      this.destroyed = false;
+    }
+    on(ev, fn) {
+      this.handlers.set(ev, fn);
+    }
+    emit(ev, ...args) {
+      this.handlers.get(ev)?.(...args);
+    }
+    write(buf) {
+      this.written.push(buf);
+      return true;
+    }
+    end(buf, cb) {
+      if (buf) this.written.push(buf);
+      cb?.();
+    }
+    destroy() {
+      this.destroyed = true;
+    }
+  })();
+
+  const ws = new ServerWebSocket(fakeSocket, null, { maxPayloadBytes: 8 * 1024 * 1024 });
+  const messages = [];
+  ws.on('message', (data, isBinary) => messages.push({ data, isBinary }));
+
+  // 1. 2 MiB text payload split across 16 KiB TCP chunks (exercises 64-bit length + chunk queue + 4-byte XOR)
+  const bigText = 'A'.repeat(2 * 1024 * 1024 + 13);
+  const bigFrame = encodeClientMaskedFrame(0x1, Buffer.from(bigText, 'utf8'));
+  const chunkSize = 16 * 1024;
+  for (let off = 0; off < bigFrame.length; off += chunkSize) {
+    fakeSocket.emit('data', bigFrame.subarray(off, Math.min(off + chunkSize, bigFrame.length)));
+  }
+
+  // 2. Small frame + empty frame + 16-bit-length frame coalesced and fed 1 byte at a time
+  const small1 = encodeClientMaskedFrame(0x1, Buffer.from('hello', 'utf8'));
+  const emptyFrame = encodeClientMaskedFrame(0x1, Buffer.alloc(0));
+  const mediumText = 'M'.repeat(300);
+  const medFrame = encodeClientMaskedFrame(0x1, Buffer.from(mediumText, 'utf8'));
+  const combined = Buffer.concat([small1, emptyFrame, medFrame]);
+  for (let i = 0; i < combined.length; i += 1) {
+    fakeSocket.emit('data', combined.subarray(i, i + 1));
+  }
+
+  assert.equal(messages.length, 4);
+  assert.equal(messages[0].isBinary, false);
+  assert.equal(messages[0].data.length, bigText.length);
+  assert.equal(messages[0].data, bigText);
+  assert.equal(messages[1].data, 'hello');
+  assert.equal(messages[2].data, '');
+  assert.equal(messages[3].data, mediumText);
+  assert.equal(ws._bufferedBytes, 0);
+  assert.equal(ws._chunks.length, 0);
 });

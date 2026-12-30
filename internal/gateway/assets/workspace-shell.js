@@ -1259,30 +1259,51 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
     openWakeOverlay(s) {
       const dlg = this.$('wake-dialog');
       if (dlg.open) return;
+      const iconWrap = this.$('wake-icon');
+      const sleepIcon = this.$('wake-icon-sleep');
+      const errorIcon = this.$('wake-icon-error');
+      const title = this.$('wake-title');
+      const desc = this.$('wake-desc');
       const meta = this.$('wake-meta');
       const err = this.$('wake-err');
-      if (s.nextScheduledAt) {
+      const wakeBtn = this.$('btn-wake-now');
+      const hasError = Boolean(s && s.lastError);
+
+      if (iconWrap) iconWrap.classList.toggle('danger', hasError);
+      if (sleepIcon) sleepIcon.hidden = hasError;
+      if (errorIcon) errorIcon.hidden = !hasError;
+
+      if (hasError) {
+        if (title) title.textContent = '工作区实例异常停止';
+        if (desc) desc.textContent = '当前云端实例因异常退出或失去响应已停止，你的所有文件、配置与历史对话均已安全保存在持久化数据卷中。';
+      } else {
+        if (title) title.textContent = '工作区已进入省电休眠';
+        if (desc) desc.textContent = '当前云端实例因空闲已自动暂停释放资源，你的所有文件、配置与历史对话均已安全保存在持久化数据卷中。';
+      }
+
+      if (s && s.nextScheduledAt) {
         meta.textContent = '下次定时任务自动唤醒时间：' + Common.formatTime(s.nextScheduledAt);
         meta.hidden = false;
       } else {
         meta.hidden = true;
       }
-      if (s.lastError) {
-        err.textContent = '上次停止/启动异常：' + s.lastError;
+      if (hasError) {
+        err.textContent = '异常原因：' + s.lastError;
         err.hidden = false;
       } else {
         err.hidden = true;
       }
-      this.$('btn-wake-now').disabled = false;
-      this.$('btn-wake-now').textContent = '立即唤醒工作区';
+      wakeBtn.disabled = false;
+      wakeBtn.textContent = hasError ? '重新启动工作区' : '立即唤醒工作区';
       dlg.showModal();
     }
 
     async wakeFromOverlay() {
       const btn = this.$('btn-wake-now');
       const err = this.$('wake-err');
+      const isAbnormal = Boolean(this.statusData && this.statusData.lastError);
       btn.disabled = true;
-      btn.textContent = '正在唤醒工作区…';
+      btn.textContent = isAbnormal ? '正在重启工作区…' : '正在唤醒工作区…';
       err.hidden = true;
       try {
         const res = await fetch('/cloud-api/v1/me/start?' + AGENT_QUERY, {
@@ -1290,15 +1311,15 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
           credentials: 'same-origin',
         });
         if (!res.ok) {
-          const parsed = await Common.parseApiError(res, '唤醒失败，请稍后重试');
+          const parsed = await Common.parseApiError(res, isAbnormal ? '重启失败，请稍后重试' : '唤醒失败，请稍后重试');
           err.textContent = Common.formatFriendlyWakeError(parsed.error, {
-            emptyMessage: '唤醒失败，请稍后重试',
+            emptyMessage: isAbnormal ? '重启失败，请稍后重试' : '唤醒失败，请稍后重试',
             capacityMessage: '当前节点并发工作区已达上限，请稍后再试或联系管理员。',
             prefix: '',
           });
           err.hidden = false;
           btn.disabled = false;
-          btn.textContent = '重试唤醒';
+          btn.textContent = isAbnormal ? '重试启动' : '重试唤醒';
           return;
         }
         btn.textContent = '已就绪，正在刷新连接…';
@@ -1311,7 +1332,7 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
         err.textContent = '网络请求失败：' + (e && e.message ? e.message : String(e));
         err.hidden = false;
         btn.disabled = false;
-        btn.textContent = '重试唤醒';
+        btn.textContent = isAbnormal ? '重试启动' : '重试唤醒';
       }
     }
 

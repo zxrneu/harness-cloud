@@ -28,9 +28,10 @@ func (d *Driver) buildGuestHandle(sandboxID, upstreamHost string) *runtime.Insta
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, proxyHost)
 		},
-		TLSClientConfig:       tlsCfg,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       60 * time.Second,
+		TLSClientConfig: tlsCfg,
+		MaxIdleConns:    16,
+		// Stay below Node.js http.Server's default 5s keepAliveTimeout to avoid stale-conn EOFs on POST RPCs.
+		IdleConnTimeout:       3 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	dialRaw := func(ctx context.Context) (net.Conn, error) {
