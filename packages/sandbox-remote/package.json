@@ -1,0 +1,16 @@
+{
+  "name": "@deepseek-ai/dsh-sandbox-remote",
+  "version": "0.1.0",
+  "description": "DSH Cordis remote ExecutionBackend (FileSystem, Subprocess, SandboxService, SpillStore) delegating tool execution to harness-cloud SandboxBroker with 3-tier smart routing.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./client": "./src/client.mjs",
+    "./backend": "./src/backend.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "license": "Apache-2.0"
+}

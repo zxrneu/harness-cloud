@@ -31,6 +31,7 @@ build-admin-ui:
 
 test-js: build-admin-ui test-browser-bridge
 	$(NODE) --test pi-guest-shim/tests/*.test.mjs
+	$(NODE) --test packages/sandbox-remote/tests/*.test.mjs
 	$(NODE) --test internal/webassets/tests/cloud-common.test.mjs
 	$(NODE) --test internal/admin/frontend/tests/*.test.mjs
 
