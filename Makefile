@@ -31,6 +31,8 @@ build-admin-ui:
 
 test-js: build-admin-ui test-browser-bridge
 	$(NODE) --test pi-guest-shim/tests/*.test.mjs
+	$(NODE) --test packages/sandbox-remote/tests/*.test.mjs
+	$(NODE) --test packages/cloud-multitenant/tests/*.test.mjs
 	$(NODE) --test internal/webassets/tests/cloud-common.test.mjs
 	$(NODE) --test internal/admin/frontend/tests/*.test.mjs
 
@@ -45,7 +47,8 @@ check-admin-assets: build-admin-ui
 	git diff --exit-code internal/admin/assets
 
 check-shell:
-	bash -n images/entrypoint.sh images/pi-entrypoint.sh images/cloud-entrypoint.sh deploy/cubesandbox-host-firewall.sh
+	bash -n images/entrypoint.sh images/pi-entrypoint.sh images/cloud-entrypoint.sh deploy/cubesandbox-host-firewall.sh scripts/verify-dsh-patches.sh
+	bash scripts/verify-dsh-patches.sh
 
 build:
 	mkdir -p $(dir $(BIN))

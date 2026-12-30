@@ -294,13 +294,17 @@ func TestSanitizeLogs(t *testing.T) {
 		"boot ok path=/srv/secret-data/tenants/alice",
 		"key=sk-demo-redaction-test-1234567890",
 		"tok=dsh_vt_abc123XYZ",
+		"btok=dsh_bt_brokerSecretToken789",
+		"stok=dsh_st_sandboxEgressToken456",
 		"Authorization: Bearer superSecretBearerToken12345",
 		"Authorization: Basic dXNlcjpwYXNzMTIzNDU=",
 		"x-dsh-cloud-gateway-secret: gwsec_12345",
+		"x-dsh-broker-signature: brokersig_999888",
 		`{"x-api-key": "jsonHeaderSecret99", "x-dsh-cloud-gateway-secret": "jsonGwSecret88"}`,
 		"DEEPSEEK_API_KEY=plain_env_secret",
 		"HARNESS_CLOUD_AUTH_SECRET=hc_auth_secret_99",
 		"HARNESS_CLOUD_ADMIN_PASSWORD=hc_admin_pass_99",
+		"HARNESS_CLOUD_MASTER_KEY=hc_master_key_77",
 		"OPENAI_API_KEY=openai_env_secret_99",
 		"GET /v1/models?key=querySecretKey123&foo=bar",
 		"proxy=http://proxyuser:proxypass@10.0.0.5:3128",
@@ -311,14 +315,18 @@ func TestSanitizeLogs(t *testing.T) {
 	for _, secret := range []string{
 		"sk-demo-redaction-test-1234567890",
 		"dsh_vt_abc123XYZ",
+		"dsh_bt_brokerSecretToken789",
+		"dsh_st_sandboxEgressToken456",
 		"superSecretBearerToken12345",
 		"dXNlcjpwYXNzMTIzNDU=",
 		"gwsec_12345",
+		"brokersig_999888",
 		"jsonHeaderSecret99",
 		"jsonGwSecret88",
 		"plain_env_secret",
 		"hc_auth_secret_99",
 		"hc_admin_pass_99",
+		"hc_master_key_77",
 		"openai_env_secret_99",
 		"querySecretKey123",
 		"proxyuser:proxypass",
@@ -326,6 +334,9 @@ func TestSanitizeLogs(t *testing.T) {
 		if strings.Contains(adminClean, secret) {
 			t.Fatalf("SanitizeLogs leaked secret %q in:\n%s", secret, adminClean)
 		}
+	}
+	if !strings.Contains(adminClean, "dsh_bt_[REDACTED]") || !strings.Contains(adminClean, "dsh_st_[REDACTED]") {
+		t.Fatalf("expected dsh_bt_[REDACTED] and dsh_st_[REDACTED], got:\n%s", adminClean)
 	}
 	if !strings.Contains(adminClean, "/srv/secret-data/tenants/alice") {
 		t.Fatalf("expected host path preserved when no hostDirs passed, got:\n%s", adminClean)

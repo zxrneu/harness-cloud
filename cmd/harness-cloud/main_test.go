@@ -150,7 +150,12 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			"listen", "llm-proxy-listen", "public-url", "data-dir", "host-data-dir",
 			"container-network", "driver", "image", "pi-image", "enable-pi", "pi-roam-sharing", "default-workspace",
 			"cube-api-url", "cube-proxy-url",
-			"cube-template-id", "max-running-instances", "cloud-root", "dev-repo-mount",
+			"cube-template-id", "cube-freeze-mode", "cube-stale-pause-age",
+			"sandbox-mode", "sandbox-backend", "sandbox-warm-pool", "sandbox-hot-window", "sandbox-destroy-ttl",
+			"sandbox-max-running", "sandbox-max-per-tenant", "sandbox-image", "sandbox-cube-template-id",
+			"sandbox-skills-dir", "sandbox-plugin-store-dir",
+			"multitenant-host-url", "multitenant-hmac-secret",
+			"max-running-instances", "cloud-root", "dev-repo-mount",
 			"idle-timeout", "allow-self-registration", "workspace-shell", "allow-user-logs",
 			"preview-base-domain", "preview-path-fallback", "preview-sharing",
 			"admin-username", "admin-password", "admin-token",
@@ -160,8 +165,8 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 		fs.VisitAll(func(f *flag.Flag) {
 			seen[f.Name] = true
 		})
-		if len(seen) != 32 {
-			t.Fatalf("expected 32 registered CLI flags, got %d", len(seen))
+		if len(seen) != len(expectedNames) {
+			t.Fatalf("expected %d registered CLI flags, got %d", len(expectedNames), len(seen))
 		}
 		for _, name := range expectedNames {
 			if !seen[name] {

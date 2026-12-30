@@ -8,12 +8,14 @@ import (
 
 var (
 	reVirtualToken  = regexp.MustCompile(`dsh_vt_[A-Za-z0-9_-]+`)
-	reGatewaySecret = regexp.MustCompile(`(?i)(x-dsh-cloud-gateway-secret"?\s*[:=]\s*"?)[^\s"',}]+`)
+	reBrokerToken   = regexp.MustCompile(`dsh_bt_[A-Za-z0-9_-]+`)
+	reSandboxToken  = regexp.MustCompile(`dsh_st_[A-Za-z0-9_-]+`)
+	reGatewaySecret = regexp.MustCompile(`(?i)((?:x-dsh-cloud-gateway-secret|x-dsh-broker-signature|x-dsh-turn-signature|x-dsh-signature)"?\s*[:=]\s*"?)[^\s"',}]+`)
 	reAPIKeyHeader  = regexp.MustCompile(`(?i)((?:x-api-key|x-goog-api-key)"?\s*[:=]\s*"?)[^\s"',}]+`)
 	reBearerAuth    = regexp.MustCompile(`(?i)(\bBearer\s+)[A-Za-z0-9._~+/-]{12,}=*`)
 	reBasicAuth     = regexp.MustCompile(`(?i)(\bBasic\s+)[A-Za-z0-9+/]{8,}={0,2}`)
 	reSessionCookie = regexp.MustCompile(`(?i)(\bdsh_cloud_(?:admin_)?session\s*=\s*)[^\s;"',]+`)
-	reEnvSecret     = regexp.MustCompile(`(?i)(\b(?:(?:DEEPSEEK|OPENAI|ANTHROPIC|GEMINI)_API_KEY|(?:HARNESS|DSH)_CLOUD_(?:AUTH_SECRET|ADMIN_PASSWORD|ADMIN_TOKEN|CUBE_API_KEY))\s*=\s*)[^\s"';]+`)
+	reEnvSecret     = regexp.MustCompile(`(?i)(\b(?:(?:DEEPSEEK|OPENAI|ANTHROPIC|GEMINI)_API_KEY|(?:HARNESS|DSH)_CLOUD_(?:AUTH_SECRET|ADMIN_PASSWORD|ADMIN_TOKEN|CUBE_API_KEY|MASTER_KEY|MULTITENANT_HMAC_SECRET))\s*=\s*)[^\s"';]+`)
 	reQueryKey      = regexp.MustCompile(`(?i)([?&](?:api_)?key=)[^&\s"'<>]+`)
 	reProxyCreds    = regexp.MustCompile(`(?i)(https?://|socks5h?://)([^/\s:@]+):([^/\s@]+)@`)
 	rePrefixedKey   = regexp.MustCompile(`\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b`)
@@ -28,6 +30,8 @@ func SanitizeLogs(raw string, hostDirs ...string) string {
 	}
 	out := raw
 	out = reVirtualToken.ReplaceAllString(out, "dsh_vt_[REDACTED]")
+	out = reBrokerToken.ReplaceAllString(out, "dsh_bt_[REDACTED]")
+	out = reSandboxToken.ReplaceAllString(out, "dsh_st_[REDACTED]")
 	out = reGatewaySecret.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reAPIKeyHeader.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reBearerAuth.ReplaceAllString(out, "${1}[REDACTED]")

@@ -151,15 +151,48 @@ func run(progName string, args []string) error {
 
 	proxy := gateway.NewProxy(authenticator, manager, effective.IsPublicHTTPS(), effective.WakeHoldTimeout)
 	proxy.SetWorkspaceShellEnabled(effective.WorkspaceShellEnabled)
+	if effective.MultiTenantHostURL != "" {
+		mtSecret := effective.MultiTenantHMACSecret
+		if mtSecret == "" {
+			mtSecret = effective.AuthSigningSecret
+		}
+		if err := proxy.SetMultiTenantUpstream(effective.MultiTenantHostURL, mtSecret); err != nil {
+			logger.Error("failed to configure multitenant resident host upstream", "error", err)
+			return err
+		}
+		logger.Info("gateway multitenant direct routing enabled (0ms cold start)", "upstream", effective.MultiTenantHostURL)
+	}
 	portalHandler := portal.NewHandler(authenticator, manager, effective.MaxImportArchiveBytes)
 	portalHandler.SetMaxWorkspaceUploadBytes(effective.MaxWorkspaceUploadBytes)
 	portalHandler.SetAllowUserLogs(effective.AllowUserLogs)
+
+	artStore, err := initArtifactStore(effective, st)
+	if err != nil {
+		logger.Error("failed to initialize artifact store", "error", err)
+		return err
+	}
+	portalHandler.SetArtifactStore(artStore)
+
+	broker, err := initSandboxBroker(rootCtx, effective, st, artStore, llmProxy, logger)
+	if err != nil {
+		logger.Error("failed to initialize sandbox broker", "error", err)
+		return err
+	}
+	if broker != nil {
+		defer func() {
+			sCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = broker.Shutdown(sCtx)
+			sCancel()
+		}()
+	}
+
 	adminHandler := admin.NewHandler(authenticator, st, llmProxy, manager)
 	adminHandler.SetRuntimeConfig(runtimeCfg)
 
 	subscribeRuntimeConfig(runtimeCfg, manager, cubeDriver, proxy, portalHandler, authenticator, llmProxy, logger)
 
 	mux := buildPublicMux(authenticator, adminHandler, portalHandler, proxy)
+	internalHandler := buildInternalHandler(llmProxy, broker)
 
 	// Pre-bind both HTTP listeners synchronously before starting background wake/reap loops so
 	// port conflicts fail immediately without leaking goroutines or attempting container wakes.
@@ -178,12 +211,12 @@ func run(progName string, args []string) error {
 	manager.StartBackgroundLoops(rootCtx)
 	authenticator.StartSessionCleanupLoop(rootCtx)
 
-	return serveListenersAndShutdown(rootCtx, stopSignals, effective, driver.Name(), publicLn, llmLn, mux, llmProxy, manager, logger)
+	return serveListenersAndShutdown(rootCtx, stopSignals, effective, driver.Name(), publicLn, llmLn, mux, internalHandler, manager, logger)
 }
 
 func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "Public gateway HTTP listen address")
-	fs.StringVar(&cfg.LLMProxyListenAddr, "llm-proxy-listen", cfg.LLMProxyListenAddr, "Internal host LLM proxy listen address")
+	fs.StringVar(&cfg.LLMProxyListenAddr, "llm-proxy-listen", cfg.LLMProxyListenAddr, "Internal host LLM/Egress/SandboxBroker proxy listen address")
 	fs.StringVar(&cfg.PublicBaseURL, "public-url", cfg.PublicBaseURL, "Public origin URL advertised to browsers and DSH instances")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Persistent directory for SQLite control-plane DB and tenant home/workspace volumes")
 	fs.StringVar(&cfg.HostDataDir, "host-data-dir", cfg.HostDataDir, "Optional host path mapped to --data-dir when dsh-cloud runs inside a container via host socket")
@@ -197,6 +230,21 @@ func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
 	fs.StringVar(&cfg.CubeSandboxAPIURL, "cube-api-url", cfg.CubeSandboxAPIURL, "CubeSandbox CubeAPI base URL (e.g. http://192.168.110.20:13000)")
 	fs.StringVar(&cfg.CubeSandboxProxyURL, "cube-proxy-url", cfg.CubeSandboxProxyURL, "CubeSandbox CubeProxy base URL (e.g. http://192.168.110.20:18080)")
 	fs.StringVar(&cfg.CubeSandboxTemplateID, "cube-template-id", cfg.CubeSandboxTemplateID, "CubeSandbox template ID for tenant dsh MicroVMs")
+	fs.StringVar(&cfg.CubeSandboxFreezeMode, "cube-freeze-mode", cfg.CubeSandboxFreezeMode, "CubeSandbox pause mode: plan-a (stop dsh then pause) or plan-c (hot-freeze dsh in RAM)")
+	fs.DurationVar(&cfg.CubeSandboxStalePauseAge, "cube-stale-pause-age", cfg.CubeSandboxStalePauseAge, "Plan C+ pause age after which snapshots are demoted to thin snapshots")
+	fs.StringVar(&cfg.SandboxMode, "sandbox-mode", cfg.SandboxMode, "Sandbox-as-Tool architecture mode: off, slim-host (Solution 1), or multitenant (Solution 2)")
+	fs.StringVar(&cfg.SandboxBackend, "sandbox-backend", cfg.SandboxBackend, "SandboxBroker execution backend: local, podman, or cubesandbox")
+	fs.IntVar(&cfg.SandboxWarmPoolSize, "sandbox-warm-pool", cfg.SandboxWarmPoolSize, "Pre-warmed untainted sandbox count maintained by SandboxBroker")
+	fs.DurationVar(&cfg.SandboxHotWindow, "sandbox-hot-window", cfg.SandboxHotWindow, "Active post-lease hot window before auto-pausing an idle tool sandbox")
+	fs.DurationVar(&cfg.SandboxDestroyTTL, "sandbox-destroy-ttl", cfg.SandboxDestroyTTL, "Paused tool sandbox retention duration before Destroy")
+	fs.IntVar(&cfg.SandboxMaxRunning, "sandbox-max-running", cfg.SandboxMaxRunning, "Global maximum concurrent active tool sandboxes")
+	fs.IntVar(&cfg.SandboxMaxPerTenant, "sandbox-max-per-tenant", cfg.SandboxMaxPerTenant, "Maximum concurrent active tool sandboxes per tenant")
+	fs.StringVar(&cfg.SandboxImage, "sandbox-image", cfg.SandboxImage, "OCI container image for decoupled tool sandboxes")
+	fs.StringVar(&cfg.SandboxCubeTemplateID, "sandbox-cube-template-id", cfg.SandboxCubeTemplateID, "CubeSandbox template ID for decoupled tool sandboxes")
+	fs.StringVar(&cfg.SandboxSkillsDir, "sandbox-skills-dir", cfg.SandboxSkillsDir, "Host skills directory mounted read-only at /opt/skills inside tool sandboxes")
+	fs.StringVar(&cfg.SandboxPluginStoreDir, "sandbox-plugin-store-dir", cfg.SandboxPluginStoreDir, "Host plugin store directory mounted read-only at /opt/dsh-plugin-store inside tool sandboxes")
+	fs.StringVar(&cfg.MultiTenantHostURL, "multitenant-host-url", cfg.MultiTenantHostURL, "Resident multi-tenant DSH Host upstream URL (Solution 2)")
+	fs.StringVar(&cfg.MultiTenantHMACSecret, "multitenant-hmac-secret", cfg.MultiTenantHMACSecret, "Shared HMAC secret for resident multi-tenant Host <-> Gateway/Broker/Egress auth")
 	fs.IntVar(&cfg.MaxRunningInstances, "max-running-instances", cfg.MaxRunningInstances, "Optional global cap on concurrent running/booting tenant instances (0 = unlimited)")
 	fs.StringVar(&cfg.CloudRoot, "cloud-root", cfg.CloudRoot, "Standalone dsh-cloud root containing images/ and guest-plugin/")
 	fs.StringVar(&cfg.DevRepoMount, "dev-repo-mount", cfg.DevRepoMount, "Optional read-only host deepseek-harness repository mount for local development")

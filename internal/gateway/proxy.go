@@ -40,6 +40,9 @@ type Proxy struct {
 	previewMu           sync.Mutex
 	previewTickets      map[[32]byte]previewTicket
 	previewShareTouched map[string]time.Time
+
+	mtMu     sync.RWMutex
+	mtConfig *MultiTenantConfig
 }
 
 // NewProxy constructs a multi-tenant, multi-workspace reverse proxy.
@@ -183,6 +186,13 @@ func (p *Proxy) ServeTenant(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if principal.AuthViaCookie && isUnsafeBrowserCrossOrigin(r) {
 		http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+		return
+	}
+
+	// Solution 2: When a resident multi-tenant DSH Host is configured, bypass per-tenant container
+	// cold boot and waking pages entirely (0ms cold start) while keeping edge cross-tenant 403 & CSRF checks.
+	if mtCfg := p.multiTenantConfig(); mtCfg != nil {
+		p.serveMultiTenantDirect(w, r, mtCfg, principal, forwardPath, wsUpgrade)
 		return
 	}
 
