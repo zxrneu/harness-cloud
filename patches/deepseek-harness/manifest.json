@@ -1,0 +1,78 @@
+{
+  "pinnedUpstreamRepo": "https://github.com/deepseek-ai/deepseek-harness.git",
+  "pinnedUpstreamCommit": "a27af8b2726eccfcbdbffc1c79b5100248bb81bc",
+  "pinnedUpstreamVersion": "@deepseek-ai/dsh@0.2.3-alpha.12",
+  "maxTotalPatchLocBudget": 600,
+  "patches": [
+    {
+      "id": "0001-typert-tenant-principal",
+      "targetFiles": [
+        "packages/typert/protocol/src/types.ts",
+        "packages/typert/protocol/src/principal.ts"
+      ],
+      "estimatedLoc": 35,
+      "desktopCompatible": true,
+      "summary": "Add optional tenantId?: TenantId on PrincipalMap['owner'] and tenantIdOf() defaulting to 'local'."
+    },
+    {
+      "id": "0002-connection-fetch-peer",
+      "targetFiles": [
+        "packages/client/connection/src/rpc.ts",
+        "packages/client/connection/src/rpc-host.ts"
+      ],
+      "estimatedLoc": 25,
+      "desktopCompatible": true,
+      "summary": "Pass (request, peer) to exact ConnectionFetchRoute.fetch() so all 7 /api/* fetch routes know the calling tenant."
+    },
+    {
+      "id": "0003-client-modules-per-tenant-graph",
+      "targetFiles": [
+        "packages/client/modules/src/index.ts",
+        "packages/client/modules/src/config-sync.ts",
+        "packages/client/hmr/src/plugin-events.ts"
+      ],
+      "estimatedLoc": 70,
+      "desktopCompatible": true,
+      "summary": "Preserve peer.principal in PluginEvents and add registerPrincipalProjector() for per-tenant enabledPlugins over shared ./client Buffers."
+    },
+    {
+      "id": "0004-gateway-tenant-router-and-events",
+      "targetFiles": [
+        "packages/api/gateway/src/index.ts"
+      ],
+      "estimatedLoc": 140,
+      "desktopCompatible": true,
+      "summary": "Add optional TenantHostRouter hook in prepareInvocation and partition remoteEventClients & HITL approval/user-questions waterfalls by tenantId."
+    },
+    {
+      "id": "0005-mcp-stdio-via-subprocess",
+      "targetFiles": [
+        "packages/mcp/mcp-client/src/connection.ts",
+        "packages/mcp/mcp-client/src/generation.ts",
+        "packages/mcp/mcp-client/src/transport.ts"
+      ],
+      "estimatedLoc": 65,
+      "desktopCompatible": true,
+      "summary": "Route stdio MCP servers through ctx.subprocess.spawn (SubprocessStdioTransport) so untrusted MCP binaries execute inside the tenant Sandbox."
+    },
+    {
+      "id": "0006-session-agent-lru-eviction",
+      "targetFiles": [
+        "packages/api/session-controller/src/index.ts",
+        "packages/api/session-controller/src/agent.ts"
+      ],
+      "estimatedLoc": 85,
+      "desktopCompatible": true,
+      "summary": "Retain AgentHandle.dispose() in ApiSessionAgentController and expose evictIdleAgents(maxIdleMs) flushing SessionData before V8 eviction."
+    },
+    {
+      "id": "0007-official-profile-cloud-multitenant",
+      "targetFiles": [
+        "packages/util/official-bundles/src/bundles.ts"
+      ],
+      "estimatedLoc": 15,
+      "desktopCompatible": true,
+      "summary": "Register 'cloud-multitenant' profile template loading @deepseek-ai/dsh-cloud-multitenant alongside standard dsh-base and dsh-web-app."
+    }
+  ]
+}

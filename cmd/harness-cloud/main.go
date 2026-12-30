@@ -151,6 +151,17 @@ func run(progName string, args []string) error {
 
 	proxy := gateway.NewProxy(authenticator, manager, effective.IsPublicHTTPS(), effective.WakeHoldTimeout)
 	proxy.SetWorkspaceShellEnabled(effective.WorkspaceShellEnabled)
+	if effective.MultiTenantHostURL != "" {
+		mtSecret := effective.MultiTenantHMACSecret
+		if mtSecret == "" {
+			mtSecret = effective.AuthSigningSecret
+		}
+		if err := proxy.SetMultiTenantUpstream(effective.MultiTenantHostURL, mtSecret); err != nil {
+			logger.Error("failed to configure multitenant resident host upstream", "error", err)
+			return err
+		}
+		logger.Info("gateway multitenant direct routing enabled (0ms cold start)", "upstream", effective.MultiTenantHostURL)
+	}
 	portalHandler := portal.NewHandler(authenticator, manager, effective.MaxImportArchiveBytes)
 	portalHandler.SetMaxWorkspaceUploadBytes(effective.MaxWorkspaceUploadBytes)
 	portalHandler.SetAllowUserLogs(effective.AllowUserLogs)
