@@ -1,0 +1,85 @@
+# Decoupled Tool Sandbox OCI image for Sandbox as Tool (shared by Solution 1 & Solution 2).
+# Contains heavy CLI, Python scientific/Office libraries, LibreOffice, ffmpeg, build toolchain,
+# ripgrep/fd, and bwrap — WITHOUT DSH Web UI, WITHOUT $DSH_HOME, and WITHOUT upstream secrets.
+# Intended for Warm Pool pre-warming, single-tenant taint binding, and 60-90s idle Pause.
+
+FROM node:24-bookworm-slim AS sandbox
+
+ARG APT_MIRROR=mirrors.aliyun.com
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      bash \
+      bubblewrap \
+      build-essential \
+      bzip2 \
+      ca-certificates \
+      cmake \
+      curl \
+      fd-find \
+      ffmpeg \
+      file \
+      fontconfig \
+      fonts-dejavu-core \
+      fonts-liberation \
+      fonts-noto-cjk \
+      git \
+      git-lfs \
+      graphviz \
+      imagemagick \
+      jq \
+      libreoffice-calc \
+      libreoffice-core \
+      libreoffice-impress \
+      libreoffice-writer \
+      pandoc \
+      patch \
+      pkg-config \
+      poppler-utils \
+      procps \
+      psmisc \
+      python3 \
+      python3-dev \
+      python3-venv \
+      qpdf \
+      ripgrep \
+      rsync \
+      sqlite3 \
+      tar \
+      tree \
+      unzip \
+      wget \
+      xz-utils \
+      zip \
+      zstd \
+    && ln -sfn /usr/bin/fdfind /usr/local/bin/fd \
+    && git lfs install --system \
+    && fc-cache -f \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/dsh-python \
+    && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/dsh-python/bin/pip install --no-cache-dir --upgrade pip \
+    && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/dsh-python/bin/pip install --no-cache-dir \
+      numpy pandas python-docx python-pptx openpyxl Pillow lxml XlsxWriter pypdf \
+      uv matplotlib scipy requests httpx beautifulsoup4 pyyaml pdfplumber reportlab pytest \
+    && printf 'export PATH="/opt/dsh-python/bin:${PATH}"\n' > /etc/profile.d/dsh-python.sh
+
+ENV PATH="/opt/dsh-python/bin:${PATH}"
+
+RUN userdel -r node 2>/dev/null || true \
+    && groupadd --gid 1000 sandbox \
+    && useradd --uid 1000 --gid 1000 --home-dir /home/sandbox --create-home --shell /bin/bash sandbox \
+    && mkdir -p /workspace/default /artifacts /opt/skills /opt/dsh-plugin-store /tmp \
+    && chown -R 1000:1000 /home/sandbox /workspace /artifacts
+
+USER 1000:1000
+ENV HOME=/home/sandbox
+WORKDIR /workspace/default
+CMD ["/bin/sleep", "infinity"]

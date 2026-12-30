@@ -2,12 +2,24 @@
  * Host activity and schedule inspection for the dsh-cloud orchestrator idle reaper and wake scheduler.
  * @module @deepseek-ai/dsh-cloud-guest/activity
  */
-/**
- * Inspect live agents, background jobs, running terminals, and the earliest armed schedule.
- * Missing optional services (such as schedule or terminalController) contribute zero activity.
- * @param ctx - Host Cordis context inside the cloud guest instance.
- * @returns Snapshot consumed by the dsh-cloud idle reaper and schedule wake timer.
- */
+
+async function inspectTerminalBusy(terminalController, agent, terminal) {
+    if (terminal.state !== 'running')
+        return false;
+    if (typeof terminalController?.inspectActivity === 'function' && agent !== undefined && typeof terminal.id === 'string' && terminal.id !== '') {
+        try {
+            const act = await terminalController.inspectActivity(agent, terminal.id);
+            if (act === 'idle')
+                return false;
+            return true;
+        }
+        catch {
+            return true;
+        }
+    }
+    return true;
+}
+
 export async function inspectCloudGuestStatus(ctx) {
     const agents = ctx.get('agents');
     const jobs = ctx.get('jobs');
@@ -15,9 +27,11 @@ export async function inspectCloudGuestStatus(ctx) {
     const terminalController = ctx.get('terminalController');
     const schedule = ctx.get('schedule');
     const liveAgents = agents?.list() ?? [];
+    const agentById = new Map();
     let runningAgents = 0;
     let queuedAgents = 0;
     for (const agent of liveAgents) {
+        agentById.set(agent.id, agent);
         if (agent.status === 'running')
             runningAgents += 1;
         if (agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0)
@@ -38,6 +52,7 @@ export async function inspectCloudGuestStatus(ctx) {
         }
     }
     let runningTerminals = 0;
+    let idleTerminals = 0;
     if (terminalController !== undefined) {
         const sessionIds = new Set();
         for (const agent of liveAgents)
@@ -47,9 +62,17 @@ export async function inspectCloudGuestStatus(ctx) {
                 sessionIds.add(session.id);
         }
         for (const sessionId of sessionIds) {
+            const liveAgent = agentById.get(sessionId);
             for (const terminal of terminalController.list(sessionId)) {
-                if (terminal.state === 'running')
+                if (terminal.state !== 'running')
+                    continue;
+                const busy = await inspectTerminalBusy(terminalController, liveAgent, terminal);
+                if (busy) {
                     runningTerminals += 1;
+                }
+                else {
+                    idleTerminals += 1;
+                }
             }
         }
     }
@@ -63,7 +86,6 @@ export async function inspectCloudGuestStatus(ctx) {
             }
         }
         catch {
-            // Degrade gracefully on transient schedule lookup errors instead of failing readiness probes.
             nextScheduledAt = null;
         }
     }
@@ -76,8 +98,8 @@ export async function inspectCloudGuestStatus(ctx) {
             queuedAgents,
             activeJobs,
             runningTerminals,
+            idleTerminals,
         },
         nextScheduledAt,
     };
 }
-//# sourceMappingURL=activity.js.map

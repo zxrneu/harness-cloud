@@ -50,6 +50,8 @@ type Config struct {
 	NodeID            string        // control plane node ID written into CubeSandbox metadata
 	LLMProxyBaseURL   string        // optional node-level LLM proxy URL allowed in maintenance-created MicroVMs
 	OutboundHTTPProxy string        // optional node-level outbound HTTP proxy allowed in maintenance-created MicroVMs
+	FreezeMode        string        // "plan-a" (default: stop dsh before pause) or "plan-c" (hot-freeze live dsh in RAM)
+	StalePauseMaxAge  time.Duration // Plan C+ threshold after which frozen snapshots are demoted to thin snapshots (default 2h)
 }
 
 // Driver implements runtime.RuntimeDriver (plus LogReader, VolumeDeleter, DiskUsageReader, HomeArchiver)
@@ -188,6 +190,15 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 		return nil, err
 	}
 
+	// Plan C+ fast path: if DSH was hot-frozen in RAM and the LLM catalog patch hash is unchanged,
+	// resume immediately without stopping/restarting Node.js + Cordis (sub-second wake!).
+	if handle, resumed, hErr := d.tryHotResumePlanC(ctx, &st, spec); hErr != nil {
+		return nil, hErr
+	} else if resumed {
+		started = true
+		return handle, nil
+	}
+
 	// Ensure any stale dsh process from an unclean prior shutdown is stopped before rotating secrets.
 	_ = d.stopGuestDSH(ctx, st, 2*time.Second)
 
@@ -222,6 +233,11 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 			return nil, fmt.Errorf("cubesandbox: record guest pid: %w", wErr)
 		}
 	}
+
+	st.FrozenDSH = false
+	st.PausedAt = time.Time{}
+	st.CachedLLMPatchHash = hashFileContents(spec.LLMPatchFile)
+	_ = d.state.Save(st)
 
 	started = true
 	d.startKeepalive(spec.TenantID, st.SandboxID)
@@ -348,7 +364,9 @@ func (d *Driver) Stop(ctx context.Context, tenantID string, runtimeID string, gr
 	waitErr := d.envd.WaitReady(waitCtx, st.SandboxID, st.Domain, st.EnvdAccessToken)
 	waitCancel()
 	if waitErr == nil {
-		_ = d.stopGuestDSH(ctx, st, grace)
+		if !d.isPlanC() {
+			_ = d.stopGuestDSH(ctx, st, grace)
+		}
 		if usage, uErr := d.measureLiveDiskUsage(ctx, st); uErr == nil {
 			d.saveDiskUsageCache(&st, usage)
 		}
@@ -360,6 +378,9 @@ func (d *Driver) Stop(ctx context.Context, tenantID string, runtimeID string, gr
 		}
 		return fmt.Errorf("cubesandbox: pause sandbox %s: %w", st.SandboxID, err)
 	}
+	st.FrozenDSH = d.isPlanC() && waitErr == nil
+	st.PausedAt = time.Now().UTC()
+	_ = d.state.Save(st)
 	return nil
 }
 

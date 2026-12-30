@@ -21,13 +21,16 @@ type DiskUsageCache struct {
 
 // TenantState persists the mapping between a dsh-cloud tenant and its CubeSandbox instance on disk.
 type TenantState struct {
-	TenantID        string          `json:"tenantId"`
-	SandboxID       string          `json:"sandboxId"`
-	TemplateID      string          `json:"templateId,omitempty"`
-	Domain          string          `json:"domain,omitempty"`
-	EnvdAccessToken string          `json:"envdAccessToken,omitempty"`
-	LastDiskUsage   *DiskUsageCache `json:"lastDiskUsage,omitempty"`
-	UpdatedAt       time.Time       `json:"updatedAt"`
+	TenantID           string          `json:"tenantId"`
+	SandboxID          string          `json:"sandboxId"`
+	TemplateID         string          `json:"templateId,omitempty"`
+	Domain             string          `json:"domain,omitempty"`
+	EnvdAccessToken    string          `json:"envdAccessToken,omitempty"`
+	LastDiskUsage      *DiskUsageCache `json:"lastDiskUsage,omitempty"`
+	FrozenDSH          bool            `json:"frozenDsh,omitempty"`
+	PausedAt           time.Time       `json:"pausedAt,omitempty"`
+	CachedLLMPatchHash string          `json:"cachedLlmPatchHash,omitempty"`
+	UpdatedAt          time.Time       `json:"updatedAt"`
 }
 
 type stateStore struct {

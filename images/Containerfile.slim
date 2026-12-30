@@ -1,0 +1,59 @@
+# Solution 1 Lightweight Slim DSH Host OCI image (~200 MiB runtime footprint).
+# Contains ONLY Node.js 24, unmodified deepseek-harness web/cli host, @deepseek-ai/dsh-cloud-guest,
+# @deepseek-ai/dsh-browser-bridge, and @deepseek-ai/dsh-sandbox-remote.
+# Heavy runtimes (LibreOffice, /opt/dsh-python, ffmpeg, build-essential, cmake) are moved to
+# images/Containerfile.sandbox so pure-chat/browsing sessions never allocate heavy tool sandboxes.
+
+FROM node:24-bookworm-slim AS slim
+
+ARG APT_MIRROR=mirrors.aliyun.com
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      iproute2 \
+      procps \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN userdel -r node 2>/dev/null || true \
+    && groupadd --gid 1000 harness \
+    && useradd --uid 1000 --gid 1000 --home-dir /home/harness --create-home --shell /bin/bash harness \
+    && mkdir -p /workspace/default /opt/dsh /opt/dsh-cloud /run/dsh-cloud \
+    && chown -R 1000:1000 /home/harness /workspace /run/dsh-cloud
+
+WORKDIR /opt/dsh
+
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY node_modules ./node_modules
+COPY vendor ./vendor
+COPY native ./native
+COPY packages ./packages
+COPY apps/cli ./apps/cli
+COPY apps/web/package.json ./apps/web/package.json
+COPY apps/web/dist ./apps/web/dist
+COPY --from=dsh_cloud images/entrypoint.sh /usr/local/bin/dsh-cloud-entrypoint
+COPY --from=dsh_cloud images/cloud-guest.patch.yml /opt/dsh-cloud/images/cloud-guest.patch.yml
+COPY --from=dsh_cloud images/cloud-slim-host.patch.yml /opt/dsh-cloud/images/cloud-slim-host.patch.yml
+COPY --from=dsh_cloud guest-plugin /opt/dsh-cloud/guest-plugin
+COPY --from=dsh_cloud packages/sandbox-remote /opt/dsh-cloud/packages/sandbox-remote
+COPY --from=dsh_cloud dsh-browser-bridge/plugin /opt/dsh-cloud/dsh-browser-bridge/plugin
+
+RUN chmod 0755 /usr/local/bin/dsh-cloud-entrypoint
+
+USER 1000:1000
+ENV HOME=/home/harness \
+    DSH_HOME=/home/harness/.dsh \
+    DSH_CLOUD_DEFAULT_WORKSPACE=/workspace/default \
+    DSH_CLOUD_ROOT=/opt/dsh-cloud \
+    DSH_CLOUD_PATCH=/opt/dsh-cloud/images/cloud-guest.patch.yml \
+    DSH_CLOUD_SLIM_PATCH=/opt/dsh-cloud/images/cloud-slim-host.patch.yml
+
+EXPOSE 3080
+ENTRYPOINT ["/usr/local/bin/dsh-cloud-entrypoint"]

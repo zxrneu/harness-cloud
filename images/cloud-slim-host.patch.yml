@@ -1,0 +1,29 @@
+# Solution 1 Slim Host overlay for unmodified `dsh --profile web` (--sandbox-mode=slim-host).
+# Disables heavy local execution providers inside the lightweight per-tenant Slim DSH Host
+# and delegates FileSystem, Subprocess, SandboxService, and SpillStore to @deepseek-ai/dsh-sandbox-remote
+# backed by harness-cloud's SandboxBroker (Warm Pool + 4-State Tool Lease + Artifact Promotion).
+
+- id: fs-sandbox
+  disabled: true
+
+- id: subprocess
+  disabled: true
+
+- id: sandbox
+  disabled: true
+
+- id: spill-local
+  disabled: true
+
+- id: office-kit
+  disabled: true
+
+- insert:
+    - id: sandbox-remote
+      name: '@deepseek-ai/dsh-sandbox-remote'
+      config:
+        brokerUrl: !!js process.env.DSH_SANDBOX_BROKER_URL ?? 'http://host.containers.internal:18091'
+        brokerToken: !!js process.env.DSH_SANDBOX_BROKER_TOKEN ?? ''
+        tenantId: !!js process.env.DSH_TENANT_ID ?? ''
+        hostWorkspaceRoot: !!js process.env.DSH_HOST_WORKSPACE_ROOT ?? ''
+        workspaceRoot: /workspace

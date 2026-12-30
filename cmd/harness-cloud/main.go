@@ -297,6 +297,8 @@ func initDriver(cfg config.Config) (runtime.RuntimeDriver, *cubesandbox.Driver, 
 			NodeID:            cfg.NodeID,
 			LLMProxyBaseURL:   resolveCubeLLMProxyURL(cfg),
 			OutboundHTTPProxy: cfg.OutboundHTTPProxy,
+			FreezeMode:        cfg.CubeSandboxFreezeMode,
+			StalePauseMaxAge:  cfg.CubeSandboxStalePauseAge,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to initialize cubesandbox driver: %w", err)
