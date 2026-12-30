@@ -12,6 +12,15 @@
 import { BridgeErrorCode, isAllowedTabUrl } from './protocol.js';
 import { buildAccessibilitySnapshot } from './ax-snapshot.js';
 
+function getOptionalService(ctx, key) {
+  if (!ctx) return undefined;
+  if (typeof ctx.get === 'function') {
+    const val = ctx.get(key);
+    if (val !== undefined) return val;
+  }
+  return ctx[key];
+}
+
 function textOutput(value) {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
 }
@@ -462,11 +471,24 @@ export function mountNativeBrowserTools({
         additionalProperties: false,
       },
       projectContent(_exec, result) {
+        if (result?.isError) return undefined;
         const v = result?.value;
-        if (!v || typeof v._imageBase64 !== 'string') return undefined;
+        const att = v?.attachment;
+        if (!att || typeof att.attachmentId !== 'string' || !att.attachmentId) return undefined;
         return [
-          { type: 'text', text: JSON.stringify({ tabId: v.tabId, format: v.format, byteLength: v.byteLength }) },
-          { type: 'image', mediaType: v.format === 'jpeg' ? 'image/jpeg' : 'image/png', data: v._imageBase64 },
+          {
+            type: 'text',
+            text: JSON.stringify({
+              tabId: v.tabId,
+              format: v.format,
+              mediaType: att.mediaType,
+              byteLength: v.byteLength,
+              attachmentId: att.attachmentId,
+              ...(typeof att.width === 'number' ? { width: att.width } : {}),
+              ...(typeof att.height === 'number' ? { height: att.height } : {}),
+            }),
+          },
+          { type: 'image', attachment: att },
         ];
       },
       async execute(args, exec) {
@@ -479,7 +501,8 @@ export function mountNativeBrowserTools({
           exec,
         });
         return bridge.withTabLock(args.tabId, async () => {
-          const format = args.format || 'png';
+          const format = args.format === 'jpeg' ? 'jpeg' : 'png';
+          const mediaType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
           const res = await bridge.request(
             'cdp/send',
             {
@@ -489,13 +512,51 @@ export function mountNativeBrowserTools({
             },
             { signal: exec?.signal },
           );
-          const data = res?.data || '';
+          const data = typeof res?.data === 'string' ? res.data : '';
+          const bytes = Buffer.from(data, 'base64');
+          const attachments = getOptionalService(ctx, 'attachments');
+          if (attachments && typeof attachments.saveImage === 'function' && bytes.length > 0) {
+            try {
+              const ref = await attachments.saveImage({
+                data: bytes,
+                mediaType,
+                name: `browser-tab-${args.tabId}.${format === 'jpeg' ? 'jpg' : 'png'}`,
+              });
+              const attachment = {
+                attachmentId: ref.attachmentId,
+                mediaType: ref.mediaType,
+                bytes: ref.bytes,
+                width: ref.width,
+                height: ref.height,
+                ...(ref.name !== undefined ? { name: ref.name } : {}),
+                ...(ref.originalDimensions !== undefined ? { originalDimensions: { ...ref.originalDimensions } } : {}),
+              };
+              return {
+                ok: true,
+                tabId: args.tabId,
+                format,
+                mediaType,
+                byteLength: bytes.length,
+                attachment,
+              };
+            } catch (err) {
+              return {
+                ok: true,
+                tabId: args.tabId,
+                format,
+                mediaType,
+                byteLength: bytes.length,
+                warning: `Screenshot captured (${bytes.length} bytes), but attachment storage rejected it: ${err?.message || String(err)}`,
+              };
+            }
+          }
           return {
             ok: true,
             tabId: args.tabId,
             format,
-            byteLength: Buffer.byteLength(data, 'base64'),
-            _imageBase64: data,
+            mediaType,
+            byteLength: bytes.length,
+            note: 'Screenshot captured; host attachments service is unavailable so only metadata was returned.',
           };
         });
       },
@@ -785,10 +846,11 @@ export function mountNativeBrowserTools({
     }),
   ];
 
+  const toolsSvc = getOptionalService(ctx, 'tools');
   const disposers = [];
   for (const tool of tools) {
-    if (ctx?.tools?.register) {
-      const dispose = ctx.tools.register(tool);
+    if (toolsSvc?.register) {
+      const dispose = toolsSvc.register(tool);
       if (typeof dispose === 'function') disposers.push(dispose);
     }
   }

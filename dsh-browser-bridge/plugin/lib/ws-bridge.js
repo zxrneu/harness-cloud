@@ -98,9 +98,10 @@ export class BridgeSessionManager extends EventEmitter {
       handler: (req, socket, head) => this.handleUpgrade(req, socket, head),
     });
 
+    const transferRoutePath = this.transferPathPrefix.replace(/\/+$/, '') || '/';
     const unsubTransfer = ctx.webServer.register({
       kind: 'prefix',
-      path: this.transferPathPrefix,
+      path: transferRoutePath,
       auth: 'anonymous',
       handler: (req, res) => this.fileTransfer.handleHttpRequest(req, res),
     });

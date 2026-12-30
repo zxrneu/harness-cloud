@@ -254,7 +254,7 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.webServer.register({
     kind: 'prefix',
-    path: DEFAULT_PORT_PROXY_PREFIX,
+    path: DEFAULT_PORT_PROXY_PREFIX.replace(/\/+$/, '') || '/',
     auth: 'anonymous',
     handler: (req, res) => {
       const candidate = readSingleHeader(req.headers, headerName)

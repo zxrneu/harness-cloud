@@ -11,6 +11,16 @@ import {
 } from '../shared/protocol.js';
 import { getLocalConfig, getSessionState, patchSessionState } from './storage.js';
 
+function effectiveTabUrl(tab) {
+  if (typeof tab?.url === 'string' && tab.url.trim().length > 0) {
+    return tab.url;
+  }
+  if (typeof tab?.pendingUrl === 'string' && tab.pendingUrl.trim().length > 0) {
+    return tab.pendingUrl;
+  }
+  return '';
+}
+
 export function createTabGroupManager(chromeApi = chrome) {
   async function findManagedGroupId() {
     const session = await getSessionState(chromeApi.storage.session);
@@ -48,12 +58,13 @@ export function createTabGroupManager(chromeApi = chrome) {
     ]);
     const attachedSet = new Set(session.attachedTabIds);
     return tabs
-      .filter((t) => typeof t.id === 'number' && isAllowedTabUrl(t.url, config.capabilities.blockedOriginPatterns).allowed)
+      .filter((t) => typeof t.id === 'number' && isAllowedTabUrl(effectiveTabUrl(t), config.capabilities.blockedOriginPatterns).allowed)
       .map((t) => ({
         tabId: t.id,
         windowId: t.windowId,
         title: t.title || '',
-        url: t.url || '',
+        url: effectiveTabUrl(t),
+        status: t.status || '',
         active: Boolean(t.active),
         attached: attachedSet.has(t.id),
         groupId,
@@ -68,7 +79,8 @@ export function createTabGroupManager(chromeApi = chrome) {
       throw err;
     }
     const config = await getLocalConfig(chromeApi.storage.local);
-    const urlCheck = isAllowedTabUrl(tab.url, config.capabilities.blockedOriginPatterns);
+    const tabUrl = effectiveTabUrl(tab);
+    const urlCheck = isAllowedTabUrl(tabUrl, config.capabilities.blockedOriginPatterns);
     if (!urlCheck.allowed) {
       const err = new Error(`Cannot authorize tab: ${urlCheck.reason}`);
       err.code = BridgeErrorCode.FORBIDDEN;
@@ -93,7 +105,7 @@ export function createTabGroupManager(chromeApi = chrome) {
       collapsed: false,
     });
     await patchSessionState({ managedGroupId: groupId }, chromeApi.storage.session);
-    return { tabId: tab.id, groupId, title: tab.title || '', url: tab.url || '' };
+    return { tabId: tab.id, groupId, title: tab.title || '', url: tabUrl };
   }
 
   async function unauthorizeTab(tabId) {
@@ -132,7 +144,8 @@ export function createTabGroupManager(chromeApi = chrome) {
       throw err;
     }
     const config = await getLocalConfig(chromeApi.storage.local);
-    const urlCheck = isAllowedTabUrl(tab.url, config.capabilities.blockedOriginPatterns);
+    const tabUrl = effectiveTabUrl(tab);
+    const urlCheck = isAllowedTabUrl(tabUrl, config.capabilities.blockedOriginPatterns);
     if (!urlCheck.allowed) {
       const err = new Error(`Tab ${tabId} URL blocked: ${urlCheck.reason}`);
       err.code = BridgeErrorCode.FORBIDDEN;
@@ -182,7 +195,8 @@ export function createTabGroupManager(chromeApi = chrome) {
       tabId: tab.id,
       windowId: tab.windowId,
       title: tab.title || '',
-      url: tab.url || urlCheck.url.toString(),
+      url: effectiveTabUrl(tab) || urlCheck.url.toString(),
+      status: tab.status || 'loading',
       active: Boolean(tab.active),
       attached: false,
       groupId,

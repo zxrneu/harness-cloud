@@ -58,7 +58,7 @@ async function createTestHost({ workspaceRoot, stateDir, approvalDecision = 'all
       return;
     }
     for (const [prefix, route] of prefixRoutes.entries()) {
-      if (urlObj.pathname.startsWith(prefix)) {
+      if (urlObj.pathname === prefix || urlObj.pathname.startsWith(`${prefix}/`)) {
         await route.handler(req, res);
         return;
       }
@@ -126,6 +126,19 @@ async function createTestHost({ workspaceRoot, stateDir, approvalDecision = 'all
       async request(req) {
         approvalCalls.push(req);
         return typeof approvalDecision === 'function' ? approvalDecision(req) : approvalDecision;
+      },
+    },
+    attachments: {
+      async saveImage({ data, mediaType, name }) {
+        const digest = createHash('sha256').update(data).digest('hex');
+        return {
+          attachmentId: `sha256:${digest}`,
+          mediaType,
+          bytes: data.length,
+          width: 1280,
+          height: 720,
+          ...(name ? { name } : {}),
+        };
       },
     },
   };
@@ -423,12 +436,14 @@ test('End-to-end WS bridge: auth handshake, native tools, file upload/download, 
     await host.tools.get('browser_click').execute({ tabId: 42, ref: '@e1' }, {});
     assert.equal(host.approvalCalls.length, beforeApprovals + 1);
 
-    // Screenshot returns multimodal image ContentBlock
+    // Screenshot saves via ctx.attachments.saveImage and returns a DSH ImageAttachmentRef ContentBlock
     const shotTool = host.tools.get('browser_screenshot');
     const shotVal = await shotTool.execute({ tabId: 42 }, {});
+    assert.ok(shotVal.attachment?.attachmentId?.startsWith('sha256:'));
     const blocks = shotTool.projectContent({}, { value: shotVal });
     assert.equal(blocks[1].type, 'image');
-    assert.equal(blocks[1].mediaType, 'image/png');
+    assert.equal(blocks[1].attachment.attachmentId, shotVal.attachment.attachmentId);
+    assert.equal(blocks[1].attachment.mediaType, 'image/png');
 
     // Remote -> Local file upload triggers approval and sends chunks + uploadToElement
     const uploadRes = await host.tools.get('browser_upload_file').execute(
@@ -513,11 +528,67 @@ test('End-to-end WS bridge: auth handshake, native tools, file upload/download, 
   }
 });
 
-test('Regression: Cordis inject arrays, DSH JSON schema subset, output.render(args, value), and extension.zip download', async () => {
+test('Regression: Cordis inject arrays, DSH __ModuleLoader__ client bundle, JSON schema subset, output.render(args, value), and extension.zip download', async () => {
+  const vm = await import('node:vm');
   const hostMod = await import('../lib/index.js');
-  const clientMod = await import('../lib/client.js');
   assert.deepEqual(hostMod.inject, ['webServer']);
-  assert.deepEqual(clientMod.inject, []);
+
+  // Validate lib/client.js executes as a classic <script> and registers via window.__ModuleLoader__.load
+  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
+  let registered = null;
+  vm.runInNewContext(clientSrc, {
+    window: {
+      __ModuleLoader__: {
+        load(entry) {
+          registered = entry;
+        },
+      },
+    },
+  });
+  assert.ok(registered, 'client.js must call window.__ModuleLoader__.load');
+  assert.equal(registered.id, '@deepseek-ai/dsh-browser-bridge');
+  assert.equal(typeof registered.factory, 'function');
+  const clientMod = registered.factory((id) => {
+    if (id === 'react') {
+      return {
+        useRef: () => ({ current: null }),
+        useEffect: () => {},
+        createElement: (tag, props) => ({ tag, props }),
+      };
+    }
+    throw new Error(`unexpected require(${id})`);
+  });
+  assert.equal(clientMod.name, 'client-ui-browser-bridge');
+  assert.deepEqual(Array.from(clientMod.inject), ['slots']);
+  assert.equal(typeof clientMod.apply, 'function');
+  assert.equal(typeof clientMod.createBrowserBridgePanelElement, 'function');
+
+  // Verify apply(ctx) uses slots.inject('plugins.item', () => slots.register({ name: 'plugins.item', id: 'browser-bridge', ... }, Component))
+  let slotRegistration = null;
+  let injectedSlotName = null;
+  let effectRegistered = false;
+  clientMod.apply({
+    slots: {
+      inject(slotName, fn) {
+        injectedSlotName = slotName;
+        return fn();
+      },
+      register(options, component) {
+        slotRegistration = { options, component };
+        return () => {};
+      },
+    },
+    effect(fn) {
+      effectRegistered = true;
+      fn();
+    },
+  });
+  assert.equal(effectRegistered, true);
+  assert.equal(injectedSlotName, 'plugins.item');
+  assert.equal(slotRegistration.options.name, 'plugins.item');
+  assert.equal(slotRegistration.options.id, 'browser-bridge');
+  assert.equal(typeof slotRegistration.component, 'function');
+  assert.equal(typeof slotRegistration.component({ view: 'summary' }), 'string');
 
   const dir = makeTmpDir();
   const wsDir = join(dir, 'workspace');

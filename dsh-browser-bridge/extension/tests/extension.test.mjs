@@ -359,3 +359,30 @@ test('OffscreenTransport handles auth_error (1008) without reconnect loop and sl
   assert.equal(events.at(-1).state, 'sleeping');
   transport.disconnect();
 });
+
+test('TabGroupManager accepts pendingUrl while newly opened Chrome tab is still loading (url === "")', async () => {
+  const chromeApi = createMockChrome();
+  await patchLocalConfig({ capabilities: { allowNavigation: true } }, chromeApi.storage.local);
+  const manager = createTabGroupManager(chromeApi);
+
+  const created = await manager.createAuthorizedTab('https://example.com', true);
+  // Simulate Chrome's initial loading state where tab.url is "" and tab.pendingUrl holds the destination URL
+  const raw = chromeApi._tabs.get(created.tabId);
+  raw.url = '';
+  raw.pendingUrl = 'https://example.com/';
+  raw.status = 'loading';
+
+  const list = await manager.listAuthorizedTabs();
+  assert.equal(list.length, 1);
+  assert.equal(list[0].tabId, created.tabId);
+  assert.equal(list[0].url, 'https://example.com/');
+  assert.equal(list[0].status, 'loading');
+
+  const auth = await manager.assertTabAuthorized(created.tabId);
+  assert.equal(auth.tab.id, created.tabId);
+
+  // Blocked schemes in pendingUrl must still be rejected
+  raw.pendingUrl = 'chrome://settings';
+  await assert.rejects(() => manager.assertTabAuthorized(created.tabId), /URL blocked/);
+  assert.equal((await manager.listAuthorizedTabs()).length, 0);
+});

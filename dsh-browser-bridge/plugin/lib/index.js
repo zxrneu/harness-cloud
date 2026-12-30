@@ -237,9 +237,8 @@ export function createBrowserBridgeController(ctx, rawConfig = {}) {
     activeCdpProvider = nextProvider;
 
     if (activeMode === 'native') {
-      const toolsSvc = getOptionalService(ctx, 'tools');
       nativeHandle = mountNativeBrowserTools({
-        ctx: toolsSvc ? { ...ctx, tools: toolsSvc } : ctx,
+        ctx,
         bridge,
         guard,
         fileTransfer,
@@ -295,9 +294,10 @@ export function createBrowserBridgeController(ctx, rawConfig = {}) {
     const webServer = getOptionalService(ctx, 'webServer');
     if (!webServer?.register) return;
     const prefix = '/_browser_bridge/admin/';
+    const routePath = prefix.replace(/\/+$/, '') || '/';
     const unsub = webServer.register({
       kind: 'prefix',
-      path: prefix,
+      path: routePath,
       auth: 'required',
       handler: async (req, res) => {
         const urlObj = new URL(req.url || '/', 'http://localhost');

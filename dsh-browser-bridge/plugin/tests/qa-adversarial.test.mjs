@@ -174,7 +174,7 @@ async function createFullHost({ workspaceRoot, stateDir, approvalDecision = 'all
       return;
     }
     for (const [prefix, route] of prefixRoutes.entries()) {
-      if (urlObj.pathname.startsWith(prefix)) {
+      if (urlObj.pathname === prefix || urlObj.pathname.startsWith(`${prefix}/`)) {
         await route.handler(req, res);
         return;
       }
