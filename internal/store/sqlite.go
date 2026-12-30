@@ -9,12 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 5
+const currentSchemaVersion = 6
 
 // sqliteTimeFormat uses fixed-width UTC RFC3339 nanoseconds so SQLite TEXT comparisons
 // match chronological order even on exact whole seconds (where time.RFC3339Nano omits ".000").
@@ -58,8 +59,10 @@ type scanner interface {
 // Store wraps SQLite persistence for the harness-cloud control plane.
 // db is a serialized single-connection writer handle; readDB is a concurrent query-only WAL reader pool.
 type Store struct {
-	db     *sql.DB
-	readDB *sql.DB
+	db       *sql.DB
+	readDB   *sql.DB
+	encKeyMu sync.RWMutex
+	encKey   [32]byte
 }
 
 func buildSQLiteDSN(dbPath string, readOnly bool) string {
@@ -93,6 +96,11 @@ func Open(dbPath string) (*Store, error) {
 		_ = f.Close()
 	}
 
+	masterKey, err := loadOrCreateMasterKey(dbPath, dir)
+	if err != nil {
+		return nil, err
+	}
+
 	writeDB, err := sql.Open("sqlite", buildSQLiteDSN(dbPath, false))
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite writer: %w", err)
@@ -120,7 +128,7 @@ func Open(dbPath string) (*Store, error) {
 	_ = os.Chmod(dbPath, 0o600)
 	_ = os.Chmod(dbPath+"-wal", 0o600)
 	_ = os.Chmod(dbPath+"-shm", 0o600)
-	return &Store{db: writeDB, readDB: readDB}, nil
+	return &Store{db: writeDB, readDB: readDB, encKey: masterKey}, nil
 }
 
 // Close checkpoints WAL and releases both reader and writer SQLite database handles.
@@ -256,7 +264,7 @@ CREATE TABLE IF NOT EXISTS preview_shares (
 
 CREATE INDEX IF NOT EXISTS idx_preview_shares_tenant
 	ON preview_shares(tenant_id, agent_type, revoked_at, expires_at);
-`
+` + schemaV6DDL
 	if _, err := db.Exec(ddl); err != nil {
 		return fmt.Errorf("store: migrate schema: %w", err)
 	}
@@ -282,10 +290,112 @@ CREATE INDEX IF NOT EXISTS idx_preview_shares_tenant
 			return err
 		}
 	}
+	if userVersion < 6 {
+		if err := migrateSchemaV6(db); err != nil {
+			return err
+		}
+	}
 	if userVersion < currentSchemaVersion {
 		if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, currentSchemaVersion)); err != nil {
 			return fmt.Errorf("store: set user_version: %w", err)
 		}
+	}
+	return nil
+}
+
+const schemaV6DDL = `
+CREATE TABLE IF NOT EXISTS sandboxes (
+	sandbox_id TEXT PRIMARY KEY,
+	backend TEXT NOT NULL,
+	runtime_id TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL,
+	tainted_tenant_id TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	node_id TEXT NOT NULL DEFAULT '',
+	endpoint TEXT NOT NULL DEFAULT '',
+	envd_access_token TEXT NOT NULL DEFAULT '',
+	image_digest TEXT NOT NULL DEFAULT '',
+	skill_manifest_hash TEXT NOT NULL DEFAULT '',
+	workspace_path TEXT NOT NULL DEFAULT '',
+	active_leases INTEGER NOT NULL DEFAULT 0,
+	cold_rebuilt INTEGER NOT NULL DEFAULT 0,
+	recreated_notice_pending INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	claimed_at TEXT,
+	last_active_at TEXT NOT NULL,
+	paused_at TEXT,
+	destroyed_at TEXT,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sandboxes_state
+	ON sandboxes(state, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_sandboxes_tenant_state
+	ON sandboxes(tainted_tenant_id, state, updated_at)
+	WHERE tainted_tenant_id != '';
+
+CREATE TRIGGER IF NOT EXISTS trg_sandboxes_taint_insert
+BEFORE INSERT ON sandboxes
+FOR EACH ROW
+WHEN (NEW.state = 'warm_pool' AND NEW.tainted_tenant_id != '')
+  OR (NEW.state IN ('active', 'paused') AND NEW.tainted_tenant_id = '')
+BEGIN
+	SELECT RAISE(ABORT, 'sandbox taint state invariant violated on insert');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_sandboxes_taint_immutable
+BEFORE UPDATE ON sandboxes
+FOR EACH ROW
+WHEN (OLD.tainted_tenant_id != '' AND NEW.tainted_tenant_id != OLD.tainted_tenant_id)
+  OR (NEW.state = 'warm_pool' AND (OLD.tainted_tenant_id != '' OR NEW.tainted_tenant_id != ''))
+  OR (NEW.state IN ('active', 'paused') AND NEW.tainted_tenant_id = '')
+BEGIN
+	SELECT RAISE(ABORT, 'sandbox tainted_tenant_id is immutable once set');
+END;
+
+CREATE TABLE IF NOT EXISTS artifacts (
+	artifact_id TEXT PRIMARY KEY,
+	tenant_id TEXT NOT NULL,
+	session_id TEXT NOT NULL DEFAULT '',
+	sandbox_id TEXT NOT NULL DEFAULT '',
+	lease_id TEXT NOT NULL DEFAULT '',
+	filename TEXT NOT NULL,
+	sandbox_path TEXT NOT NULL DEFAULT '',
+	storage_rel_path TEXT NOT NULL,
+	mime_type TEXT NOT NULL,
+	size_bytes INTEGER NOT NULL,
+	sha256 TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_tenant_created
+	ON artifacts(tenant_id, created_at DESC, artifact_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_tenant_session
+	ON artifacts(tenant_id, session_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS tenant_secrets (
+	tenant_id TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	name TEXT NOT NULL,
+	protocol TEXT NOT NULL DEFAULT '',
+	base_url TEXT NOT NULL DEFAULT '',
+	secret_ciphertext TEXT NOT NULL,
+	metadata_json TEXT NOT NULL DEFAULT '{}',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (tenant_id, kind, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tenant_secrets_tenant_kind
+	ON tenant_secrets(tenant_id, kind, name);
+`
+
+func migrateSchemaV6(db *sql.DB) error {
+	if _, err := db.Exec(schemaV6DDL); err != nil {
+		return fmt.Errorf("store: migrate schema v6: %w", err)
 	}
 	return nil
 }

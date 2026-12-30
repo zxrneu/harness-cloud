@@ -7,3 +7,4 @@
 .openidea/
 node_modules/
 *.local.md
+.agents/

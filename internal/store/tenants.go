@@ -538,17 +538,36 @@ WHERE tenant_id = ?
 	return updated, nil
 }
 
-// DeleteTenant removes a tenant and cascades to its instances rows, returning sql.ErrNoRows if absent.
+// DeleteTenant removes a tenant and cascades to its instances, preview_shares, tenant_secrets,
+// artifacts, and tainted sandboxes rows inside a single write transaction, returning sql.ErrNoRows if absent.
 func (s *Store) DeleteTenant(ctx context.Context, tenantID string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM tenants WHERE tenant_id = ?`, tenantID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tenant_secrets WHERE tenant_id = ?`, tenantID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM artifacts WHERE tenant_id = ?`, tenantID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sandboxes WHERE tainted_tenant_id = ?`, tenantID); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM tenants WHERE tenant_id = ?`, tenantID)
 	if err != nil {
 		return err
 	}
 	affected, err := res.RowsAffected()
-	if err == nil && affected == 0 {
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
 		return sql.ErrNoRows
 	}
-	return err
+	return tx.Commit()
 }
 
 func scanTenantInstance(row scanner) (TenantInstanceRecord, error) {
