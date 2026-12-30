@@ -34,11 +34,18 @@ func (m *Manager) ReapIdleOnce(ctx context.Context) {
 	if len(candidates) == 0 {
 		return
 	}
-	// Filter out Super-agent instances configured with keep_alive=true so always-on routers stay online.
+	// Filter out Super-agent instances configured with keep_alive=true while Super-agent is available.
+	// On transient DB errors, fail closed (skip reaping) so keep-alive instances are never accidentally stopped.
 	filtered := candidates[:0]
+	saAvailable := m.SuperAgentAvailable()
 	for _, inst := range candidates {
-		if inst.AgentType == store.AgentSuperAgent && m.store != nil {
-			if saSettings, err := m.store.GetSuperAgentSettings(ctx, inst.TenantID); err == nil && saSettings.KeepAlive {
+		if inst.AgentType == store.AgentSuperAgent && saAvailable && m.store != nil {
+			saSettings, err := m.store.GetSuperAgentSettings(ctx, inst.TenantID)
+			if err != nil {
+				m.logger.Warn("reaper: failed to read superagent settings; deferring stop", "tenant", inst.TenantID, "error", err)
+				continue
+			}
+			if saSettings.KeepAlive {
 				continue
 			}
 		}
@@ -157,6 +164,81 @@ func (m *Manager) WakeDueSchedulesOnce(ctx context.Context) {
 	}
 }
 
+// ReconcileKeepAliveSuperAgentsOnce ensures stopped keep_alive=true Super-agents are restarted with backoff.
+func (m *Manager) ReconcileKeepAliveSuperAgentsOnce(ctx context.Context) {
+	if !m.SuperAgentAvailable() || m.store == nil || m.driver == nil {
+		return
+	}
+	tenants, err := m.store.ListKeepAliveSuperAgentTenants(ctx)
+	if err != nil {
+		m.logger.Warn("superagent-keepalive: list keep-alive tenants failed", "error", err)
+		return
+	}
+	cfg := m.config()
+	now := time.Now().UTC()
+	for _, tid := range tenants {
+		if !m.isTenantOwnerActive(ctx, tid) {
+			continue
+		}
+		key := instanceKey(tid, store.AgentSuperAgent)
+		m.mu.Lock()
+		if m.shuttingDown {
+			m.mu.Unlock()
+			return
+		}
+		if _, active := m.active[key]; active {
+			m.mu.Unlock()
+			continue
+		}
+		if _, booting := m.booting[key]; booting {
+			m.mu.Unlock()
+			continue
+		}
+		if _, stopping := m.stopping[key]; stopping {
+			m.mu.Unlock()
+			continue
+		}
+		if _, quiesced := m.quiesced[key]; quiesced {
+			m.mu.Unlock()
+			continue
+		}
+		if _, pending := m.wakePending[key]; pending {
+			m.mu.Unlock()
+			continue
+		}
+		if bo, hasBackoff := m.schedBackoff[key]; hasBackoff && now.Before(bo.nextRetryAt) {
+			m.mu.Unlock()
+			continue
+		}
+		m.mu.Unlock()
+
+		select {
+		case m.schedSem <- struct{}{}:
+		default:
+			return
+		}
+		go func(target store.InstanceKey) {
+			defer func() { <-m.schedSem }()
+			bootCtx, cancel := context.WithTimeout(ctx, cfg.BootTimeout)
+			defer cancel()
+			if _, err := m.EnsureRunningForAgent(bootCtx, target.TenantID, target.AgentType); err != nil {
+				m.mu.Lock()
+				st := m.schedBackoff[target]
+				st.failures++
+				delay := scheduleBackoffDuration(st.failures)
+				st.nextRetryAt = time.Now().UTC().Add(delay)
+				m.schedBackoff[target] = st
+				m.mu.Unlock()
+				m.logger.Warn("superagent-keepalive: reconcile start failed", "tenant", target.TenantID, "failures", st.failures, "backoff", delay, "error", err)
+				return
+			}
+			m.mu.Lock()
+			delete(m.schedBackoff, target)
+			m.mu.Unlock()
+		}(key)
+	}
+}
+
 func (m *Manager) reaperLoop(ctx context.Context) {
 	interval := m.reaperInterval()
 	ticker := time.NewTicker(interval)
@@ -192,6 +274,7 @@ func (m *Manager) scheduleWakeLoop(ctx context.Context) {
 			ticker.Reset(m.scheduleWakeInterval())
 		case <-ticker.C:
 			m.WakeDueSchedulesOnce(ctx)
+			m.ReconcileKeepAliveSuperAgentsOnce(ctx)
 		}
 	}
 }

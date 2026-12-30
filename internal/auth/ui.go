@@ -93,19 +93,26 @@ func (a *Authenticator) serveRegisterPage(w http.ResponseWriter, status int, err
 	}
 
 	workspaceField := ""
-	if a.PiEnabled() {
+	if a.PiEnabled() || a.SuperAgentEnabled() {
 		sel := func(val string) string {
 			if val == defaultWorkspace {
 				return " selected"
 			}
 			return ""
 		}
+		var opts strings.Builder
+		opts.WriteString(`<option value="dsh"` + sel("dsh") + `>DeepSeek Harness（DSH）</option>`)
+		if a.PiEnabled() {
+			opts.WriteString(`<option value="pi-web"` + sel("pi-web") + `>Pi Agent · Pi Web</option>`)
+			opts.WriteString(`<option value="pi-roam"` + sel("pi-roam") + `>Pi Agent · Pi Roam</option>`)
+		}
+		if a.SuperAgentEnabled() {
+			opts.WriteString(`<option value="superagent"` + sel("superagent") + `>DeepSeek Super-agent</option>`)
+		}
 		workspaceField = `<div class="field">` +
 			`<label for="default_workspace">默认工作区（注册后可随时切换）</label>` +
 			`<select id="default_workspace" name="default_workspace">` +
-			`<option value="dsh"` + sel("dsh") + `>DeepSeek Harness（DSH）</option>` +
-			`<option value="pi-web"` + sel("pi-web") + `>Pi Agent · Pi Web</option>` +
-			`<option value="pi-roam"` + sel("pi-roam") + `>Pi Agent · Pi Roam</option>` +
+			opts.String() +
 			`</select>` +
 			`<p class="field-hint">所有工作区共享同一账号与配额，可随时在悬浮球或个人工作台自由切换。</p>` +
 			`</div>`

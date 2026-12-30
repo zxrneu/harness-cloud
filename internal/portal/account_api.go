@@ -174,8 +174,14 @@ func (h *Handler) handleUpdateProfile(w http.ResponseWriter, r *http.Request, pr
 			piRestartRecommended = true
 		}
 	}
+	pv := h.buildProfileView(updated)
+	if h.manager != nil && h.manager.SuperAgentAvailable() {
+		if shared, sErr := h.manager.ListSharedSuperAgentsForUser(r.Context(), principal.TenantID); sErr == nil {
+			pv.SharedSuperAgents = shared
+		}
+	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
-		"profile":              h.buildProfileView(updated),
+		"profile":              pv,
 		"piRestartRecommended": piRestartRecommended,
 	})
 }

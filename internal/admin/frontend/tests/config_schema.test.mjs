@@ -257,7 +257,13 @@ describe('display, unit conversion, and filter helpers', () => {
 
   it('converts vCPU and bytes inputs safely and rejects blank bytes strings', () => {
     assert.equal(parseCpuVcpuToMilli('2.5'), 2500);
-    assert.equal(parseCpuVcpuToMilli('abc'), 0);
+    assert.equal(parseCpuVcpuToMilli('0'), 0);
+    assert.equal(parseCpuVcpuToMilli(''), -1);
+    assert.equal(parseCpuVcpuToMilli('abc'), -1);
+    assert.notEqual(
+      validateFieldValue(FIELD_BY_KEY.superAgentCpuMilli, parseCpuVcpuToMilli('')),
+      '',
+    );
     assert.equal(parseBytesInput('2', 'GiB'), 2 * GIB);
     assert.equal(parseBytesInput('128', 'MiB'), 128 * MIB);
     assert.equal(parseBytesInput('0', 'GiB'), 0);

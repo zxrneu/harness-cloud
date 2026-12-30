@@ -493,8 +493,14 @@ export function formatDefaultValue(field: ConfigFieldDef, defaults: DynamicConfi
   }
   const v = defaults[field.key as NonSecretFieldKey];
   if (field.type === 'duration') return String(v);
-  if (field.type === 'cpu') return `${(Number(v) / 1000).toFixed(2).replace(/\.?0+$/, '')} vCPU (${v} mCPU)`;
-  if (field.type === 'bytes') return formatBytesHuman(v);
+  if (field.type === 'cpu') {
+    if (field.key === 'superAgentCpuMilli' && Number(v) === 0) return '0（继承默认）';
+    return `${(Number(v) / 1000).toFixed(2).replace(/\.?0+$/, '')} vCPU (${v} mCPU)`;
+  }
+  if (field.type === 'bytes') {
+    if (field.key === 'superAgentMemoryBytes' && Number(v) === 0) return '0（继承默认）';
+    return formatBytesHuman(v);
+  }
   if (field.type === 'percent') return Number(v) === 0 ? '0%（自动）' : `${Number(v)}%`;
   if (field.type === 'tokens') return Number(v) === 0 ? '0（不限制）' : `${Number(v).toLocaleString('en-US')} tokens`;
   if (field.type === 'count') return Number(v) === 0 ? '0（不限制）' : `${Number(v).toLocaleString('en-US')} 实例`;
@@ -646,8 +652,10 @@ export function buildConfigUpdatePayload(
 }
 
 export function parseCpuVcpuToMilli(vcpu: string | number): number {
-  const milli = Math.round(Number(vcpu) * 1000);
-  return Number.isFinite(milli) ? milli : 0;
+  if (typeof vcpu === 'string' && vcpu.trim() === '') return -1;
+  const n = Number(vcpu);
+  if (!Number.isFinite(n)) return -1;
+  return Math.round(n * 1000);
 }
 
 export function parseBytesInput(num: string | number, unit: ByteUnit): number {
@@ -693,14 +701,14 @@ export function isDriverIgnoredField(key: DynamicFieldKey, driver: string): bool
       key === 'piContainerImage' ||
       key === 'piEnabled' ||
       key === 'piRoamSharingEnabled' ||
-      key === 'superAgentContainerImage') &&
+      key === 'superAgentContainerImage' ||
+      key === 'superAgentCpuMilli' ||
+      key === 'superAgentMemoryBytes') &&
       driver !== 'podman') ||
     (key === 'superAgentEnabled' && driver !== 'podman' && driver !== 'local') ||
     (key === 'cubeSandboxTemplateId' && driver !== 'cubesandbox') ||
     ((key === 'defaultCpuMilli' ||
       key === 'defaultMemoryBytes' ||
-      key === 'superAgentCpuMilli' ||
-      key === 'superAgentMemoryBytes' ||
       key === 'outboundHttpProxy') &&
       driver === 'local')
   );

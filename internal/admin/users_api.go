@@ -84,6 +84,8 @@ func (h *Handler) toAdminUserView(rec store.AdminUserRecord) adminUserView {
 			state = store.StateRunning
 		} else if _, running := h.manager.GetRunningForAgent(rec.User.Username, store.AgentPi); running {
 			state = store.StateRunning
+		} else if _, running := h.manager.GetRunningForAgent(rec.User.Username, store.AgentSuperAgent); running {
+			state = store.StateRunning
 		}
 	}
 	return adminUserView{
@@ -246,6 +248,8 @@ func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 			tenantState = store.StateRunning
 		} else if _, running := h.manager.GetRunningForAgent(username, store.AgentPi); running {
 			tenantState = store.StateRunning
+		} else if _, running := h.manager.GetRunningForAgent(username, store.AgentSuperAgent); running {
+			tenantState = store.StateRunning
 		}
 	}
 
@@ -352,6 +356,9 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 			return
 		}
+		if nextStatus == store.UserDisabled && h.manager != nil {
+			h.manager.RevokeCollaboratorEverywhere(r.Context(), username)
+		}
 		if nextStatus == store.UserDisabled && req.StopInstance && h.manager != nil {
 			var stopErrs []string
 			if stopErr := h.manager.StopInstanceForAgent(r.Context(), username, store.AgentDSH, false); stopErr != nil {
@@ -359,6 +366,9 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, usern
 			}
 			if stopErr := h.manager.StopInstanceForAgent(r.Context(), username, store.AgentPi, false); stopErr != nil {
 				stopErrs = append(stopErrs, "pi: "+stopErr.Error())
+			}
+			if stopErr := h.manager.StopInstanceForAgent(r.Context(), username, store.AgentSuperAgent, false); stopErr != nil {
+				stopErrs = append(stopErrs, "superagent: "+stopErr.Error())
 			}
 			if len(stopErrs) > 0 {
 				stopInstanceErr = strings.Join(stopErrs, "; ")

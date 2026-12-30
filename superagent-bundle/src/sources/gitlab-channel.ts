@@ -48,7 +48,7 @@ export async function sendGitlab(host: Pick<SourceContext, 'commands'>, message:
     }
 
     const notesPath = `${resource}/notes`
-    const notes = await commands.gitlabPages(GitlabNoteSchema, `${notesPath}?per_page=100&sort=desc`)
+    const notes = await commands.gitlabApi(GitlabNoteSchema.array(), `${notesPath}?per_page=100&sort=desc`)
     if (notes.some(isDuplicate)) return 'sent'
     await commands.gitlabApi(z.unknown(), notesPath, '-X', 'POST', '-f', `body=${payload}`)
     return 'sent'

@@ -46,7 +46,11 @@ type adminSuperAgentCollaboratorView struct {
 }
 
 func applyAdminSecretAction(current, action, supplied string) (next string, generated string, err error) {
-	switch strings.ToLower(strings.TrimSpace(action)) {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act == "" && strings.TrimSpace(supplied) != "" {
+		act = "set"
+	}
+	switch act {
 	case "", "keep":
 		return current, "", nil
 	case "clear":
@@ -111,6 +115,14 @@ func (h *Handler) handleAdminGetSuperAgentSettings(w http.ResponseWriter, r *htt
 }
 
 func (h *Handler) handleAdminUpdateSuperAgentSettings(w http.ResponseWriter, r *http.Request, tenantID string) {
+	if _, err := h.store.GetTenant(r.Context(), tenantID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
+			return
+		}
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
+		return
+	}
 	var req struct {
 		KeepAlive                     *bool  `json:"keepAlive,omitempty"`
 		WebhookEnabled                *bool  `json:"webhookEnabled,omitempty"`
@@ -166,6 +178,13 @@ func (h *Handler) handleAdminUpdateSuperAgentSettings(w http.ResponseWriter, r *
 	next.FeishuVerificationToken = fsTokNext
 	next.FeishuEncryptKey = fsEncNext
 
+	if next.KeepAlive {
+		if _, ensureErr := h.manager.EnsureTenantRecordForAgent(r.Context(), tenantID, store.AgentSuperAgent); ensureErr != nil {
+			httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, ensureErr.Error())
+			return
+		}
+	}
+
 	saved, err := h.manager.UpdateSuperAgentSettings(r.Context(), next, req.StartIfKeepAlive)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -190,6 +209,14 @@ func (h *Handler) handleAdminUpdateSuperAgentSettings(w http.ResponseWriter, r *
 }
 
 func (h *Handler) handleAdminListSuperAgentCollaborators(w http.ResponseWriter, r *http.Request, tenantID string) {
+	if _, err := h.store.GetTenant(r.Context(), tenantID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
+			return
+		}
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
+		return
+	}
 	items, err := h.manager.ListSuperAgentCollaborators(r.Context(), tenantID)
 	if err != nil {
 		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
@@ -225,7 +252,7 @@ func (h *Handler) handleAdminUpsertSuperAgentCollaborator(w http.ResponseWriter,
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
 	}
-	saved, err := h.manager.UpsertSuperAgentCollaborator(r.Context(), tenantID, req.Username, role, "admin")
+	saved, err := h.manager.UpsertSuperAgentCollaborator(r.Context(), tenantID, strings.ToLower(strings.TrimSpace(req.Username)), role, "admin")
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
@@ -247,7 +274,15 @@ func (h *Handler) handleAdminUpsertSuperAgentCollaborator(w http.ResponseWriter,
 }
 
 func (h *Handler) handleAdminRemoveSuperAgentCollaborator(w http.ResponseWriter, r *http.Request, tenantID string) {
-	username := strings.TrimSpace(r.PathValue("username"))
+	if _, err := h.store.GetTenant(r.Context(), tenantID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "tenant not found")
+			return
+		}
+		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
+		return
+	}
+	username := strings.ToLower(strings.TrimSpace(r.PathValue("username")))
 	removed, err := h.manager.RemoveSuperAgentCollaborator(r.Context(), tenantID, username)
 	if err != nil {
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())

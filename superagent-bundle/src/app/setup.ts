@@ -19,6 +19,10 @@ export interface SetupHost {
 const setupFields = (settings: Settings) =>
   JSON.stringify(Object.entries(SETUP_FIELDS).map(([id, keys]) => keys.map(key => settings.sources[id]?.config[key] ?? '')))
 export const setupChanged = (before: Settings, after: Settings): boolean => setupFields(before) !== setupFields(after)
+export const sourceEnabledChanged = (before: Settings, after: Settings): boolean =>
+  Object.keys(SETUP_FIELDS).some(id => Boolean(before.sources[id]?.enabled) !== Boolean(after.sources[id]?.enabled))
+export const sourceEnabledTurnedOn = (before: Settings, after: Settings): boolean =>
+  Object.keys(SETUP_FIELDS).some(id => !before.sources[id]?.enabled && Boolean(after.sources[id]?.enabled))
 
 /**
  * Resolves the target repository (GitHub and/or GitLab) and optional Feishu bot by probing CLIs for enabled Sources,

@@ -189,7 +189,9 @@ func (d *PodmanDriver) Start(ctx context.Context, spec StartSpec) (*InstanceHand
 		out, runErr := d.runPodmanOutput(ctx, args...)
 		if runErr == nil {
 			runtimeID := strings.TrimSpace(out)
-			return newTCPHandle(runtimeID, addr), nil
+			h := newTCPHandle(runtimeID, addr)
+			h.GuestPort = 3080
+			return h, nil
 		}
 		lastErr = runErr
 

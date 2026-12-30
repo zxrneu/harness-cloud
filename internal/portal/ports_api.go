@@ -67,6 +67,10 @@ func (h *Handler) handleListPorts(w http.ResponseWriter, r *http.Request, princi
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
 		return
 	}
+	if agent == store.AgentSuperAgent && !h.manager.SuperAgentAvailable() {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
+		return
+	}
 
 	slug, err := h.manager.GetTenantPreviewSlug(r.Context(), principal.TenantID)
 	if err != nil {
@@ -130,6 +134,10 @@ func (h *Handler) handleResolvePort(w http.ResponseWriter, r *http.Request, prin
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
 		return
 	}
+	if agent == store.AgentSuperAgent && !h.manager.SuperAgentAvailable() {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
+		return
+	}
 	if err := orchestrator.ValidatePreviewPort(req.Port); err != nil {
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
@@ -188,6 +196,10 @@ func (h *Handler) handleCreatePreviewShare(w http.ResponseWriter, r *http.Reques
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, "pi agent is unavailable on this node")
 		return
 	}
+	if agent == store.AgentSuperAgent && !h.manager.SuperAgentAvailable() {
+		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
+		return
+	}
 	if err := orchestrator.ValidatePreviewPort(req.Port); err != nil {
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
@@ -215,6 +227,10 @@ func (h *Handler) handleCreatePreviewShare(w http.ResponseWriter, r *http.Reques
 
 	shareRec, rawToken, err := h.manager.CreatePreviewShare(r.Context(), principal.TenantID, agent, req.Port, ttl, req.Label)
 	if err != nil {
+		if errors.Is(err, orchestrator.ErrSuperAgentDisabled) {
+			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, err.Error())
+			return
+		}
 		if errors.Is(err, orchestrator.ErrPreviewSharingDisabled) {
 			httputil.WriteAPIError(w, http.StatusForbidden, httputil.ErrCodeForbidden, err.Error())
 			return

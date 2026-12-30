@@ -263,6 +263,22 @@ func (a *Authenticator) UpdateSuperAgentEnabled(enabled bool, defaultWorkspace s
 	a.defaultWorkspace = defWS
 }
 
+// UpdateAllWorkspaceSettings atomically updates Pi and Super-agent availability together with the default workspace.
+func (a *Authenticator) UpdateAllWorkspaceSettings(piEnabled, superAgentEnabled bool, defaultWorkspace string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.piEnabled = piEnabled
+	a.superAgentEnabled = superAgentEnabled
+	defWS := store.NormalizeWorkspaceKindOrDefault(defaultWorkspace)
+	if store.IsPiWorkspace(defWS) && !piEnabled {
+		defWS = store.WorkspaceDSH
+	}
+	if store.IsSuperAgentWorkspace(defWS) && !superAgentEnabled {
+		defWS = store.WorkspaceDSH
+	}
+	a.defaultWorkspace = defWS
+}
+
 // SessionTTLs returns the active standard and "remember me" session durations.
 func (a *Authenticator) SessionTTLs() (time.Duration, time.Duration) {
 	a.mu.RLock()
@@ -614,7 +630,8 @@ func (a *Authenticator) ClearWorkspaceSelectionOnLogin(w http.ResponseWriter, ne
 	keepWorkspace := strings.HasPrefix(pathOnly, "/w/") &&
 		pathOnly != "/w/dsh" &&
 		pathOnly != "/w/pi-web" &&
-		pathOnly != "/w/pi-roam"
+		pathOnly != "/w/pi-roam" &&
+		pathOnly != "/w/superagent"
 	if !keepWorkspace {
 		http.SetCookie(w, &http.Cookie{
 			Name:     "dsh_cloud_workspace",

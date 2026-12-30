@@ -47,7 +47,9 @@ if [[ "${DSH_PROFILE}" == "superagent" ]]; then
   PROFILE_DIR="${DSH_HOME}/profiles/${DSH_PROFILE}"
   # Bootstrap isolated superagent profile from default web template on first boot when missing.
   if [[ ! -f "${PROFILE_DIR}/package.json" ]]; then
-    node "${DSH_ROOT}/apps/cli/lib/bin.js" superagent --from-default-profile web --dump-config >/dev/null 2>&1 || true
+    if ! node "${DSH_ROOT}/apps/cli/lib/bin.js" superagent --from-default-profile web --dump-config >/dev/null 2>&1; then
+      echo "[entrypoint] warning: dsh superagent profile bootstrap command failed; initializing fallback package.json" >&2
+    fi
   fi
   SUPERAGENT_SRC="${DSH_CLOUD_SUPERAGENT_SRC:-${DSH_CLOUD_ROOT}/dsh-superagent}"
   if [[ -d "${SUPERAGENT_SRC}" && -f "${SUPERAGENT_SRC}/package.json" ]]; then
@@ -63,18 +65,29 @@ if [[ "${DSH_PROFILE}" == "superagent" ]]; then
       try { fs.rmSync(linkPath, { recursive: true, force: true }); } catch {}
       fs.symlinkSync(superagentSrc, linkPath);
 
-      const profilePkgPath = path.join(profileDir, "package.json");
-      if (fs.existsSync(profilePkgPath)) {
-        const profilePkg = JSON.parse(fs.readFileSync(profilePkgPath, "utf8"));
-        profilePkg.dependencies = profilePkg.dependencies || {};
-        profilePkg.dependencies[pkgName] = "link:" + superagentSrc;
-        profilePkg.dsh = profilePkg.dsh || {};
-        profilePkg.dsh.profile = profilePkg.dsh.profile || {};
-        const bundles = Array.isArray(profilePkg.dsh.profile.bundles) ? profilePkg.dsh.profile.bundles : [];
-        if (!bundles.includes(pkgName)) bundles.push(pkgName);
-        profilePkg.dsh.profile.bundles = bundles;
-        fs.writeFileSync(profilePkgPath, JSON.stringify(profilePkg, null, 2) + "\n");
+      const dshScope = path.join(dshRoot, "node_modules", "@deepseek-ai");
+      const bundleScope = path.join(superagentSrc, "node_modules", "@deepseek-ai");
+      if (fs.existsSync(dshScope) && !fs.existsSync(bundleScope)) {
+        try {
+          fs.mkdirSync(path.dirname(bundleScope), { recursive: true });
+          fs.symlinkSync(dshScope, bundleScope);
+        } catch {}
       }
+
+      const profilePkgPath = path.join(profileDir, "package.json");
+      let profilePkg = { name: "dsh-profile-superagent", private: true };
+      if (fs.existsSync(profilePkgPath)) {
+        try { profilePkg = JSON.parse(fs.readFileSync(profilePkgPath, "utf8")) || profilePkg; } catch {}
+      }
+      profilePkg.dependencies = profilePkg.dependencies || {};
+      profilePkg.dependencies[pkgName] = "link:" + superagentSrc;
+      profilePkg.dsh = profilePkg.dsh || {};
+      profilePkg.dsh.profile = profilePkg.dsh.profile || {};
+      const bundles = Array.isArray(profilePkg.dsh.profile.bundles) ? profilePkg.dsh.profile.bundles : [];
+      if (!bundles.includes(pkgName)) bundles.push(pkgName);
+      profilePkg.dsh.profile.bundles = bundles;
+      fs.mkdirSync(profileDir, { recursive: true });
+      fs.writeFileSync(profilePkgPath, JSON.stringify(profilePkg, null, 2) + "\n");
 
       const cliPkgPath = path.join(dshRoot, "apps", "cli", "package.json");
       if (pkgVersion && fs.existsSync(cliPkgPath)) {

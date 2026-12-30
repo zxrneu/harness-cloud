@@ -148,9 +148,10 @@ export function initConfigView(deps: ConfigViewDeps): ConfigViewController {
         `</div>`;
     } else if (field.type === 'cpu') {
       const vcpu = Number((Number(val) / 1000).toFixed(2));
+      const minCpu = field.key === 'superAgentCpuMilli' ? '0' : '0.1';
       controlHTML =
         `<div class="joined-input">` +
-          `<input type="number" min="0.1" max="256" step="0.25" data-cfg-cpu="${field.key}" value="${esc(vcpu)}" aria-label="${esc(field.label)} (vCPU)" />` +
+          `<input type="number" min="${minCpu}" max="256" step="0.25" data-cfg-cpu="${field.key}" value="${esc(vcpu)}" aria-label="${esc(field.label)} (vCPU)" />` +
           `<span class="joined-suffix">vCPU</span>` +
         `</div>`;
     } else if (field.type === 'bytes') {

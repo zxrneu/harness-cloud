@@ -89,9 +89,15 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR/MR was closed or work finished); do not resume it')
-        const pull = args.pr_number != null && host.github.deployment.github ? await readPull(host.github, args.pr_number, signal) : undefined
+        if (args.pr_number != null && !host.github.deployment.github) {
+          throw new Error('Cannot claim pr_number: the GitHub Source is not configured in this installation')
+        }
         const gitlabCtx = host.gitlab ?? host.github
-        const mr = args.mr_number != null && gitlabCtx.deployment.gitlab ? await readMergeRequest(gitlabCtx, args.mr_number, signal) : undefined
+        if (args.mr_number != null && !gitlabCtx.deployment.gitlab) {
+          throw new Error('Cannot claim mr_number: the GitLab Source is not configured in this installation')
+        }
+        const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
+        const mr = args.mr_number != null ? await readMergeRequest(gitlabCtx, args.mr_number, signal) : undefined
         // Claim the PR/MR, record the report, and queue the relay atomically so a rejected claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
           const refused = (pull && claimPull(host.github, ticketId, pull)) || (mr && claimMergeRequest(gitlabCtx, ticketId, mr))

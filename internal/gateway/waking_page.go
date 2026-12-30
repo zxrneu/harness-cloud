@@ -81,8 +81,19 @@ func serveGuestWakingPage(w http.ResponseWriter, tenantID, targetURL string) {
 	if !isSafeRelativeRedirect(targetURL) {
 		targetURL = "/r/" + tenantID + "/"
 	}
+	serveTargetStatusWakingPage(w, tenantID, "/r/"+tenantID+"/_status", targetURL)
+}
+
+func serveSuperAgentCollabWakingPage(w http.ResponseWriter, tenantID, targetURL string) {
+	if !isSafeRelativeRedirect(targetURL) {
+		targetURL = "/s/" + tenantID + "/"
+	}
+	serveTargetStatusWakingPage(w, tenantID, "/s/"+tenantID+"/_status", targetURL)
+}
+
+func serveTargetStatusWakingPage(w http.ResponseWriter, tenantID, statusURL, targetURL string) {
 	tenantJSON, _ := json.Marshal(tenantID)
-	statusURLJSON, _ := json.Marshal("/r/" + tenantID + "/_status")
+	statusURLJSON, _ := json.Marshal(statusURL)
 	targetURLJSON, _ := json.Marshal(targetURL)
 	r := strings.NewReplacer(
 		"{{TENANT_ID}}", html.EscapeString(tenantID),

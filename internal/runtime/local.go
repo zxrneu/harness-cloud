@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -158,15 +159,40 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 				}
 			}
 		}
-	} else if saSrc := strings.TrimSpace(d.cfg.SuperAgentRepoRoot); saSrc != "" {
-		if fi, statErr := os.Stat(saSrc); statErr == nil && fi.IsDir() {
-			saLink := filepath.Join(profileScope, "dsh-superagent")
-			if target, err := os.Readlink(saLink); err != nil || target != saSrc {
-				_ = os.RemoveAll(saLink)
-				if err := os.Symlink(saSrc, saLink); err != nil {
+	} else {
+		saSrc := strings.TrimSpace(d.cfg.SuperAgentRepoRoot)
+		if saSrc == "" {
+			candidate := filepath.Join(cloudRoot, "superagent-bundle")
+			if fi, statErr := os.Stat(filepath.Join(candidate, "package.json")); statErr == nil && !fi.IsDir() {
+				saSrc = candidate
+			}
+		}
+		if saSrc != "" {
+			if fi, statErr := os.Stat(saSrc); statErr == nil && fi.IsDir() {
+				profileDir := filepath.Join(dshHome, "profiles", profileName)
+				saNodeModules := filepath.Join(profileDir, "node_modules")
+				if mkErr := os.MkdirAll(saNodeModules, 0o700); mkErr != nil {
 					_ = os.RemoveAll(secretDir)
-					return nil, fmt.Errorf("local: symlink dsh-superagent: %w", err)
+					return nil, fmt.Errorf("local: create superagent node_modules: %w", mkErr)
 				}
+				saLink := filepath.Join(saNodeModules, "dsh-superagent")
+				if target, err := os.Readlink(saLink); err != nil || target != saSrc {
+					_ = os.RemoveAll(saLink)
+					if err := os.Symlink(saSrc, saLink); err != nil {
+						_ = os.RemoveAll(secretDir)
+						return nil, fmt.Errorf("local: symlink dsh-superagent: %w", err)
+					}
+				}
+				// Ensure runtime ESM imports of @deepseek-ai/* resolve from the host DSH checkout.
+				repoScope := filepath.Join(d.cfg.RepoRoot, "node_modules", "@deepseek-ai")
+				if rfi, rErr := os.Stat(repoScope); rErr == nil && rfi.IsDir() {
+					bundleScope := filepath.Join(saSrc, "node_modules", "@deepseek-ai")
+					if _, lErr := os.Lstat(bundleScope); os.IsNotExist(lErr) {
+						_ = os.MkdirAll(filepath.Dir(bundleScope), 0o755)
+						_ = os.Symlink(repoScope, bundleScope)
+					}
+				}
+				bootstrapLocalSuperAgentProfile(d.cfg.RepoRoot, profileDir, saSrc)
 			}
 		}
 	}
@@ -224,8 +250,15 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	if agentType == "superagent" {
 		stateDir := filepath.Join(dshHome, "superagent-state")
 		_ = os.MkdirAll(stateDir, 0o700)
+		ghShim, glabShim, larkShim, larkBotDir, connectorDir := ensureLocalSuperAgentShims(spec.VolumePath)
 		cmd.Env = append(cmd.Env,
 			"DSH_SUPERAGENT_STATE_DIR="+stateDir,
+			"DSH_SUPERAGENT_ALLOW_NON_LOOPBACK=1",
+			"DSH_SUPERAGENT_DEFAULT_GH_CLI="+ghShim,
+			"DSH_SUPERAGENT_DEFAULT_GLAB_CLI="+glabShim,
+			"DSH_SUPERAGENT_DEFAULT_LARK_CLI="+larkShim,
+			"DSH_SUPERAGENT_LARK_BOT_DIR="+larkBotDir,
+			"DSH_SUPERAGENT_FEISHU_CONNECTOR_DIR="+connectorDir,
 			"DSH_CLOUD_BROWSER_BRIDGE_DISABLED=1",
 		)
 	} else if !browserBridgeAvailable {
@@ -260,7 +293,122 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 	}()
 
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	return newTCPHandle(runtimeID, addr), nil
+	h := newTCPHandle(runtimeID, addr)
+	h.GuestPort = port
+	return h, nil
+}
+
+func bootstrapLocalSuperAgentProfile(repoRoot, profileDir, superagentSrc string) {
+	pkgName := "dsh-superagent"
+	pkgVersion := ""
+	if raw, err := os.ReadFile(filepath.Join(superagentSrc, "package.json")); err == nil {
+		var meta struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		}
+		if json.Unmarshal(raw, &meta) == nil {
+			if strings.TrimSpace(meta.Name) != "" {
+				pkgName = strings.TrimSpace(meta.Name)
+			}
+			pkgVersion = strings.TrimSpace(meta.Version)
+		}
+	}
+
+	_ = os.MkdirAll(profileDir, 0o700)
+	profilePkgPath := filepath.Join(profileDir, "package.json")
+	profilePkg := map[string]any{
+		"name":    "dsh-profile-superagent",
+		"private": true,
+	}
+	if raw, err := os.ReadFile(profilePkgPath); err == nil {
+		var existing map[string]any
+		if json.Unmarshal(raw, &existing) == nil && existing != nil {
+			profilePkg = existing
+		}
+	}
+	deps, _ := profilePkg["dependencies"].(map[string]any)
+	if deps == nil {
+		deps = map[string]any{}
+	}
+	deps[pkgName] = "link:" + superagentSrc
+	profilePkg["dependencies"] = deps
+
+	dshCfg, _ := profilePkg["dsh"].(map[string]any)
+	if dshCfg == nil {
+		dshCfg = map[string]any{}
+	}
+	profCfg, _ := dshCfg["profile"].(map[string]any)
+	if profCfg == nil {
+		profCfg = map[string]any{}
+	}
+	rawBundles, _ := profCfg["bundles"].([]any)
+	hasBundle := false
+	for _, item := range rawBundles {
+		if s, ok := item.(string); ok && s == pkgName {
+			hasBundle = true
+			break
+		}
+	}
+	if !hasBundle {
+		rawBundles = append(rawBundles, pkgName)
+	}
+	profCfg["bundles"] = rawBundles
+	dshCfg["profile"] = profCfg
+	profilePkg["dsh"] = dshCfg
+	if encoded, err := json.MarshalIndent(profilePkg, "", "  "); err == nil {
+		_ = os.WriteFile(profilePkgPath, append(encoded, '\n'), 0o600)
+	}
+
+	if pkgVersion != "" && repoRoot != "" {
+		if cliRaw, err := os.ReadFile(filepath.Join(repoRoot, "apps", "cli", "package.json")); err == nil {
+			var cliMeta struct {
+				Version string `json:"version"`
+			}
+			if json.Unmarshal(cliRaw, &cliMeta) == nil && strings.TrimSpace(cliMeta.Version) != "" {
+				compatPath := filepath.Join(profileDir, "compatibility.json")
+				compat := map[string][]string{}
+				if existingRaw, rErr := os.ReadFile(compatPath); rErr == nil {
+					_ = json.Unmarshal(existingRaw, &compat)
+				}
+				key := pkgName + "@" + pkgVersion
+				found := false
+				for _, v := range compat[key] {
+					if v == cliMeta.Version {
+						found = true
+						break
+					}
+				}
+				if !found {
+					compat[key] = append(compat[key], cliMeta.Version)
+					if encoded, mErr := json.MarshalIndent(compat, "", "  "); mErr == nil {
+						_ = os.WriteFile(compatPath, append(encoded, '\n'), 0o600)
+					}
+				}
+			}
+		}
+	}
+}
+
+func ensureLocalSuperAgentShims(homeDir string) (ghShim, glabShim, larkShim, larkBotDir, connectorDir string) {
+	binDir := filepath.Join(homeDir, ".local", "bin")
+	ghCfgDir := filepath.Join(homeDir, ".config", "gh-agent")
+	glabCfgDir := filepath.Join(homeDir, ".config", "glab-agent")
+	larkBotDir = filepath.Join(homeDir, ".lark-cli-dsh-superagent")
+	connectorDir = filepath.Join(homeDir, ".lark-cli")
+	for _, dir := range []string{binDir, ghCfgDir, glabCfgDir, larkBotDir} {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	writeShim := func(name, script string) string {
+		p := filepath.Join(binDir, name)
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			_ = os.WriteFile(p, []byte(script), 0o755)
+		}
+		return p
+	}
+	ghShim = writeShim("gh-agent", "#!/bin/sh\nexport GH_CONFIG_DIR=\"$HOME/.config/gh-agent\"\nexec gh \"$@\"\n")
+	glabShim = writeShim("glab-agent", "#!/bin/sh\nexport GLAB_CONFIG_DIR=\"$HOME/.config/glab-agent\"\nexec glab \"$@\"\n")
+	larkShim = writeShim("lark-bot", "#!/bin/sh\nexport LARKSUITE_CLI_CONFIG_DIR=\"$HOME/.lark-cli-dsh-superagent\"\nexec lark-cli \"$@\"\n")
+	return ghShim, glabShim, larkShim, larkBotDir, connectorDir
 }
 
 // Stop sends SIGTERM to the local tenant's DSH child process and escalates to SIGKILL after grace.

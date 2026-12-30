@@ -110,9 +110,10 @@ var ErrSuperAgentUnsupportedByDriver = errors.New("super-agent is supported only
 var ErrSuperAgentKeepAliveLimitReached = errors.New("maximum keep-alive super-agent instances limit reached")
 
 type bootFlight struct {
-	done chan struct{}
-	inst *ActiveInstance
-	err  error
+	done     chan struct{}
+	inst     *ActiveInstance
+	err      error
+	minAwake time.Duration
 }
 
 type quiesceEntry struct {

@@ -176,6 +176,8 @@ export function apply(ctx, config) {
             if (pathname !== DEFAULT_PORTS_PATH &&
                 pathname !== DEFAULT_PORT_WS_PATH &&
                 pathname !== DEFAULT_PEER_REVOKE_PATH &&
+                pathname !== '/orchestrator/api' &&
+                !pathname.startsWith('/orchestrator/api/') &&
                 !pathname.startsWith(DEFAULT_PORT_PROXY_PREFIX)) {
                 return undefined;
             }

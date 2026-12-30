@@ -165,7 +165,7 @@
             <h2 id="sa-heading">SuperAgent 生命周期、Webhook 唤醒与协作者</h2>
             <p class="card-sub" style="margin-bottom:0;">独立容器运行 <code>dsh --profile superagent</code>（面板入口 <code>/s/{{USERNAME}}/</code>）；支持常驻（Keep-Alive）与 Webhook 按需唤醒双模式。</p>
           </div>
-          <a href="/s/{{USERNAME}}/" class="btn btn-primary btn-sm">打开 SuperAgent 面板</a>
+          <a id="btn-sa-card-open" href="/s/{{USERNAME}}/" class="btn btn-primary btn-sm">打开 SuperAgent 面板</a>
         </div>
         <div id="sa-msg" class="inline-msg" hidden></div>
         <div class="field" style="margin-top:0.75rem;">
@@ -173,24 +173,52 @@
             <input id="sa-keep-alive" type="checkbox" style="width:auto;margin:0;" />
             <span>开启常驻模式（Keep-Alive）：跳过空闲休眠并在节点重启后自动恢复</span>
           </label>
+          <p id="sa-keep-alive-hint" class="field-hint" style="margin-top:0.25rem;" hidden></p>
         </div>
         <div class="field">
           <label style="display:flex;align-items:center;gap:0.5rem;cursor:pointer;">
             <input id="sa-webhook-enabled" type="checkbox" style="width:auto;margin:0;" />
             <span>启用宿主机 Webhook 验签唤醒（GitHub / GitLab / 飞书事件毫秒级接单并唤醒休眠实例）</span>
           </label>
+          <p class="field-hint" style="margin-top:0.25rem;">提示：飞书机器人若采用长连接（WebSocket）模式，建议开启上方 Keep-Alive 常驻；若采用事件订阅 HTTP Webhook 回调，可关闭 Keep-Alive 并在下方配置飞书 Verification Token / Encrypt Key 实现按需唤醒。</p>
         </div>
-        <div class="stat-row"><span class="stat-label">GitHub Webhook URL</span><code id="sa-gh-url" class="stat-val">—</code></div>
-        <div class="stat-row"><span class="stat-label">GitLab Webhook URL</span><code id="sa-gl-url" class="stat-val">—</code></div>
-        <div class="stat-row"><span class="stat-label">飞书 Webhook URL</span><code id="sa-fs-url" class="stat-val">—</code></div>
+        <div class="stat-row">
+          <span class="stat-label">GitHub Webhook URL <span id="sa-gh-status" class="badge">未配置 Secret</span></span>
+          <span class="stat-val" style="display:flex;align-items:center;gap:0.4rem;"><code id="sa-gh-url">—</code><button type="button" id="btn-sa-copy-gh-url" class="btn btn-secondary btn-sm">复制</button></span>
+        </div>
+        <div class="stat-row">
+          <span class="stat-label">GitLab Webhook URL <span id="sa-gl-status" class="badge">未配置 Token</span></span>
+          <span class="stat-val" style="display:flex;align-items:center;gap:0.4rem;"><code id="sa-gl-url">—</code><button type="button" id="btn-sa-copy-gl-url" class="btn btn-secondary btn-sm">复制</button></span>
+        </div>
+        <div class="stat-row">
+          <span class="stat-label">飞书 Webhook URL <span id="sa-fs-tok-status" class="badge">未配置 Token</span> <span id="sa-fs-enc-status" class="badge">未配置 Encrypt Key</span></span>
+          <span class="stat-val" style="display:flex;align-items:center;gap:0.4rem;"><code id="sa-fs-url">—</code><button type="button" id="btn-sa-copy-fs-url" class="btn btn-secondary btn-sm">复制</button></span>
+        </div>
         <div class="stat-row"><span class="stat-label">最近 Webhook 唤醒</span><span id="sa-last-wh" class="stat-val">无</span></div>
-        <div class="btn-group" style="margin-top:0.75rem;">
-          <button type="button" id="btn-sa-save" class="btn btn-primary btn-sm">保存设置</button>
+        <div class="btn-group" style="margin-top:0.75rem;flex-wrap:wrap;">
+          <button type="button" id="btn-sa-save" class="btn btn-primary btn-sm">保存开关设置</button>
           <button type="button" id="btn-sa-gen-gh" class="btn btn-secondary btn-sm">生成/轮换 GitHub Secret</button>
+          <button type="button" id="btn-sa-clear-gh" class="btn btn-secondary btn-sm">清除 GitHub Secret</button>
           <button type="button" id="btn-sa-gen-gl" class="btn btn-secondary btn-sm">生成/轮换 GitLab Token</button>
-          <button type="button" id="btn-sa-gen-fs" class="btn btn-secondary btn-sm">生成/轮换飞书 Token</button>
+          <button type="button" id="btn-sa-clear-gl" class="btn btn-secondary btn-sm">清除 GitLab Token</button>
         </div>
-        <div id="sa-gen-secret-box" class="alert alert-warn" style="margin-top:0.75rem;margin-bottom:0;" hidden></div>
+        <div style="margin-top:0.75rem;padding-top:0.75rem;border-top:1px solid var(--border);">
+          <strong style="display:block;font-size:0.86rem;margin-bottom:0.4rem;">飞书事件回调凭据（从飞书开放平台「事件与回调」复制填入，至少 8 位）</strong>
+          <div class="btn-group" style="margin-bottom:0.5rem;flex-wrap:wrap;">
+            <input id="sa-fs-token-input" type="password" autocomplete="new-password" placeholder="粘贴飞书 Verification Token" style="max-width:260px;" />
+            <button type="button" id="btn-sa-set-fs-tok" class="btn btn-secondary btn-sm">保存飞书 Token</button>
+            <button type="button" id="btn-sa-clear-fs-tok" class="btn btn-secondary btn-sm">清除</button>
+          </div>
+          <div class="btn-group" style="flex-wrap:wrap;">
+            <input id="sa-fs-enc-input" type="password" autocomplete="new-password" placeholder="粘贴飞书 Encrypt Key（可选，用于加密回调验签解密）" style="max-width:320px;" />
+            <button type="button" id="btn-sa-set-fs-enc" class="btn btn-secondary btn-sm">保存 Encrypt Key</button>
+            <button type="button" id="btn-sa-clear-fs-enc" class="btn btn-secondary btn-sm">清除</button>
+          </div>
+        </div>
+        <div id="sa-gen-secret-box" class="alert alert-warn" style="margin-top:0.75rem;margin-bottom:0;" hidden>
+          <pre id="sa-gen-secret-text" style="margin:0 0 0.5rem 0;white-space:pre-wrap;word-break:break-all;font-family:inherit;"></pre>
+          <button type="button" id="btn-sa-copy-secret" class="btn btn-secondary btn-sm">复制新密钥</button>
+        </div>
         <div style="margin-top:1rem;padding-top:1rem;border-top:1px solid var(--border);">
           <strong style="display:block;font-size:0.88rem;margin-bottom:0.4rem;">协作者白名单（容器内经 DSH remoteAccess 隔离）</strong>
           <p class="field-hint" style="margin-top:0;"><code>view</code> 仅允许只读查看面板与会话；<code>write</code> 允许审批 Ticket 与协作交互；两档均禁用终端、插件管理与宿主机控制面操作。</p>

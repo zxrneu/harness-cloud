@@ -37,7 +37,7 @@ func encryptFeishu(encryptKey string, plain []byte) string {
 }
 
 func TestSuperAgentWebhookGitHubAndFeishu(t *testing.T) {
-	proxy, mgr, _, _, cleanup := setupSuperAgentGatewayTest(t)
+	proxy, mgr, _, st, cleanup := setupSuperAgentGatewayTest(t)
 	defer cleanup()
 
 	ctx := context.Background()
@@ -186,5 +186,33 @@ func TestSuperAgentWebhookGitHubAndFeishu(t *testing.T) {
 	_ = json.Unmarshal(recGLDup.Body.Bytes(), &glDupResp)
 	if recGLDup.Code != http.StatusAccepted || glDupResp["duplicate"] != true {
 		t.Fatalf("expected gitlab duplicate ack, got %d %v", recGLDup.Code, glDupResp)
+	}
+
+	// 8. ListAllSuperAgentSettings includes gitlab_webhook_secret.
+	allSettings, err := st.ListAllSuperAgentSettings(ctx)
+	if err != nil {
+		t.Fatalf("ListAllSuperAgentSettings: %v", err)
+	}
+	if allSettings["repo-bot"].GitLabWebhookSecret != "gl-super-token" {
+		t.Fatalf("ListAllSuperAgentSettings gitlab secret = %q, want %q", allSettings["repo-bot"].GitLabWebhookSecret, "gl-super-token")
+	}
+
+	// 9. When FeishuEncryptKey is configured, unsigned Feishu requests MUST be rejected with 401.
+	if _, err := st.UpsertSuperAgentSettings(ctx, store.SuperAgentSettingsRecord{
+		TenantID:                "repo-bot",
+		WebhookEnabled:          true,
+		GitHubWebhookSecret:     "gh-super-secret",
+		GitLabWebhookSecret:     "gl-super-token",
+		FeishuVerificationToken: "fs-verify-token",
+		FeishuEncryptKey:        "fs-encrypt-key-secret",
+	}); err != nil {
+		t.Fatalf("enable feishu encrypt key: %v", err)
+	}
+	unsignedBody := []byte(`{"type":"url_verification","token":"fs-verify-token","challenge":"chal-xyz"}`)
+	reqFSUnsigned := httptest.NewRequest(http.MethodPost, "/webhooks/superagent/repo-bot/feishu", bytes.NewReader(unsignedBody))
+	recFSUnsigned := httptest.NewRecorder()
+	mux.ServeHTTP(recFSUnsigned, reqFSUnsigned)
+	if recFSUnsigned.Code != http.StatusUnauthorized {
+		t.Fatalf("unsigned feishu webhook with encrypt key = %d, want 401", recFSUnsigned.Code)
 	}
 }

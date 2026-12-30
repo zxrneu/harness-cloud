@@ -216,8 +216,8 @@ export function apply(ctx: Context, config: Config): void {
     },
   })
 
-  // Prepend webserver/authorize bail listener so secret-authenticated internal port-preview
-  // and peer-revocation routes bypass DSH's client-connection Origin/Host checks.
+  // Prepend webserver/authorize bail listener so secret-authenticated internal port-preview,
+  // peer-revocation, and SuperAgent management routes bypass DSH's client-connection Origin/Host checks.
   if (typeof ctxAny.on === 'function') {
     ctxAny.on(
       'webserver/authorize',
@@ -227,6 +227,8 @@ export function apply(ctx: Context, config: Config): void {
           pathname !== DEFAULT_PORTS_PATH &&
           pathname !== DEFAULT_PORT_WS_PATH &&
           pathname !== DEFAULT_PEER_REVOKE_PATH &&
+          pathname !== '/orchestrator/api' &&
+          !pathname.startsWith('/orchestrator/api/') &&
           !pathname.startsWith(DEFAULT_PORT_PROXY_PREFIX)
         ) {
           return undefined

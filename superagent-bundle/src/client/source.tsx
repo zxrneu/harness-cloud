@@ -18,7 +18,15 @@ function SourceCard({ source }: { source: SourceView }) {
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const refreshLabels = async () => { const { added } = await call('POST sources/:id/labels',
     { id: source.id }); await reload(); return added }
-  const draft = useBlockDraft(`source:${source.id}`, source.value, source.revision)
+  const secretKeys = source.fields.filter(spec => spec.type === 'text' && spec.secret).map(spec => spec.key)
+  const sanitizeSecrets = secretKeys.length > 0
+    ? (v: SourceView['value']): SourceView['value'] => {
+        const config = { ...v.config }
+        for (const k of secretKeys) delete config[k]
+        return { ...v, config }
+      }
+    : undefined
+  const draft = useBlockDraft(`source:${source.id}`, source.value, source.revision, v => v, sanitizeSecrets)
   const value = draft.value
   const { problem, value: saved } = source
   const changed = (key: string) => String(value.config[key] ?? '') !== String(saved.config[key] ?? '')

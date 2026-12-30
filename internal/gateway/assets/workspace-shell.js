@@ -47,6 +47,11 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
         if (typeof input === 'string' && input.startsWith('/orchestrator/api/')) {
           return origFetch(superAgentMountPrefix + input, init);
         }
+        if (typeof URL !== 'undefined' && input instanceof URL) {
+          if (input.origin === window.location.origin && input.pathname.startsWith('/orchestrator/api/')) {
+            return origFetch(superAgentMountPrefix + input.pathname + input.search, init);
+          }
+        }
         if (typeof Request !== 'undefined' && input instanceof Request) {
           const parsed = new URL(input.url, window.location.origin);
           if (parsed.origin === window.location.origin && parsed.pathname.startsWith('/orchestrator/api/')) {
@@ -708,12 +713,12 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
 
       const onResize = () => this.applyPosition();
       const onVisibility = () => {
-        if (!document.hidden && !this.authExpired) {
+        if (!IS_COLLAB && !document.hidden && !this.authExpired) {
           this.pollStatus(true);
         }
       };
       const onOnline = () => {
-        if (!this.authExpired) this.pollStatus(true);
+        if (!IS_COLLAB && !this.authExpired) this.pollStatus(true);
       };
       const onKeydown = (e) => {
         if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key === 'C' || e.key === 'c')) {
@@ -742,8 +747,10 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
         drawer.showModal();
         this.$('pill-open').setAttribute('aria-expanded', 'true');
       }
-      this.pollStatus(true);
-      if (!this.diskData) this.loadDiskUsage(false);
+      if (!IS_COLLAB) {
+        this.pollStatus(true);
+        if (!this.diskData) this.loadDiskUsage(false);
+      }
     }
 
     closeDrawer() {
@@ -943,7 +950,9 @@ function initDshCloudShell(Common, STYLES, TEMPLATE_HTML, FilesUI) {
       if (this.portsData && this.portsData.mode === 'path_fallback') {
         const prefix = AGENT_TYPE === 'pi'
           ? '/u/' + encodeURIComponent(TENANT_ID) + '/p/pi/' + encodeURIComponent(String(port)) + '/'
-          : '/u/' + encodeURIComponent(TENANT_ID) + '/p/' + encodeURIComponent(String(port)) + '/';
+          : (AGENT_TYPE === 'superagent'
+            ? '/u/' + encodeURIComponent(TENANT_ID) + '/p/superagent/' + encodeURIComponent(String(port)) + '/'
+            : '/u/' + encodeURIComponent(TENANT_ID) + '/p/' + encodeURIComponent(String(port)) + '/');
         window.open(prefix, '_blank', 'noopener');
         return;
       }

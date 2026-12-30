@@ -68,7 +68,11 @@ func generateWebhookSecretHex(numBytes int) (string, error) {
 }
 
 func applySecretAction(current, action, supplied string) (next string, generated string, err error) {
-	switch strings.ToLower(strings.TrimSpace(action)) {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act == "" && strings.TrimSpace(supplied) != "" {
+		act = "set"
+	}
+	switch act {
 	case "", "keep":
 		return current, "", nil
 	case "clear":
@@ -115,10 +119,6 @@ func (h *Handler) buildSuperAgentSettingsView(rec store.SuperAgentSettingsRecord
 func (h *Handler) handleGetSuperAgentSettings(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	if !h.manager.SuperAgentAvailable() {
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
-		return
-	}
-	if _, err := h.manager.EnsureTenantRecordForAgent(r.Context(), principal.TenantID, store.AgentSuperAgent); err != nil {
-		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
 	rec, err := h.manager.GetSuperAgentSettings(r.Context(), principal.TenantID)
@@ -250,7 +250,7 @@ func (h *Handler) handleUpsertSuperAgentCollaborator(w http.ResponseWriter, r *h
 		httputil.WriteAPIError(w, http.StatusInternalServerError, httputil.ErrCodeInternalError, err.Error())
 		return
 	}
-	saved, err := h.manager.UpsertSuperAgentCollaborator(r.Context(), principal.TenantID, req.Username, role, principal.TenantID)
+	saved, err := h.manager.UpsertSuperAgentCollaborator(r.Context(), principal.TenantID, strings.ToLower(strings.TrimSpace(req.Username)), role, principal.TenantID)
 	if err != nil {
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())
 		return
@@ -272,7 +272,7 @@ func (h *Handler) handleRemoveSuperAgentCollaborator(w http.ResponseWriter, r *h
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, "super-agent is unavailable on this node")
 		return
 	}
-	username := strings.TrimSpace(r.PathValue("username"))
+	username := strings.ToLower(strings.TrimSpace(r.PathValue("username")))
 	removed, err := h.manager.RemoveSuperAgentCollaborator(r.Context(), principal.TenantID, username)
 	if err != nil {
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())

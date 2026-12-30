@@ -125,7 +125,7 @@ func (p *Proxy) handleGitHubWebhook(w http.ResponseWriter, r *http.Request, tena
 		return
 	}
 
-	if deliveryID != "" && p.isDuplicateWebhook("gh:"+tenantID+":"+deliveryID) {
+	if deliveryID != "" && p.hasSeenWebhook("gh:"+tenantID+":"+deliveryID) {
 		httputil.WriteJSON(w, http.StatusAccepted, map[string]any{
 			"accepted":  true,
 			"duplicate": true,
@@ -143,6 +143,9 @@ func (p *Proxy) handleGitHubWebhook(w http.ResponseWriter, r *http.Request, tena
 		}
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
 		return
+	}
+	if deliveryID != "" {
+		p.markWebhookSeen("gh:" + tenantID + ":" + deliveryID)
 	}
 	httputil.WriteJSON(w, http.StatusAccepted, map[string]any{
 		"accepted": true,
@@ -173,7 +176,7 @@ func (p *Proxy) handleGitLabWebhook(w http.ResponseWriter, r *http.Request, tena
 		sum := sha256.Sum256(body)
 		dedupKey = hex.EncodeToString(sum[:16])
 	}
-	if p.isDuplicateWebhook("gl:" + tenantID + ":" + dedupKey) {
+	if p.hasSeenWebhook("gl:" + tenantID + ":" + dedupKey) {
 		httputil.WriteJSON(w, http.StatusAccepted, map[string]any{
 			"accepted":  true,
 			"duplicate": true,
@@ -193,6 +196,7 @@ func (p *Proxy) handleGitLabWebhook(w http.ResponseWriter, r *http.Request, tena
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
 		return
 	}
+	p.markWebhookSeen("gl:" + tenantID + ":" + dedupKey)
 	httputil.WriteJSON(w, http.StatusAccepted, map[string]any{
 		"accepted": true,
 		"source":   "gitlab",
@@ -209,39 +213,46 @@ func (p *Proxy) handleFeishuWebhook(w http.ResponseWriter, r *http.Request, tena
 		return
 	}
 
-	// Verify X-Lark-Signature when encryptKey and signature headers are present.
 	sig := strings.TrimSpace(r.Header.Get("X-Lark-Signature"))
 	tsHeader := strings.TrimSpace(r.Header.Get("X-Lark-Request-Timestamp"))
 	nonce := strings.TrimSpace(r.Header.Get("X-Lark-Request-Nonce"))
-	if sig != "" && encryptKey != "" {
-		if !verifyFeishuSignature(tsHeader, nonce, encryptKey, rawBody, sig) {
-			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu webhook signature")
-			return
-		}
-	}
 
-	payloadBytes := rawBody
 	var encEnv struct {
 		Encrypt string `json:"encrypt"`
 	}
-	if err := json.Unmarshal(rawBody, &encEnv); err == nil && strings.TrimSpace(encEnv.Encrypt) != "" {
-		if encryptKey == "" {
-			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "feishu encrypt key not configured")
+	hasEncryptedBody := json.Unmarshal(rawBody, &encEnv) == nil && strings.TrimSpace(encEnv.Encrypt) != ""
+
+	// Whenever encryptKey is configured, require a valid X-Lark-Signature before any decryption
+	// (preventing signature-omission bypasses, timestamp replay, and AES-CBC padding oracles).
+	if encryptKey != "" {
+		if !verifyFeishuSignature(tsHeader, nonce, encryptKey, rawBody, sig) {
+			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu webhook authentication")
 			return
 		}
+		nonceKey := "fs-nonce:" + tenantID + ":" + tsHeader + ":" + nonce
+		if p.hasSeenWebhook(nonceKey) {
+			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "replayed feishu webhook request")
+			return
+		}
+		p.markWebhookSeen(nonceKey)
+	} else if hasEncryptedBody {
+		httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu webhook authentication")
+		return
+	}
+
+	payloadBytes := rawBody
+	if hasEncryptedBody {
 		decrypted, decErr := decryptFeishuPayload(encryptKey, encEnv.Encrypt)
 		if decErr != nil {
-			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "failed to decrypt feishu webhook payload")
+			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu webhook authentication")
 			return
 		}
 		payloadBytes = decrypted
-	} else if sig == "" && verifyTok == "" {
-		httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "missing feishu verification signature")
-		return
 	}
 
 	var evt struct {
 		Type      string `json:"type"`
+		UUID      string `json:"uuid"`
 		Challenge string `json:"challenge"`
 		Token     string `json:"token"`
 		Header    struct {
@@ -251,6 +262,10 @@ func (p *Proxy) handleFeishuWebhook(w http.ResponseWriter, r *http.Request, tena
 		} `json:"header"`
 	}
 	if err := json.Unmarshal(payloadBytes, &evt); err != nil {
+		if hasEncryptedBody {
+			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu webhook authentication")
+			return
+		}
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidJSON, "invalid feishu webhook JSON")
 		return
 	}
@@ -262,7 +277,7 @@ func (p *Proxy) handleFeishuWebhook(w http.ResponseWriter, r *http.Request, tena
 			gotTok = strings.TrimSpace(evt.Header.Token)
 		}
 		if subtle.ConstantTimeCompare([]byte(gotTok), []byte(verifyTok)) != 1 {
-			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu verification token")
+			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu webhook authentication")
 			return
 		}
 	}
@@ -283,7 +298,11 @@ func (p *Proxy) handleFeishuWebhook(w http.ResponseWriter, r *http.Request, tena
 		eventType = "event"
 	}
 
-	if evt.Header.EventID != "" && p.isDuplicateWebhook("fs:"+tenantID+":"+evt.Header.EventID) {
+	eventDedupID := strings.TrimSpace(evt.Header.EventID)
+	if eventDedupID == "" {
+		eventDedupID = strings.TrimSpace(evt.UUID)
+	}
+	if eventDedupID != "" && p.hasSeenWebhook("fs:"+tenantID+":"+eventDedupID) {
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"duplicate": true,
@@ -293,8 +312,14 @@ func (p *Proxy) handleFeishuWebhook(w http.ResponseWriter, r *http.Request, tena
 
 	state, err := p.manager.WakeSuperAgentFromWebhook(r.Context(), tenantID, "feishu", eventType)
 	if err != nil {
+		if errors.Is(err, orchestrator.ErrMaxRunningInstancesReached) {
+			w.Header().Set("Retry-After", "15")
+		}
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
 		return
+	}
+	if eventDedupID != "" {
+		p.markWebhookSeen("fs:" + tenantID + ":" + eventDedupID)
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
@@ -371,13 +396,25 @@ func decryptFeishuPayload(encryptKey, encoded string) ([]byte, error) {
 	return plain[:len(plain)-padLen], nil
 }
 
-func (p *Proxy) isDuplicateWebhook(key string) bool {
+func (p *Proxy) hasSeenWebhook(key string) bool {
 	now := time.Now()
 	p.webhookDedupMu.Lock()
 	defer p.webhookDedupMu.Unlock()
-	if exp, ok := p.webhookDedup[key]; ok && now.Before(exp) {
-		return true
+	exp, ok := p.webhookDedup[key]
+	if !ok {
+		return false
 	}
+	if !now.Before(exp) {
+		delete(p.webhookDedup, key)
+		return false
+	}
+	return true
+}
+
+func (p *Proxy) markWebhookSeen(key string) {
+	now := time.Now()
+	p.webhookDedupMu.Lock()
+	defer p.webhookDedupMu.Unlock()
 	if len(p.webhookDedup) >= webhookDedupMaxSize {
 		for k, exp := range p.webhookDedup {
 			if !now.Before(exp) {
@@ -389,5 +426,4 @@ func (p *Proxy) isDuplicateWebhook(key string) bool {
 		}
 	}
 	p.webhookDedup[key] = now.Add(webhookDedupTTL)
-	return false
 }

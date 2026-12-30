@@ -410,12 +410,14 @@ func (m *Manager) UpdateTenantQuotasForAgent(ctx context.Context, tenantID strin
 	}
 	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
 	if _, instErr := m.store.GetInstanceForAgent(ctx, tenantID, agent); errors.Is(instErr, sql.ErrNoRows) {
-		alt := store.AgentPi
-		if agent == store.AgentPi {
-			alt = store.AgentDSH
-		}
-		if _, altErr := m.store.GetInstanceForAgent(ctx, tenantID, alt); altErr == nil {
-			agent = alt
+		for _, alt := range []store.AgentType{store.AgentDSH, store.AgentPi, store.AgentSuperAgent} {
+			if alt == agent {
+				continue
+			}
+			if _, altErr := m.store.GetInstanceForAgent(ctx, tenantID, alt); altErr == nil {
+				agent = alt
+				break
+			}
 		}
 	}
 	return m.GetInstanceDetailForAgent(ctx, tenantID, agent)
@@ -499,7 +501,8 @@ func (m *Manager) ComputeDiskUsage(ctx context.Context, tenantID string) (DiskUs
 }
 
 // ComputeDiskUsageForAgent calculates disk consumption for "dsh" (home + shared workspaces),
-// "pi" (pi-home + shared workspaces), or "all" (home + pi-home + shared workspaces).
+// "pi" (pi-home + shared workspaces), "superagent" (superagent-home + shared workspaces),
+// or "all" (home + pi-home + superagent-home + shared workspaces).
 func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string, agentScope string) (DiskUsageView, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return DiskUsageView{}, err
@@ -522,7 +525,7 @@ func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string,
 		ComputedAt: time.Now().UTC(),
 	}
 
-	if reader, ok := m.driver.(runtime.DiskUsageReader); ok && scope != "pi" {
+	if reader, ok := m.driver.(runtime.DiskUsageReader); ok && scope != "pi" && scope != "superagent" {
 		usage, uErr := reader.ComputeDiskUsage(ctx, tenantID)
 		if uErr != nil {
 			return DiskUsageView{}, fmt.Errorf("orchestrator: compute driver disk usage: %w", uErr)

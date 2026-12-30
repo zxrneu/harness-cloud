@@ -11,7 +11,7 @@ import type { SourceRegistry } from '../sources/registry.ts'
 import { resolveRoleModel } from './role-models.ts'
 import { changedPaths, settingsNotice } from './notices.ts'
 import type { Sessions } from './sessions.ts'
-import { setupChanged, type Setup } from './setup.ts'
+import { setupChanged, sourceEnabledChanged, sourceEnabledTurnedOn, type Setup } from './setup.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 
@@ -170,7 +170,9 @@ export class Settings {
     const provisioned = transientCreds && this.host.setup.provisionAccounts
       ? await this.host.setup.provisionAccounts(block, candidate)
       : false
-    if (provisioned || setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)
+    if (provisioned || setupChanged(current, candidate) || sourceEnabledTurnedOn(current, candidate)) {
+      await this.host.setup.checkAccounts(block, candidate)
+    }
     if (stale()) throw new SettingsConflict('Settings changed during the checks. Reload before saving.')
     // Scrub one-shot secrets (PAT / App Secret) before persisting settings to SQLite or history.
     const sanitized = kind === 'source'
@@ -183,7 +185,7 @@ export class Settings {
       const delivery = await sessions.delivery(`settings:${block}`)
       return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
     }
-    const restarting = provisioned || setupChanged(old, settings) || !this.host.setup.configured()
+    const restarting = provisioned || setupChanged(old, settings) || sourceEnabledChanged(old, settings) || !this.host.setup.configured()
     const before = policyVersion(old), after = policyVersion(settings)
     const scope = (version: SettingsValue) => ({
       scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })

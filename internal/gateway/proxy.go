@@ -10,6 +10,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -320,10 +321,14 @@ func (p *Proxy) proxyHTTPWithIdentity(
 					out.Header.Set("Origin", scheme+"://"+inst.Handle.UpstreamHost)
 				}
 			} else if agentType == store.AgentSuperAgent && (strippedPath == "/orchestrator/api" || strings.HasPrefix(strippedPath, "/orchestrator/api/")) {
-				// dsh-superagent's management API enforces Host == 127.0.0.1:<port> and matching Origin.
+				// dsh-superagent's management API enforces Host == 127.0.0.1:<guestPort> and matching Origin.
 				// Outer gateway authentication + cross-origin checks already ran in ServeSuperAgent.
-				port := targetURL.Port()
-				if port == "" {
+				port := ""
+				if inst.Handle.GuestPort > 0 {
+					port = strconv.Itoa(inst.Handle.GuestPort)
+				} else if p := targetURL.Port(); p != "" {
+					port = p
+				} else {
 					port = "3080"
 				}
 				loopbackHost := "127.0.0.1:" + port
@@ -954,14 +959,20 @@ func isWebSocketUpgrade(r *http.Request) bool {
 }
 
 // isPassiveBackgroundPoll reports whether an HTTP request is a known client background polling
-// endpoint emitted automatically by an open idle DSH browser tab. Such requests are still proxied
-// normally when the tenant instance is running, but they do not refresh LastTrafficAt, do not slide
-// login session expiry, and do not wake a stopped instance — preventing idle tabs (especially with
-// the experimental-inspector bundle enabled) from defeating scale-to-zero.
+// endpoint emitted automatically by an open idle DSH/Super-agent browser tab. Such requests are
+// still proxied normally when the tenant instance is running, but they do not refresh
+// LastTrafficAt, do not slide login session expiry, and do not wake a stopped instance — preventing
+// idle tabs (especially with the experimental-inspector or Super-agent dashboard) from defeating
+// scale-to-zero.
 func isPassiveBackgroundPoll(r *http.Request, strippedPath string) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if strippedPath == "/api/experimental-inspector/bootstrap" ||
+			strippedPath == "/orchestrator/api" ||
+			strings.HasPrefix(strippedPath, "/orchestrator/api/") {
+			return true
+		}
+	}
 	switch strippedPath {
-	case "/api/experimental-inspector/bootstrap":
-		return r.Method == http.MethodGet || r.Method == http.MethodHead
 	case "/api/account/getNotifications",
 		"/api/remoteConnection/pairingRequests",
 		"/api/remoteConnection/status":
@@ -979,6 +990,23 @@ func isUnsafeBrowserCrossOrigin(r *http.Request) bool {
 		return false
 	}
 	if auth.IsCrossSiteRequest(r) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-site")
+}
+
+// isUnsafeBrowserCrossOriginForRequest honors the Authenticator's trusted proxy configuration when
+// validating state-changing browser requests behind reverse proxies.
+func (p *Proxy) isUnsafeBrowserCrossOriginForRequest(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	if p != nil && p.auth != nil {
+		if p.auth.IsCrossSiteRequest(r) {
+			return true
+		}
+	} else if auth.IsCrossSiteRequest(r) {
 		return true
 	}
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-site")

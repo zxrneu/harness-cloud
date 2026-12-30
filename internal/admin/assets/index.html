@@ -426,7 +426,7 @@
                 <code id="cfg-file-path" class="inline-path" title="配置文件路径">—</code>
                 <button type="button" class="link-btn" id="btn-copy-path">复制</button>
                 <span class="meta-sep" aria-hidden="true"></span>
-                <span class="meta-stat">已覆盖 <strong id="cfg-override-count">0</strong>/30</span>
+                <span class="meta-stat">已覆盖 <strong id="cfg-override-count">0</strong>/43</span>
                 <button type="button" class="link-btn danger-link" id="btn-reset-all" disabled>全部恢复默认</button>
               </div>
               <span class="meta-updated" id="cfg-updated-at">沿用启动参数</span>
@@ -621,6 +621,48 @@
           <h3>运行元数据</h3>
         </div>
         <div class="kv-list" id="drawer-meta-kv"></div>
+      </section>
+
+      <section class="drawer-section" id="drawer-superagent-section" hidden>
+        <div class="drawer-section-head">
+          <h3>SuperAgent 常驻、Webhook 与协作者管理</h3>
+          <span id="drawer-sa-cap-chip" class="chip chip-muted" hidden></span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:0.55rem;">
+          <label class="check-inline">
+            <input id="drawer-sa-keep-alive" type="checkbox" />
+            <span>开启常驻模式（Keep-Alive：免空闲休眠并在重启后自动恢复）</span>
+          </label>
+          <label class="check-inline">
+            <input id="drawer-sa-webhook-enabled" type="checkbox" />
+            <span>启用宿主机 Webhook 验签唤醒（GitHub / GitLab / 飞书）</span>
+          </label>
+          <div class="kv-list" id="drawer-sa-secrets-kv"></div>
+          <div class="inline-actions" style="flex-wrap:wrap;gap:0.4rem;">
+            <button type="button" class="btn btn-primary btn-xs" id="drawer-sa-btn-save">保存开关</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="drawer-sa-btn-gen-gh">轮换 GitHub Secret</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="drawer-sa-btn-gen-gl">轮换 GitLab Token</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="drawer-sa-btn-clear-all">清空全部 Webhook 凭据</button>
+          </div>
+          <div id="drawer-sa-secret-box" class="callout callout-warn" style="margin:0;" hidden>
+            <div class="callout-body">
+              <strong id="drawer-sa-secret-label">新生成凭据（仅展示一次）</strong>
+              <code id="drawer-sa-secret-val" style="word-break:break-all;"></code>
+              <button type="button" class="btn btn-secondary btn-xs" id="drawer-sa-btn-copy-secret" style="margin-top:0.35rem;align-self:flex-start;">复制凭据</button>
+            </div>
+          </div>
+          <div style="padding-top:0.55rem;border-top:1px solid var(--border);">
+            <div class="inline-actions" style="gap:0.4rem;margin-bottom:0.45rem;flex-wrap:wrap;">
+              <input id="drawer-sa-collab-user" type="text" maxlength="64" placeholder="协作者用户名" style="max-width:160px;" />
+              <select id="drawer-sa-collab-role" aria-label="协作者角色">
+                <option value="write" selected>write</option>
+                <option value="view">view</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-xs" id="drawer-sa-btn-add-collab">添加/更新协作者</button>
+            </div>
+            <div id="drawer-sa-collab-list" style="display:flex;flex-direction:column;gap:0.35rem;"></div>
+          </div>
+        </div>
       </section>
 
       <section class="drawer-section">

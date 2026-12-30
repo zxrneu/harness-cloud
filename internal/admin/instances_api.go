@@ -144,6 +144,10 @@ func (h *Handler) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodePiUnavailable, err.Error())
 			return
 		}
+		if errors.Is(err, orchestrator.ErrSuperAgentDisabled) || errors.Is(err, orchestrator.ErrSuperAgentUnsupportedByDriver) {
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeSuperAgentUnavailable, err.Error())
+			return
+		}
 		if req.StartNow {
 			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
 			return
@@ -186,6 +190,10 @@ func (h *Handler) handleStartInstance(w http.ResponseWriter, r *http.Request, te
 		}
 		if errors.Is(err, orchestrator.ErrPiDisabled) || errors.Is(err, orchestrator.ErrPiUnsupportedByDriver) {
 			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, err.Error())
+			return
+		}
+		if errors.Is(err, orchestrator.ErrSuperAgentDisabled) || errors.Is(err, orchestrator.ErrSuperAgentUnsupportedByDriver) {
+			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, err.Error())
 			return
 		}
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())

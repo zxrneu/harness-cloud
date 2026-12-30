@@ -88,7 +88,7 @@ async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
     { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
       LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
   const stdout = createInterface({ input: child.stdout }); const stderr = createInterface({ input: child.stderr })
-  let chain = Promise.resolve(); const stderrTail: string[] = []; let diagnostic = ''; let ready = false
+  let chain = Promise.resolve(); const stderrTail: string[] = []; let diagnostic = ''; let ready = false; let hadError = false
   const stop = (): void => { child.stdin.end(); child.kill('SIGTERM') }
   signal.addEventListener('abort', stop, { once: true })
   const timeout = setTimeout(() => { diagnostic = 'Feishu event consumer did not become ready within 45 seconds'; stop() }, 45_000)
@@ -97,8 +97,11 @@ async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
     if (stderrTail.length > 40) stderrTail.shift()
     if (line.startsWith('[event] ready')) {
       ready = true; clearTimeout(timeout)
-      ctx.report('feishu', { state: 'ready', detail: 'Listening for bot events', at: new Date().toISOString() })
-    } else if (/WARN|drop|error/.test(line)) ctx.report('feishu', { state: 'error', detail: line.slice(0, 4000) })
+      if (!hadError) ctx.report('feishu', { state: 'ready', detail: 'Listening for bot events', at: new Date().toISOString() })
+    } else if (/WARN|drop|error/.test(line)) {
+      hadError = true
+      ctx.report('feishu', { state: 'error', detail: line.slice(0, 4000) })
+    }
   })
   stdout.on('line', (line: string) => {
     chain = chain.then(async () => {
@@ -110,7 +113,10 @@ async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
       chats[String(trigger.meta.chatId)] = trigger.meta.direct === true
       ctx.state.set(KV.feishu.chats, chats)
       await receive(ctx, trigger)
-    }).catch(error => { ctx.report('feishu', { state: 'error', detail: String(error) }) })
+    }).catch(error => {
+      hadError = true
+      ctx.report('feishu', { state: 'error', detail: String(error) })
+    })
   })
   try {
     await new Promise<void>((resolve, reject) => {

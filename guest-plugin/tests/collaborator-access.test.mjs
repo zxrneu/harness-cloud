@@ -16,10 +16,14 @@ function createMockHost() {
     const verifiers = [];
     const routes = new Map();
     const policies = new Map();
+    const listeners = new Map();
     const invalidations = [];
     const peers = [];
 
     const ctx = {
+        on(event, fn) {
+            listeners.set(event, fn);
+        },
         connection: {
             createPeer({ principal }) {
                 const peer = {
@@ -57,7 +61,7 @@ function createMockHost() {
             return undefined;
         },
     };
-    return { ctx, verifiers, routes, policies, invalidations, peers };
+    return { ctx, verifiers, routes, policies, listeners, invalidations, peers };
 }
 
 test('cloud-guest authenticates owner vs collaborator roles, enforces default-deny remoteAccess policy, and revokes peers', async () => {
@@ -149,6 +153,18 @@ test('cloud-guest authenticates owner vs collaborator roles, enforces default-de
         assert.equal(viewPeer.disposed, true);
         assert.equal(writePeer.disposed, false);
         assert.ok(host.invalidations.length >= 1);
+
+        // Verify webserver/authorize authorizes /orchestrator/api/* only when gateway secret matches.
+        assert.equal(host.listeners.has('webserver/authorize'), true);
+        const authz = host.listeners.get('webserver/authorize');
+        assert.deepEqual(
+            authz({ url: new URL('http://127.0.0.1:3080/orchestrator/api/state'), headers: { 'x-dsh-cloud-gateway-secret': secret } }),
+            { kind: 'allow' },
+        );
+        assert.deepEqual(
+            authz({ url: new URL('http://127.0.0.1:3080/orchestrator/api/state'), headers: {} }),
+            { kind: 'deny', status: 401 },
+        );
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

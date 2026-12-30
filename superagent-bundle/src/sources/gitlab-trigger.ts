@@ -139,11 +139,10 @@ export function gitlabNoteTrigger(
   if (isSelf && (!options.allowSelfTriggers || !addressed)) return undefined
 
   const at = note.updated_at ?? note.created_at ?? new Date().toISOString()
-  const version = note.updated_at ?? ''
   const noteUrl = ref.url ? `${ref.url}#note_${note.id}` : undefined
   const place = notePlace(note)
   const text = [place, body].filter(Boolean).join('\n\n')
-  const id = key('gitlab-note', gitlabThreadKey(ref.kind, ref.iid), String(note.id), version)
+  const id = key('gitlab-note', gitlabThreadKey(ref.kind, ref.iid), String(note.id))
   const human = isHumanGitlabUser(note.author) && (!isSelf || options.allowSelfTriggers)
 
   return {

@@ -448,7 +448,8 @@ func resolvePiUIForSubpath(cleanPath string, cookieWS store.WorkspaceKind) (stor
 	case strings.HasPrefix(cleanPath, "/w/") &&
 		cleanPath != "/w/dsh" &&
 		cleanPath != "/w/pi-web" &&
-		cleanPath != "/w/pi-roam":
+		cleanPath != "/w/pi-roam" &&
+		cleanPath != "/w/superagent":
 		if cookieWS == store.WorkspacePiRoam {
 			return store.WorkspacePiRoam, true
 		}

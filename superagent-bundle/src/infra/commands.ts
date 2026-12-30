@@ -126,15 +126,16 @@ export class Commands {
   }
   /** Fetches up to `maxPages` pages of a GitLab API array within the configured project without relying on `glab --paginate` JSON concatenation. */
   async gitlabPages<T>(item: z.ZodType<T>, path: string, tally?: Tally, maxPages = 10): Promise<T[]> {
-    const perPage = 100
+    const defaultPerPage = 100
+    const customPerPageMatch = /(?:^|[?&])per_page=(\d+)/.exec(path)
+    const effectivePerPage = customPerPageMatch ? Math.max(1, Number(customPerPageMatch[1])) : defaultPerPage
     const all: T[] = []
     for (let page = 1; page <= maxPages; page++) {
       const sep = path.includes('?') ? '&' : '?'
-      const hasPerPage = /(?:^|[?&])per_page=/.test(path)
-      const pagePath = `${path}${sep}${hasPerPage ? '' : `per_page=${perPage}&`}page=${page}`
+      const pagePath = `${path}${sep}${customPerPageMatch ? '' : `per_page=${defaultPerPage}&`}page=${page}`
       const raw = z.array(z.unknown()).parse(await this.glab(['api', this.gitlabPath(pagePath)]))
       all.push(...validItems(item, raw, tally))
-      if (raw.length < perPage) break
+      if (raw.length < effectivePerPage) break
     }
     return all
   }

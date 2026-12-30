@@ -14,13 +14,28 @@
 ARG BASE_IMAGE=localhost/harness-cloud-dsh:latest
 ARG GH_VERSION=2.70.0
 ARG GLAB_VERSION=1.53.0
+ARG LARK_CLI_VERSION=latest
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 ARG TARGETARCH
+
+FROM ${BASE_IMAGE} AS superagent-builder
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+USER 0
+WORKDIR /tmp/superagent-build
+COPY superagent-bundle/package.json superagent-bundle/pnpm-lock.yaml superagent-bundle/tsconfig.json superagent-bundle/tsdown.config.ts ./
+COPY superagent-bundle/src ./src
+COPY superagent-bundle/locale ./locale
+COPY superagent-bundle/prompts ./prompts
+COPY superagent-bundle/skills ./skills
+RUN pnpm config set registry "${NPM_REGISTRY}" \
+    && pnpm install --frozen-lockfile \
+    && pnpm run build
 
 FROM ${BASE_IMAGE}
 
 ARG GH_VERSION=2.70.0
 ARG GLAB_VERSION=1.53.0
+ARG LARK_CLI_VERSION=latest
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 ARG TARGETARCH
 
@@ -44,24 +59,28 @@ RUN set -eux; \
     tar -xzf /tmp/glab.tar.gz -C /tmp; \
     install -m 0755 /tmp/bin/glab /usr/local/bin/glab; \
     rm -rf /tmp/glab.tar.gz /tmp/bin; \
-    npm install -g --registry="${NPM_REGISTRY}" @larksuite/cli; \
+    npm install -g --registry="${NPM_REGISTRY}" "@larksuite/cli@${LARK_CLI_VERSION}"; \
     npm cache clean --force; \
     gh --version; \
     glab --version; \
     lark-cli --version
 
-# Overlay Super-agent Cordis patch and self-contained in-repo `superagent-bundle/`.
+# Overlay Super-agent Cordis patch and self-contained built `superagent-bundle/`.
 COPY images/superagent-guest.patch.yml /opt/dsh-cloud/images/superagent-guest.patch.yml
 RUN mkdir -p /opt/dsh-cloud/dsh-superagent
 COPY superagent-bundle/package.json superagent-bundle/cordis.patch.yml superagent-bundle/README.md /opt/dsh-cloud/dsh-superagent/
-COPY superagent-bundle/lib /opt/dsh-cloud/dsh-superagent/lib
+COPY --from=superagent-builder /tmp/superagent-build/lib /opt/dsh-cloud/dsh-superagent/lib
 COPY superagent-bundle/locale /opt/dsh-cloud/dsh-superagent/locale
 COPY superagent-bundle/prompts /opt/dsh-cloud/dsh-superagent/prompts
 COPY superagent-bundle/skills /opt/dsh-cloud/dsh-superagent/skills
+COPY superagent-bundle/scripts /opt/dsh-cloud/dsh-superagent/scripts
 
 RUN cd /opt/dsh-cloud/dsh-superagent \
     && npm install --omit=dev --legacy-peer-deps --registry="${NPM_REGISTRY}" --no-audit --no-fund \
     && npm cache clean --force \
+    && if [ -d /opt/dsh/node_modules/@deepseek-ai ] && [ ! -e /opt/dsh-cloud/dsh-superagent/node_modules/@deepseek-ai ]; then \
+         ln -sfn /opt/dsh/node_modules/@deepseek-ai /opt/dsh-cloud/dsh-superagent/node_modules/@deepseek-ai; \
+       fi \
     && chown -R 1000:1000 /opt/dsh-cloud/images/superagent-guest.patch.yml /opt/dsh-cloud/dsh-superagent \
     && mkdir -p /home/harness/.dsh/superagent-state \
     && chown -R 1000:1000 /home/harness/.dsh

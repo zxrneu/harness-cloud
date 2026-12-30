@@ -19,7 +19,7 @@ import {
 } from './gitlab-trigger.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { Localized, SourceKind } from './kind.ts'
-import { cursorAt, pause, POLL_HORIZON_MS } from './poll.ts'
+import { cursorAt, pause } from './poll.ts'
 import { pollFailure } from './github.ts'
 
 export { gitlabNoteTrigger, gitlabMergeRequestTrigger, gitlabIssueTrigger } from './gitlab-trigger.ts'
@@ -240,14 +240,23 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   }
 }
 
+const FIRST_BOOT_BUFFER_MS = 2 * 60_000
+
+const tsOf = (iso: string | null | undefined): number => {
+  if (!iso) return Number.NaN
+  return Date.parse(iso)
+}
+
 async function pollRound(ctx: SourceContext, config: GitlabConfig, signal: AbortSignal): Promise<number> {
   const gitlab = ctx.deployment.gitlab!
   const cmds = ctx.commands.withSignal(signal)
   const triggerOpts = { agent: gitlab.username, allowSelfTriggers: config.allowSelfTriggers }
-  const nowIso = new Date().toISOString()
-  const since = ctx.state.get(KV.gitlab.since) ?? new Date(Date.now() - POLL_HORIZON_MS).toISOString()
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+  const since = ctx.state.get(KV.gitlab.since) ?? new Date(nowMs - FIRST_BOOT_BUFFER_MS).toISOString()
   const checkedMrs = new Set<number>()
   const checkedIssues = new Set<number>()
+  const matchedTodoIds: number[] = []
 
   // 1. Poll pending GitLab To-Dos (mentions / assignments for the agent account).
   const todos = await cmds.glab<unknown[]>(['api', `todos?state=pending&per_page=50`])
@@ -257,23 +266,30 @@ async function pollRound(ctx: SourceContext, config: GitlabConfig, signal: Abort
     if (todo.project?.id !== gitlab.projectId) continue
     const iid = todo.target?.iid
     if (!iid) continue
-    if (todo.target_type === 'MergeRequest') checkedMrs.add(iid)
-    else if (todo.target_type === 'Issue') checkedIssues.add(iid)
+    if (todo.target_type === 'MergeRequest') {
+      checkedMrs.add(iid)
+      matchedTodoIds.push(todo.id)
+    } else if (todo.target_type === 'Issue') {
+      checkedIssues.add(iid)
+      matchedTodoIds.push(todo.id)
+    }
   }
 
   // 2. Poll recently updated MRs & Issues so personal PAT comments (which don't create self To-Dos) and observed events arrive promptly.
   const mrStream = ctx.state.get(KV.gitlab.stream('mr')) ?? { since: nowIso, started: {} }
   const mrStartAt = mrStream.started.mr ?? nowIso
   if (!mrStream.started.mr) ctx.state.set(KV.gitlab.stream('mr'), { since: nowIso, started: { ...mrStream.started, mr: mrStartAt } })
+  const mrStartMs = tsOf(mrStartAt)
 
-  const recentMrs = await cmds.gitlabApi(
-    GitlabMergeRequestSchema.array(),
-    `merge_requests?updated_after=${encodeURIComponent(since)}&order_by=updated_at&sort=asc&per_page=50`,
+  const recentMrs = await cmds.gitlabPages(
+    GitlabMergeRequestSchema,
+    `merge_requests?updated_after=${encodeURIComponent(since)}&order_by=updated_at&sort=asc&per_page=100`,
   )
   for (const mr of recentMrs) {
     checkedMrs.add(mr.iid)
     await observeMergeRequest(ctx, mr)
-    if (mr.created_at >= mrStartAt) {
+    const createdMs = tsOf(mr.created_at)
+    if (Number.isFinite(createdMs) && Number.isFinite(mrStartMs) ? createdMs >= mrStartMs : mr.created_at >= mrStartAt) {
       const trig = gitlabMergeRequestTrigger(mr, triggerOpts)
       if (trig) await ctx.receive(trig)
     }
@@ -282,14 +298,16 @@ async function pollRound(ctx: SourceContext, config: GitlabConfig, signal: Abort
   const issueStream = ctx.state.get(KV.gitlab.stream('issue')) ?? { since: nowIso, started: {} }
   const issueStartAt = issueStream.started.issue ?? nowIso
   if (!issueStream.started.issue) ctx.state.set(KV.gitlab.stream('issue'), { since: nowIso, started: { ...issueStream.started, issue: issueStartAt } })
+  const issueStartMs = tsOf(issueStartAt)
 
-  const recentIssues = await cmds.gitlabApi(
-    GitlabIssueSchema.array(),
-    `issues?updated_after=${encodeURIComponent(since)}&order_by=updated_at&sort=asc&per_page=50`,
+  const recentIssues = await cmds.gitlabPages(
+    GitlabIssueSchema,
+    `issues?updated_after=${encodeURIComponent(since)}&order_by=updated_at&sort=asc&per_page=100`,
   )
   for (const issue of recentIssues) {
     checkedIssues.add(issue.iid)
-    if (issue.created_at >= issueStartAt) {
+    const createdMs = tsOf(issue.created_at)
+    if (Number.isFinite(createdMs) && Number.isFinite(issueStartMs) ? createdMs >= issueStartMs : issue.created_at >= issueStartAt) {
       const trig = gitlabIssueTrigger(issue, triggerOpts)
       if (trig) await ctx.receive(trig)
     }
@@ -317,6 +335,11 @@ async function pollRound(ctx: SourceContext, config: GitlabConfig, signal: Abort
     await pollTarget(ctx, 'issue', iid, since, triggerOpts, signal)
   }
 
+  // Mark matched To-Dos as done after their targets have been polled so they are not re-scanned every round.
+  for (const todoId of matchedTodoIds) {
+    await cmds.glab(['api', `todos/${todoId}/mark_as_done`, '-X', 'POST']).catch(() => {})
+  }
+
   ctx.state.set(KV.gitlab.since, cursorAt(nowIso))
   ctx.report('gitlab', { state: 'ready', detail: `${gitlab.project} (@${gitlab.username})`, at: nowIso })
   return config.pollSeconds
@@ -334,6 +357,7 @@ async function pollTarget(
   const cursorKey = kind === 'mr' ? KV.gitlab.mrCursor(iid) : KV.gitlab.issueCursor(iid)
   const prevCursor = ctx.state.get(cursorKey)
   const effectiveCursor = prevCursor ?? since
+  const effectiveCursorMs = tsOf(effectiveCursor)
   const resource = kind === 'mr' ? `merge_requests/${iid}` : `issues/${iid}`
 
   let url: string | undefined
@@ -352,14 +376,29 @@ async function pollTarget(
 
   const discussions = await cmds.gitlabPages(GitlabDiscussionSchema, `${resource}/discussions?per_page=100`)
   let newest = effectiveCursor
+  let newestMs = effectiveCursorMs
   for (const disc of discussions) {
     const discId = disc.individual_note ? undefined : disc.id
     for (const note of disc.notes) {
       const at = note.updated_at ?? note.created_at ?? ''
-      if (effectiveCursor && at && at <= effectiveCursor) continue
+      const atMs = tsOf(at)
+      if (effectiveCursor && at) {
+        if (Number.isFinite(atMs) && Number.isFinite(effectiveCursorMs)) {
+          if (atMs <= effectiveCursorMs) continue
+        } else if (at <= effectiveCursor) {
+          continue
+        }
+      }
       const trig = gitlabNoteTrigger(note, { kind, iid, url, mrAuthor, sourceBranch }, options, discId)
       if (trig) await ctx.receive(trig)
-      if (at && at > newest) newest = at
+      if (at) {
+        if (Number.isFinite(atMs) && (!Number.isFinite(newestMs) || atMs > newestMs)) {
+          newest = new Date(atMs).toISOString()
+          newestMs = atMs
+        } else if (!Number.isFinite(atMs) && at > newest) {
+          newest = at
+        }
+      }
     }
   }
   if (newest && newest !== prevCursor) {

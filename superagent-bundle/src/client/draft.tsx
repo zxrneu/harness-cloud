@@ -131,9 +131,10 @@ export interface DraftOptions<V> {
   revision: number | undefined
   save: (value: V, revision: number, base: V) => Promise<{ revision: number; restarting?: boolean }>
   reload: () => Promise<unknown>
+  sanitizeForStorage?: (value: V) => V
 }
 /** Manage a settings draft, persisting unsaved edits in `sessionStorage` and rebasing them when newer server revisions arrive. */
-export function useDraft<V, M = undefined>({ key, saved, revision, save, reload }: DraftOptions<V>) {
+export function useDraft<V, M = undefined>({ key, saved, revision, save, reload, sanitizeForStorage }: DraftOptions<V>) {
   const { restart } = usePanel()
   const [state, dispatch] = useReducer(draftReducer<V, M>, undefined, () => {
     const stored = read<V, M>(key)
@@ -141,9 +142,21 @@ export function useDraft<V, M = undefined>({ key, saved, revision, save, reload 
     return revision === undefined ? initial : draftReducer(initial, { type: 'revisionArrived', saved, revision })
   })
   if (state.phase !== 'saving' && revision !== undefined && revision !== state.seen) dispatch({ type: 'revisionArrived', saved, revision })
+  const sanitizeRef = useRef(sanitizeForStorage)
+  sanitizeRef.current = sanitizeForStorage
   useEffect(() => {
     if (!key) return
-    try { if (state.draft) sessionStorage.setItem(key, JSON.stringify(state.draft)); else sessionStorage.removeItem(key) }
+    try {
+      if (state.draft) {
+        const clean = sanitizeRef.current
+        const toStore = clean
+          ? { ...state.draft, base: clean(state.draft.base), value: clean(state.draft.value) }
+          : state.draft
+        sessionStorage.setItem(key, JSON.stringify(toStore))
+      } else {
+        sessionStorage.removeItem(key)
+      }
+    }
     catch (failure) { dispatch({ type: 'refused', notice: { kind: 'unstored', error: errorText(failure) } }) }
   }, [key, state.draft])
   const failed = (failure: unknown) => dispatch({ type: 'refused', notice: { kind: 'failed', error: errorText(failure) } })

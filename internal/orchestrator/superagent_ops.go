@@ -16,6 +16,22 @@ import (
 	"github.com/zxrneu/harness-cloud/internal/store"
 )
 
+// isTenantOwnerActive returns false only when a persisted user record exists for tenantID and is not active.
+// Tenants without a matching user row (e.g. legacy or test tenants) are treated as active.
+func (m *Manager) isTenantOwnerActive(ctx context.Context, tenantID string) bool {
+	if m.store == nil {
+		return true
+	}
+	userRec, err := m.store.GetUser(ctx, tenantID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	return userRec.Status == store.UserActive
+}
+
 // RestoreKeepAliveSuperAgents boots all Super-agent instances marked keep_alive=true after control-plane startup.
 func (m *Manager) RestoreKeepAliveSuperAgents(ctx context.Context) {
 	if !m.SuperAgentAvailable() || m.store == nil || m.driver == nil {
@@ -28,6 +44,9 @@ func (m *Manager) RestoreKeepAliveSuperAgents(ctx context.Context) {
 	}
 	cfg := m.config()
 	for _, tid := range tenants {
+		if !m.isTenantOwnerActive(ctx, tid) {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -55,21 +74,25 @@ func (m *Manager) WakeSuperAgentFromWebhook(ctx context.Context, tenantID, sourc
 	if !m.SuperAgentAvailable() {
 		return "", ErrSuperAgentDisabled
 	}
+	if !m.isTenantOwnerActive(ctx, tenantID) {
+		return "", errors.New("tenant owner account is disabled")
+	}
 	cfg := m.config()
 	minAwake := cfg.SuperAgentWebhookMinAwake
 	if minAwake <= 0 {
 		minAwake = 5 * time.Minute
 	}
 	now := time.Now().UTC()
-	if m.store != nil {
-		_ = m.store.TouchSuperAgentWebhook(ctx, tenantID, source, eventType, now)
-	}
 
 	key := instanceKey(tenantID, store.AgentSuperAgent)
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
 		return "", errors.New("orchestrator is shutting down")
+	}
+	if qEntry, isQuiesced := m.quiesced[key]; isQuiesced && qEntry.deleted {
+		m.mu.Unlock()
+		return "", ErrTenantDeleted
 	}
 	if inst, ok := m.active[key]; ok {
 		inst.LastTrafficAt = now
@@ -78,24 +101,40 @@ func (m *Manager) WakeSuperAgentFromWebhook(ctx context.Context, tenantID, sourc
 			inst.MinAwakeUntil = until
 		}
 		m.mu.Unlock()
+		if m.store != nil {
+			_ = m.store.TouchSuperAgentWebhook(ctx, tenantID, source, eventType, now)
+		}
 		return "running", nil
 	}
-	if _, booting := m.booting[key]; booting {
+	if flight, booting := m.booting[key]; booting {
+		if minAwake > flight.minAwake {
+			flight.minAwake = minAwake
+		}
 		m.mu.Unlock()
+		if m.store != nil {
+			_ = m.store.TouchSuperAgentWebhook(ctx, tenantID, source, eventType, now)
+		}
 		return "waking", nil
 	}
 	if _, pending := m.wakePending[key]; pending {
 		m.mu.Unlock()
+		if m.store != nil {
+			_ = m.store.TouchSuperAgentWebhook(ctx, tenantID, source, eventType, now)
+		}
 		return "waking", nil
 	}
 	maxRunning := cfg.MaxRunningInstances
-	if maxRunning > 0 && len(m.active)+len(m.booting) >= maxRunning {
+	if maxRunning > 0 && len(m.active)+len(m.booting)+len(m.wakePending) >= maxRunning {
 		m.mu.Unlock()
 		return "", ErrMaxRunningInstancesReached
 	}
 	delete(m.lastError, key)
 	m.wakePending[key] = struct{}{}
 	m.mu.Unlock()
+
+	if m.store != nil {
+		_ = m.store.TouchSuperAgentWebhook(ctx, tenantID, source, eventType, now)
+	}
 
 	go func() {
 		defer func() {
@@ -120,7 +159,7 @@ func (m *Manager) GetSuperAgentSettings(ctx context.Context, tenantID string) (s
 	return m.store.GetSuperAgentSettings(ctx, tenantID)
 }
 
-// UpdateSuperAgentSettings validates keep-alive limits, persists settings, and optionally starts the instance when keep_alive is enabled.
+// UpdateSuperAgentSettings validates keep-alive limits atomically, persists settings, and optionally starts the instance when keep_alive is enabled.
 func (m *Manager) UpdateSuperAgentSettings(ctx context.Context, rec store.SuperAgentSettingsRecord, startIfKeepAlive bool) (store.SuperAgentSettingsRecord, error) {
 	if err := auth.ValidateTenantID(rec.TenantID); err != nil {
 		return store.SuperAgentSettingsRecord{}, err
@@ -129,20 +168,14 @@ func (m *Manager) UpdateSuperAgentSettings(ctx context.Context, rec store.SuperA
 		return store.SuperAgentSettingsRecord{}, err
 	}
 	cfg := m.config()
-	if rec.KeepAlive && cfg.SuperAgentMaxKeepAlive > 0 {
-		otherCount, err := m.store.CountKeepAliveSuperAgents(ctx, rec.TenantID)
-		if err != nil {
-			return store.SuperAgentSettingsRecord{}, err
-		}
-		if otherCount >= cfg.SuperAgentMaxKeepAlive {
-			return store.SuperAgentSettingsRecord{}, fmt.Errorf("%w (%d/%d)", ErrSuperAgentKeepAliveLimitReached, otherCount, cfg.SuperAgentMaxKeepAlive)
-		}
-	}
-	saved, err := m.store.UpsertSuperAgentSettings(ctx, rec)
+	saved, err := m.store.UpsertSuperAgentSettingsWithKeepAliveLimit(ctx, rec, cfg.SuperAgentMaxKeepAlive)
 	if err != nil {
+		if errors.Is(err, store.ErrKeepAliveLimitReached) {
+			return store.SuperAgentSettingsRecord{}, fmt.Errorf("%w: %v", ErrSuperAgentKeepAliveLimitReached, err)
+		}
 		return store.SuperAgentSettingsRecord{}, err
 	}
-	if saved.KeepAlive && startIfKeepAlive && m.SuperAgentAvailable() {
+	if saved.KeepAlive && startIfKeepAlive && m.SuperAgentAvailable() && m.isTenantOwnerActive(ctx, saved.TenantID) {
 		m.StartWakeAsyncForAgent(saved.TenantID, store.AgentSuperAgent)
 	}
 	return saved, nil
@@ -162,7 +195,7 @@ func (m *Manager) UpsertSuperAgentCollaborator(ctx context.Context, tenantID, us
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return store.SuperAgentCollaboratorRecord{}, err
 	}
-	username = strings.TrimSpace(username)
+	username = strings.ToLower(strings.TrimSpace(username))
 	if err := auth.ValidateTenantID(username); err != nil {
 		return store.SuperAgentCollaboratorRecord{}, fmt.Errorf("invalid collaborator username: %w", err)
 	}
@@ -195,7 +228,7 @@ func (m *Manager) RemoveSuperAgentCollaborator(ctx context.Context, tenantID, us
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return false, err
 	}
-	username = strings.TrimSpace(username)
+	username = strings.ToLower(strings.TrimSpace(username))
 	if err := auth.ValidateTenantID(username); err != nil {
 		return false, fmt.Errorf("invalid collaborator username: %w", err)
 	}
@@ -212,6 +245,9 @@ func (m *Manager) RemoveSuperAgentCollaborator(ctx context.Context, tenantID, us
 // GetSuperAgentCollaboratorRole resolves whether username has collaborator access to tenantID's Super-agent.
 func (m *Manager) GetSuperAgentCollaboratorRole(ctx context.Context, tenantID, username string) (store.SuperAgentCollaboratorRole, bool, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
+		return "", false, nil
+	}
+	if !m.isTenantOwnerActive(ctx, tenantID) {
 		return "", false, nil
 	}
 	return m.store.GetSuperAgentCollaboratorRole(ctx, tenantID, username)
@@ -236,6 +272,22 @@ func (m *Manager) ListSharedSuperAgentsForUser(ctx context.Context, username str
 	}
 	m.mu.Unlock()
 	return items, nil
+}
+
+// RevokeCollaboratorEverywhere revokes live collaborator peers for actor across all running Super-agents
+// where actor is listed as a collaborator (e.g., when an admin disables the user).
+func (m *Manager) RevokeCollaboratorEverywhere(ctx context.Context, actor string) {
+	if m.store == nil || strings.TrimSpace(actor) == "" {
+		return
+	}
+	tenants, err := m.store.ListTenantsForSuperAgentCollaborator(ctx, strings.ToLower(strings.TrimSpace(actor)))
+	if err != nil {
+		m.logger.Warn("superagent: list tenants for collaborator revocation failed", "actor", actor, "error", err)
+		return
+	}
+	for _, tid := range tenants {
+		m.RevokeCollaboratorPeer(ctx, tid, actor)
+	}
 }
 
 // RevokeCollaboratorPeer sends a best-effort secret-authenticated POST /_dsh_cloud/peers/revoke

@@ -459,10 +459,16 @@ export function formatDefaultValue(field, defaults) {
     const v = defaults[field.key];
     if (field.type === 'duration')
         return String(v);
-    if (field.type === 'cpu')
+    if (field.type === 'cpu') {
+        if (field.key === 'superAgentCpuMilli' && Number(v) === 0)
+            return '0（继承默认）';
         return `${(Number(v) / 1000).toFixed(2).replace(/\.?0+$/, '')} vCPU (${v} mCPU)`;
-    if (field.type === 'bytes')
+    }
+    if (field.type === 'bytes') {
+        if (field.key === 'superAgentMemoryBytes' && Number(v) === 0)
+            return '0（继承默认）';
         return formatBytesHuman(v);
+    }
     if (field.type === 'percent')
         return Number(v) === 0 ? '0%（自动）' : `${Number(v)}%`;
     if (field.type === 'tokens')
@@ -622,8 +628,12 @@ export function buildConfigUpdatePayload(dirtyKeys, draft) {
     return payload;
 }
 export function parseCpuVcpuToMilli(vcpu) {
-    const milli = Math.round(Number(vcpu) * 1000);
-    return Number.isFinite(milli) ? milli : 0;
+    if (typeof vcpu === 'string' && vcpu.trim() === '')
+        return -1;
+    const n = Number(vcpu);
+    if (!Number.isFinite(n))
+        return -1;
+    return Math.round(n * 1000);
 }
 export function parseBytesInput(num, unit) {
     if (typeof num === 'string' && num.trim() === '')
@@ -664,14 +674,14 @@ export function isDriverIgnoredField(key, driver) {
         key === 'piContainerImage' ||
         key === 'piEnabled' ||
         key === 'piRoamSharingEnabled' ||
-        key === 'superAgentContainerImage') &&
+        key === 'superAgentContainerImage' ||
+        key === 'superAgentCpuMilli' ||
+        key === 'superAgentMemoryBytes') &&
         driver !== 'podman') ||
         (key === 'superAgentEnabled' && driver !== 'podman' && driver !== 'local') ||
         (key === 'cubeSandboxTemplateId' && driver !== 'cubesandbox') ||
         ((key === 'defaultCpuMilli' ||
             key === 'defaultMemoryBytes' ||
-            key === 'superAgentCpuMilli' ||
-            key === 'superAgentMemoryBytes' ||
             key === 'outboundHttpProxy') &&
             driver === 'local'));
 }

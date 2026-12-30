@@ -347,8 +347,10 @@ func subscribeRuntimeConfig(
 		portalHandler.SetAllowUserLogs(newCfg.AllowUserLogs)
 		authenticator.UpdateDynamicAuth(newCfg.AllowSelfRegistration, newCfg.SessionTTL, newCfg.RememberSessionTTL, newCfg.OIDCIssuer, newCfg.OIDCJWKSURL)
 		authenticator.UpdateOIDCAudience(newCfg.OIDCAudience)
-		authenticator.UpdateSuperAgentEnabled(manager.SuperAgentAvailable(), newCfg.DefaultWorkspace)
-		authenticator.UpdateWorkspaceSettings(manager.PiAvailable(), newCfg.DefaultWorkspace)
+		authenticator.UpdateAllWorkspaceSettings(manager.PiAvailable(), manager.SuperAgentAvailable(), newCfg.DefaultWorkspace)
+		if !oldCfg.SuperAgentEnabled && newCfg.SuperAgentEnabled && manager.SuperAgentAvailable() {
+			go manager.RestoreKeepAliveSuperAgents(context.Background())
+		}
 		llmProxy.SetAllowAllPaths(newCfg.LLMProxyAllowAllPaths)
 		if oldCfg.UpstreamLLMBaseURL != newCfg.UpstreamLLMBaseURL || oldCfg.MasterDeepSeekAPIKey != newCfg.MasterDeepSeekAPIKey {
 			if err := llmProxy.UpdateLegacyUpstream(newCfg.UpstreamLLMBaseURL, newCfg.MasterDeepSeekAPIKey); err != nil {
@@ -376,6 +378,7 @@ func buildPublicMux(
 	proxy.RegisterAssets(mux)
 	mux.HandleFunc("GET /preview/open", proxy.ServePreviewOpen)
 	mux.HandleFunc("/u/", proxy.ServeTenant)
+	mux.HandleFunc("GET /s/{tenant}/_status", proxy.ServeSuperAgentGuestStatus)
 	mux.HandleFunc("/s/", proxy.ServeSuperAgent)
 	mux.HandleFunc("POST /webhooks/superagent/{tenant}/{source}", proxy.ServeSuperAgentWebhook)
 	mux.HandleFunc("GET /r/{tenant}/_status", proxy.ServeRoamGuestStatus)

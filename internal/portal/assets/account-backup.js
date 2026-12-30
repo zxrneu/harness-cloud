@@ -287,6 +287,9 @@
         btn.textContent = '立即启动并进入工作区';
       }
     });
+    return {
+      resetSelection: () => setSelectedFile(null),
+    };
   }
 
   globalThis.DshAccountBackup = { initBackupSection: initBackupSection };

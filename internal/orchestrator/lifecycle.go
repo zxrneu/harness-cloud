@@ -112,6 +112,9 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 	}
 
 	if flight, ok := m.booting[key]; ok {
+		if minAwake > flight.minAwake {
+			flight.minAwake = minAwake
+		}
 		m.mu.Unlock()
 		select {
 		case <-flight.done:
@@ -130,7 +133,7 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 	}
 
 	delete(m.lastError, key)
-	flight := &bootFlight{done: make(chan struct{})}
+	flight := &bootFlight{done: make(chan struct{}), minAwake: minAwake}
 	m.booting[key] = flight
 	m.mu.Unlock()
 
@@ -142,6 +145,12 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 	m.mu.Lock()
 	delete(m.booting, key)
 	if err == nil {
+		if flight.minAwake > 0 {
+			until := time.Now().UTC().Add(flight.minAwake)
+			if until.After(inst.MinAwakeUntil) {
+				inst.MinAwakeUntil = until
+			}
+		}
 		m.active[key] = inst
 		delete(m.lastError, key)
 	} else {
@@ -579,8 +588,8 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, agentType s
 			}
 			continue
 		}
-		// If fresh traffic arrived while the status probe was in flight, abort idle reaping.
-		if requireIdle > 0 && time.Since(inst.LastTrafficAt) < requireIdle {
+		// If fresh traffic or a webhook/schedule awake window arrived while the status probe was in flight, abort idle reaping.
+		if requireIdle > 0 && (time.Since(inst.LastTrafficAt) < requireIdle || time.Now().UTC().Before(inst.MinAwakeUntil)) {
 			inst.idleProbeFailures = 0
 			m.mu.Unlock()
 			return nil

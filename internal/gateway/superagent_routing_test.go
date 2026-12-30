@@ -243,4 +243,73 @@ func TestSuperAgentRoutingOwnerAndCollaboratorRoles(t *testing.T) {
 	if recSwitch.Code != http.StatusFound || recSwitch.Header().Get("Location") != "/s/alice/" {
 		t.Fatalf("/w/superagent = %d loc=%q", recSwitch.Code, recSwitch.Header().Get("Location"))
 	}
+
+	// 7. Collaborator-view cannot POST any orchestrator API; collaborator-write can retry tickets
+	//    but is blocked from owner-only settings/prompts/pause mutations.
+	reqViewPost := httptest.NewRequest(http.MethodPost, "/s/repo-bot/orchestrator/api/tickets/t1/retry", nil)
+	reqViewPost.Header.Set("Authorization", issueTestUserBearer(t, authenticator, "alice"))
+	recViewPost := httptest.NewRecorder()
+	mux.ServeHTTP(recViewPost, reqViewPost)
+	if recViewPost.Code != http.StatusForbidden {
+		t.Fatalf("view collaborator POST retry = %d, want 403", recViewPost.Code)
+	}
+
+	reqWriteRetry := httptest.NewRequest(http.MethodPost, "/s/repo-bot/orchestrator/api/tickets/t1/retry", nil)
+	reqWriteRetry.Header.Set("Authorization", issueTestUserBearer(t, authenticator, "bob"))
+	recWriteRetry := httptest.NewRecorder()
+	mux.ServeHTTP(recWriteRetry, reqWriteRetry)
+	if recWriteRetry.Code != http.StatusOK {
+		t.Fatalf("write collaborator POST retry = %d, want 200 body=%s", recWriteRetry.Code, recWriteRetry.Body.String())
+	}
+
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPut, "/s/repo-bot/orchestrator/api/settings/source:gitlab"},
+		{http.MethodPost, "/s/repo-bot/orchestrator/api/prompts"},
+		{http.MethodPost, "/s/repo-bot/orchestrator/api/executor/pause"},
+		{http.MethodPost, "/s/repo-bot/orchestrator/api/setup/check"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("Authorization", issueTestUserBearer(t, authenticator, "bob"))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("write collaborator %s %s = %d, want 403", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	reqOwnerPut := httptest.NewRequest(http.MethodPut, "/s/repo-bot/orchestrator/api/settings/source:gitlab", nil)
+	reqOwnerPut.Header.Set("Authorization", issueTestUserBearer(t, authenticator, "repo-bot"))
+	recOwnerPut := httptest.NewRecorder()
+	mux.ServeHTTP(recOwnerPut, reqOwnerPut)
+	if recOwnerPut.Code != http.StatusOK {
+		t.Fatalf("owner PUT settings = %d, want 200", recOwnerPut.Code)
+	}
+
+	// 8. GET /s/{tenant}/_status serves target SuperAgent status to owner & collaborators, 403 to unauthorized users.
+	mux.HandleFunc("GET /s/{tenant}/_status", proxy.ServeSuperAgentGuestStatus)
+	reqStatusBob := httptest.NewRequest(http.MethodGet, "/s/repo-bot/_status", nil)
+	reqStatusBob.Header.Set("Authorization", issueTestUserBearer(t, authenticator, "bob"))
+	recStatusBob := httptest.NewRecorder()
+	mux.ServeHTTP(recStatusBob, reqStatusBob)
+	if recStatusBob.Code != http.StatusOK {
+		t.Fatalf("collaborator _status = %d, want 200 body=%s", recStatusBob.Code, recStatusBob.Body.String())
+	}
+	reqStatusMallory := httptest.NewRequest(http.MethodGet, "/s/repo-bot/_status", nil)
+	reqStatusMallory.Header.Set("Authorization", issueTestUserBearer(t, authenticator, "mallory"))
+	recStatusMallory := httptest.NewRecorder()
+	mux.ServeHTTP(recStatusMallory, reqStatusMallory)
+	if recStatusMallory.Code != http.StatusForbidden {
+		t.Fatalf("mallory _status = %d, want 403", recStatusMallory.Code)
+	}
+
+	// 9. GET /orchestrator/api/* is classified as a passive background poll; POST is not.
+	if !isPassiveBackgroundPoll(httptest.NewRequest(http.MethodGet, "/orchestrator/api/state", nil), "/orchestrator/api/state") {
+		t.Fatalf("expected GET /orchestrator/api/state to be a passive background poll")
+	}
+	if isPassiveBackgroundPoll(httptest.NewRequest(http.MethodPost, "/orchestrator/api/tickets/t1/retry", nil), "/orchestrator/api/tickets/t1/retry") {
+		t.Fatalf("expected POST /orchestrator/api/tickets/t1/retry NOT to be a passive background poll")
+	}
 }

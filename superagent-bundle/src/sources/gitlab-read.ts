@@ -1,8 +1,16 @@
-/** Bounded GitLab thread context reader for MR/Issue descriptions and discussion notes. */
+/** Bounded GitLab repository, resource, and thread context reader for MR/Issue descriptions and discussion notes. */
+import { z } from 'zod'
 import type { Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { ContextMessage, ContextPart, ContextPartName, ThreadContext } from './kind.ts'
-import { GitlabIssueSchema, GitlabMergeRequestSchema, GitlabNoteSchema, isHumanGitlabUser, type GitlabTargetKind } from './gitlab-trigger.ts'
+import {
+  GitlabDiscussionSchema,
+  GitlabIssueSchema,
+  GitlabMergeRequestSchema,
+  GitlabNoteSchema,
+  isHumanGitlabUser,
+  type GitlabTargetKind,
+} from './gitlab-trigger.ts'
 
 function targetOf(trigger: Trigger): { kind: GitlabTargetKind; iid: number } {
   const kind: GitlabTargetKind = trigger.meta.targetKind === 'issue' ? 'issue' : 'mr'
@@ -26,6 +34,87 @@ const noteToMessage = (note: ReturnType<typeof GitlabNoteSchema.parse>, baseUrl:
   }
 }
 
+/** Reads a non-hidden file or directory listing from the GitLab repository's default branch via the GitLab REST API v4. */
+export async function readGitlabRepositoryPath(commands: Commands, path: string, kind: 'file' | 'directory'): Promise<string> {
+  const parts = path.split('/').filter(part => part && part !== '.')
+  if (parts.some(part => part === '..' || part.startsWith('.') || part === 'node_modules')) {
+    throw new Error('Only non-hidden repository source paths are available')
+  }
+  const joined = parts.join('/')
+  if (kind === 'file') {
+    if (!joined) throw new Error('File path is required')
+    return commands.gitlabApi(`repository/files/${encodeURIComponent(joined)}/raw`)
+  }
+  const query = joined ? `repository/tree?path=${encodeURIComponent(joined)}&per_page=100` : 'repository/tree?per_page=100'
+  const entries = await commands.gitlabPages(z.looseObject({ name: z.string() }), query)
+  return entries.map(entry => entry.name).filter(name => !name.startsWith('.') && name !== 'node_modules').sort().join('\n')
+}
+
+/** Reads a GitLab Issue, Merge Request, or a page of its notes/discussions as model-facing messages. */
+export async function readGitlab(commands: Commands, resource: string): Promise<unknown> {
+  const match = /^gitlab\/(issues|merge_requests)\/([1-9]\d*)(?:\/(notes|discussions)(?:\/([1-9]\d*))?)?$/.exec(resource)
+  if (!match) {
+    throw new Error('Use gitlab/issues/<iid>, gitlab/merge_requests/<iid>, or append /notes/<page> or /discussions/<page>')
+  }
+  const [, kind, iidStr, section, pageStr = '1'] = match
+  const path = `${kind}/${iidStr}`
+  if (!section) {
+    if (kind === 'merge_requests') {
+      const mr = await commands.gitlabApi(GitlabMergeRequestSchema, path)
+      return {
+        id: `mr:${mr.iid}`,
+        iid: mr.iid,
+        from: mr.author.username,
+        at: mr.created_at,
+        title: mr.title,
+        text: `${mr.title}\n\n${mr.description ?? ''}`.trim(),
+        state: mr.state,
+        source_branch: mr.source_branch,
+        target_branch: mr.target_branch ?? '',
+        url: mr.web_url,
+        ...(!isHumanGitlabUser(mr.author) ? { bot: true as const } : {}),
+      }
+    }
+    const issue = await commands.gitlabApi(GitlabIssueSchema, path)
+    return {
+      id: `issue:${issue.iid}`,
+      iid: issue.iid,
+      from: issue.author.username,
+      at: issue.created_at,
+      title: issue.title,
+      text: `${issue.title}\n\n${issue.description ?? ''}`.trim(),
+      state: issue.state,
+      url: issue.web_url,
+      ...(!isHumanGitlabUser(issue.author) ? { bot: true as const } : {}),
+    }
+  }
+  const page = Math.max(1, Number(pageStr) || 1)
+  const perPage = 20
+  const baseUrl = commands.deployment.gitlab
+    ? `${commands.deployment.gitlab.origin.replace(/\/+$/, '')}/${commands.deployment.gitlab.project}/-/${kind}/${iidStr}`
+    : ''
+  if (section === 'discussions') {
+    const raw = await commands.gitlabApi(GitlabDiscussionSchema.array(), `${path}/discussions?per_page=${perPage}&page=${page}`)
+    const items = raw.map(disc => ({
+      discussion_id: disc.id,
+      messages: disc.notes.filter(n => !n.system && (n.body ?? '').trim() !== '').map(n => noteToMessage(n, baseUrl)),
+    })).filter(d => d.messages.length > 0)
+    return {
+      items,
+      ...(raw.length >= perPage ? { next_resource: `gitlab/${kind}/${iidStr}/discussions/${page + 1}` } : {}),
+    }
+  }
+  const rawNotes = await commands.gitlabApi(
+    GitlabNoteSchema.array(),
+    `${path}/notes?per_page=${perPage}&page=${page}&sort=asc&order_by=created_at`,
+  )
+  const items = rawNotes.filter(n => !n.system && (n.body ?? '').trim() !== '').map(n => noteToMessage(n, baseUrl))
+  return {
+    items,
+    ...(rawNotes.length >= perPage ? { next_resource: `gitlab/${kind}/${iidStr}/notes/${page + 1}` } : {}),
+  }
+}
+
 export const gitlabThreadContext: ThreadContext<Record<string, unknown>> = {
   messageId(trigger) {
     if (trigger.meta.noteId != null) return `note:${String(trigger.meta.noteId)}`
@@ -35,6 +124,17 @@ export const gitlabThreadContext: ThreadContext<Record<string, unknown>> = {
     const { kind, iid } = targetOf(trigger)
     if (!iid) return { messages: [], body: {} }
     const resource = kind === 'mr' ? `merge_requests/${iid}` : `issues/${iid}`
+
+    if (part === 'parent') {
+      const discussionId = typeof trigger.meta.discussionId === 'string' ? trigger.meta.discussionId.trim() : ''
+      if (discussionId) {
+        const disc = await commands.gitlabApi(GitlabDiscussionSchema, `${resource}/discussions/${encodeURIComponent(discussionId)}`)
+        const baseUrl = typeof trigger.url === 'string' ? trigger.url.split('#')[0]! : ''
+        const messages = disc.notes.filter(n => !n.system && (n.body ?? '').trim() !== '').map(n => noteToMessage(n, baseUrl))
+        return { messages, body: { kind, iid, discussionId, messages } }
+      }
+      part = 'root'
+    }
 
     if (part === 'root') {
       if (kind === 'mr') {

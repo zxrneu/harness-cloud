@@ -101,9 +101,9 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   const run = (program: string, extraEnv = ''): string => `${withoutShims}\n${extraEnv ? `${extraEnv}\n` : ''}exec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
   await shim('gh', github ? run(github.cli) : fail('gh is unavailable: this installation has no GitHub Source configured.'))
-  if (gitlab) {
-    await shim('glab', run(gitlab.cli, `export GITLAB_HOST=${shellQuote(gitlab.host)}`))
-  }
+  await shim('glab', gitlab
+    ? run(gitlab.cli, `export GITLAB_HOST=${shellQuote(gitlab.host)}`)
+    : fail('glab is unavailable: this installation has no GitLab Source configured.'))
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   const preferredCli = github ? `gh, which acts as ${github.login}` : gitlab ? `glab, which acts as ${gitlab.username}` : 'the configured agent CLI'
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
