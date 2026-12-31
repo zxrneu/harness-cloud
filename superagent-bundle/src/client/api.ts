@@ -33,15 +33,18 @@ let backgroundPollDepth = 0
 /** Calls one management endpoint; the `x-orchestrator-request` header marks the request as originating from this page. */
 async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown): Promise<T> {
   let response: Response
-  const json = body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
-  const interactive = (method === 'GET' || method === 'HEAD') && backgroundPollDepth === 0
-    ? { 'x-orchestrator-interactive': '1' }
-    : {}
+  const headers: Record<string, string> = { 'x-orchestrator-request': '1' }
+  if ((method === 'GET' || method === 'HEAD') && backgroundPollDepth === 0) {
+    headers['x-orchestrator-interactive'] = '1'
+  }
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json'
+  }
   try {
     const endpoint = typeof document !== 'undefined' && document.baseURI
       ? new URL(`orchestrator/api/${path}`, document.baseURI).toString()
       : `/orchestrator/api/${path}`
-    response = await fetch(endpoint, { method, ...json, headers: { 'x-orchestrator-request': '1', ...interactive, ...json.headers } })
+    response = await fetch(endpoint, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
   } catch {
     throw new ApiError(messages.offline, 0, { unreachable: true })
   }

@@ -1,8 +1,78 @@
 /** Resolves and seeds per-role default models on newly created sessions without mutating the global DSH default. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { ModelCatalog, ModelCatalogFailure, ModelCatalogModel, ModelProviderGroup } from '@deepseek-ai/dsh-api-session-controller/types'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
+
+/** Load the host model catalog, supporting both DSH 0.2 `sessionController.modelCatalog()` and DSH 0.4 `llm` + `agentDefaultModel`. */
+export async function loadModelCatalog(ctx: Context): Promise<ModelCatalog> {
+  const controller = ctx.sessionController as unknown as { modelCatalog?: () => Promise<ModelCatalog> } | undefined
+  if (typeof controller?.modelCatalog === 'function') {
+    return controller.modelCatalog()
+  }
+
+  const llm = ctx.llm as unknown as {
+    listProviders?: () => ReadonlyArray<{ id: string; name: string }>
+    listModels?: (provider: string) => Promise<ReadonlyArray<{
+      id: string
+      name: string
+      description?: string
+      reasoning?: ModelCatalogModel['reasoning']
+    }>>
+    resolveModelInfo?: (provider: string, model: string) => Promise<{ reasoning?: ModelCatalogModel['reasoning'] }>
+  } | undefined
+
+  const groups: ModelProviderGroup[] = []
+  const failures: ModelCatalogFailure[] = []
+  const providers = typeof llm?.listProviders === 'function' ? llm.listProviders() : []
+
+  for (const provider of providers) {
+    try {
+      const rawModels = typeof llm?.listModels === 'function' ? await llm.listModels(provider.id) : []
+      const models: ModelCatalogModel[] = await Promise.all(rawModels.map(async (entry) => {
+        let reasoning = entry.reasoning
+        if (!reasoning && typeof llm?.resolveModelInfo === 'function') {
+          try {
+            const info = await llm.resolveModelInfo(provider.id, entry.id)
+            if (info?.reasoning) reasoning = info.reasoning
+          } catch { /* Reasoning metadata is advisory for selector suggestions. */ }
+        }
+        return {
+          id: entry.id,
+          name: entry.name,
+          ...(entry.description ? { description: entry.description } : {}),
+          ...(reasoning ? { reasoning } : {}),
+        }
+      }))
+      groups.push({ id: provider.id, name: provider.name, models })
+    } catch (error) {
+      failures.push({
+        id: provider.id,
+        name: provider.name,
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  const defaultSvc = (typeof ctx.get === 'function' ? ctx.get('agentDefaultModel' as never) : undefined) as
+    | { currentSelection?: () => ModelSelection }
+    | undefined
+    ?? (ctx as unknown as { agentDefaultModel?: { currentSelection?: () => ModelSelection } }).agentDefaultModel
+  let defaultSelection: ModelSelection | undefined
+  try {
+    const sel = defaultSvc?.currentSelection?.()
+    if (sel?.provider && sel?.model) defaultSelection = sel
+  } catch { /* Default model may be unset on fresh profiles. */ }
+
+  const routableProviders = groups.filter(group => group.models.length > 0).map(group => group.id)
+  return {
+    ...(defaultSelection ? { default: defaultSelection } : {}),
+    routableProviders,
+    groups,
+    failures,
+  } as ModelCatalog
+}
 
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<ModelSelection> {

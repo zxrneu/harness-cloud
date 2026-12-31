@@ -155,10 +155,10 @@ it('marks initial, navigation, and manual reloads as interactive while keeping t
   const messages = { offline: 'offline', notRunning: 'not running', serverError: (status: number) => `server ${status}`,
     requestFailed: (status: number) => `request ${status}`, setup: () => 'setup', user: ({ code }: { code: string }) => code }
   const call = caller(() => messages)
-  let setFilter = (_v: string) => {}
+  let setFilter = (_v: 'open' | 'ended') => {}
   let reloadNow = async () => {}
   function Harness() {
-    const [filter, update] = useState('open')
+    const [filter, update] = useState<'open' | 'ended'>('open')
     setFilter = update
     const { reload } = usePoll(() => call('GET tickets', { query: { state: filter } }), [filter], 1000)
     reloadNow = reload
@@ -171,7 +171,7 @@ it('marks initial, navigation, and manual reloads as interactive while keeping t
   // 2. Periodic background timer -> passive
   await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
   // 3. Filter/route change -> interactive
-  await act(async () => { setFilter('closed') })
+  await act(async () => { setFilter('ended') })
   // 4. Manual reload -> interactive
   await act(async () => { await reloadNow() })
   // 5. Visibility change -> passive

@@ -4,7 +4,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { agentEvents, installModelSelection, type Agent, type ModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import { initializeRoleModel } from '../src/app/role-models.ts'
+import { initializeRoleModel, loadModelCatalog } from '../src/app/role-models.ts'
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())); vi.restoreAllMocks() })
 async function fixture() {
@@ -62,4 +62,46 @@ it('inherits the host when unset and fails unavailable routes before recording a
   resolve.mockRejectedValueOnce(new Error('unknown provider'))
   await expect(initializeRoleModel(ctx, agent, { provider: 'unknown', model: 'x' })).rejects.toThrow('unknown provider')
   expect(agent.session.snapshotEvents().some(event => event.type === 'model/selection')).toBe(false)
+})
+
+it('builds model catalog from llm + agentDefaultModel when sessionController.modelCatalog is absent (DSH 0.4)', async () => {
+  const ctx = new Context(); contexts.push(ctx)
+  ctx.reflect.provide('sessionController', {})
+  ctx.reflect.provide('agentDefaultModel', {
+    currentSelection: () => ({ provider: 'dipeak', model: 'deepseek-chat', reasoningEffort: ReasoningEffortId('high') }),
+  })
+  ctx.reflect.provide('llm', {
+    listProviders: () => [
+      { id: 'dipeak', name: 'DiPeak' },
+      { id: 'broken', name: 'Broken Provider' },
+    ],
+    listModels: async (provider: string) => {
+      if (provider === 'broken') throw new Error('upstream 500')
+      return [{ id: 'deepseek-chat', name: 'DeepSeek Chat', description: 'Fast model' }]
+    },
+    resolveModelInfo: async (_provider: string, id: string) => ({
+      id,
+      reasoning: { efforts: [{ id: ReasoningEffortId('low'), name: 'Low' }, { id: ReasoningEffortId('high'), name: 'High' }], defaultEffort: ReasoningEffortId('high') },
+    }),
+  })
+
+  const catalog = await loadModelCatalog(ctx)
+  expect(catalog).toEqual({
+    default: { provider: 'dipeak', model: 'deepseek-chat', reasoningEffort: 'high' },
+    routableProviders: ['dipeak'],
+    groups: [{
+      id: 'dipeak',
+      name: 'DiPeak',
+      models: [{
+        id: 'deepseek-chat',
+        name: 'DeepSeek Chat',
+        description: 'Fast model',
+        reasoning: {
+          efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+          defaultEffort: 'high',
+        },
+      }],
+    }],
+    failures: [{ id: 'broken', name: 'Broken Provider', message: 'upstream 500' }],
+  })
 })
