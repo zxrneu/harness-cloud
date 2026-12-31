@@ -18,8 +18,10 @@ export interface CloudGuestActivityBreakdown {
   readonly queuedAgents: number
   /** Background jobs currently running or stopping. */
   readonly activeJobs: number
-  /** Interactive browser or agent terminals currently in the running state. */
+  /** Interactive browser or agent terminals currently executing non-idle foreground/background work. */
   readonly runningTerminals: number
+  /** Running terminals currently sitting at an idle shell prompt (do not block scale-to-zero). */
+  readonly idleTerminals?: number
 }
 
 /** Complete readiness, activity, and schedule wake snapshot returned to dsh-cloud. */
@@ -34,8 +36,46 @@ export interface CloudGuestStatusSnapshot {
   readonly nextScheduledAt: string | null
 }
 
+type TerminalActivityState = 'idle' | 'busy' | 'unknown'
+
+async function inspectTerminalBusy(
+  terminalController: unknown,
+  agent: unknown,
+  hasAgentsService: boolean,
+  terminal: { readonly id?: string; readonly state: string },
+): Promise<boolean> {
+  if (terminal.state !== 'running') return false
+  const tc = terminalController as {
+    inspectActivity?: (agent: unknown, id: string) => Promise<TerminalActivityState> | TerminalActivityState
+  }
+  const hasInspect = typeof tc?.inspectActivity === 'function' && typeof terminal.id === 'string' && terminal.id !== ''
+  if (agent === undefined && hasAgentsService) {
+    // Orphaned session with no live agent: only block idle sleep if inspectActivity explicitly reports busy.
+    if (hasInspect) {
+      try {
+        const act = await tc.inspectActivity!(undefined, terminal.id!)
+        return act === 'busy'
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
+  if (hasInspect && agent !== undefined) {
+    try {
+      const act = await tc.inspectActivity!(agent, terminal.id!)
+      if (act === 'idle') return false
+      return true
+    } catch {
+      // Fail closed (treat as busy) if inspection throws transiently for a live agent.
+      return true
+    }
+  }
+  return true
+}
+
 /**
- * Inspect live agents, background jobs, running terminals, and the earliest armed schedule.
+ * Inspect live agents, background jobs, non-idle running terminals, and the earliest armed schedule.
  * Missing optional services (such as schedule or terminalController) contribute zero activity.
  * @param ctx - Host Cordis context inside the cloud guest instance.
  * @returns Snapshot consumed by the dsh-cloud idle reaper and schedule wake timer.
@@ -48,9 +88,11 @@ export async function inspectCloudGuestStatus(ctx: Context): Promise<CloudGuestS
   const schedule = ctx.get('schedule')
 
   const liveAgents = agents?.list() ?? []
+  const agentById = new Map<SessionId, (typeof liveAgents)[number]>()
   let runningAgents = 0
   let queuedAgents = 0
   for (const agent of liveAgents) {
+    agentById.set(agent.id, agent)
     if (agent.status === 'running') runningAgents += 1
     if (agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0) queuedAgents += 1
   }
@@ -69,15 +111,35 @@ export async function inspectCloudGuestStatus(ctx: Context): Promise<CloudGuestS
   }
 
   let runningTerminals = 0
+  let idleTerminals = 0
   if (terminalController !== undefined) {
     const sessionIds = new Set<SessionId>()
     for (const agent of liveAgents) sessionIds.add(agent.id)
     if (sessions !== undefined) {
       for (const session of sessions.list()) sessionIds.add(session.id)
     }
+    const hasAgentsService = agents !== undefined
+    const pendingChecks: Array<Promise<boolean>> = []
     for (const sessionId of sessionIds) {
+      const liveAgent = agentById.get(sessionId)
       for (const terminal of terminalController.list(sessionId)) {
-        if (terminal.state === 'running') runningTerminals += 1
+        if (terminal.state !== 'running') continue
+        pendingChecks.push(
+          inspectTerminalBusy(
+            terminalController,
+            liveAgent,
+            hasAgentsService,
+            terminal as { id?: string; state: string },
+          ),
+        )
+      }
+    }
+    const results = await Promise.all(pendingChecks)
+    for (const busy of results) {
+      if (busy) {
+        runningTerminals += 1
+      } else {
+        idleTerminals += 1
       }
     }
   }
@@ -105,6 +167,7 @@ export async function inspectCloudGuestStatus(ctx: Context): Promise<CloudGuestS
       queuedAgents,
       activeJobs,
       runningTerminals,
+      idleTerminals,
     },
     nextScheduledAt,
   }

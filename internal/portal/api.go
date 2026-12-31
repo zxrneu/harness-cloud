@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zxrneu/harness-cloud/internal/artifactstore"
 	"github.com/zxrneu/harness-cloud/internal/auth"
 	"github.com/zxrneu/harness-cloud/internal/httputil"
 	"github.com/zxrneu/harness-cloud/internal/orchestrator"
@@ -26,6 +27,7 @@ import (
 type Handler struct {
 	auth                    *auth.Authenticator
 	manager                 *orchestrator.Manager
+	artifacts               *artifactstore.Store
 	maxImportBytes          atomic.Int64
 	maxWorkspaceUploadBytes atomic.Int64
 	allowUserLogs           atomic.Bool
@@ -44,6 +46,11 @@ func NewHandler(a *auth.Authenticator, m *orchestrator.Manager, maxImportBytes i
 	h.maxWorkspaceUploadBytes.Store(defaultWorkspaceUploadLimitBytes)
 	h.allowUserLogs.Store(true)
 	return h
+}
+
+// SetArtifactStore attaches the sleep-safe out-of-sandbox ArtifactStore serving /cloud-api/v1/me/artifacts*.
+func (h *Handler) SetArtifactStore(as *artifactstore.Store) {
+	h.artifacts = as
 }
 
 // SetMaxImportBytes hot-updates the maximum allowed archive import size.
@@ -180,6 +187,26 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /cloud-api/v1/me/files/extract", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleExtractWorkspaceArchive))
 	mux.HandleFunc("POST /cloud-api/v1/me/files/rename", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleRenameWorkspaceFile))
 	mux.HandleFunc("POST /cloud-api/v1/me/files/delete", h.withUser(authOpts{renew: true, csrf: true, blockMustChangePassword: true}, h.handleDeleteWorkspaceFiles))
+
+	// Sleep-safe out-of-sandbox promoted artifact APIs (0 sandbox wake).
+	mux.HandleFunc("GET /cloud-api/v1/me/artifacts", h.withUser(authOpts{blockMustChangePassword: true}, h.handleListArtifacts))
+	mux.HandleFunc("GET /cloud-api/v1/me/artifacts/{artifactId}", h.withUser(authOpts{blockMustChangePassword: true}, h.handleDownloadArtifact))
+}
+
+func (h *Handler) handleListArtifacts(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	if h.artifacts == nil {
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"artifacts": []any{}})
+		return
+	}
+	h.artifacts.ServeList(w, r, principal.TenantID)
+}
+
+func (h *Handler) handleDownloadArtifact(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	if h.artifacts == nil {
+		httputil.WriteAPIError(w, http.StatusNotFound, httputil.ErrCodeNotFound, "artifact store not enabled")
+		return
+	}
+	h.artifacts.ServeDownload(w, r, principal.TenantID, r.PathValue("artifactId"))
 }
 
 type meStatusView struct {

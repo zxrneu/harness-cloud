@@ -72,7 +72,7 @@ ORDER BY is_default DESC, provider_id ASC
 	defer rows.Close()
 	var out []LLMProviderRecord
 	for rows.Next() {
-		rec, err := scanLLMProvider(rows)
+		rec, err := s.scanLLMProvider(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -87,7 +87,7 @@ func (s *Store) GetLLMProvider(ctx context.Context, providerID string) (LLMProvi
 SELECT provider_id, display_name, protocol, base_url, api_key, models_json, enabled, is_default, default_model_id, created_at, updated_at
 FROM llm_providers WHERE provider_id = ?
 `, providerID)
-	return scanLLMProvider(row)
+	return s.scanLLMProvider(row)
 }
 
 // UpsertLLMProvider creates or updates an admin-managed LLM provider.
@@ -106,10 +106,14 @@ func (s *Store) UpsertLLMProvider(ctx context.Context, rec LLMProviderRecord) (L
 	defer func() { _ = tx.Rollback() }()
 
 	var existingBaseURL string
-	var existingKey string
+	var existingStoredKey string
 	var existingCreated string
-	err = tx.QueryRowContext(ctx, `SELECT base_url, api_key, created_at FROM llm_providers WHERE provider_id = ?`, rec.ProviderID).Scan(&existingBaseURL, &existingKey, &existingCreated)
+	err = tx.QueryRowContext(ctx, `SELECT base_url, api_key, created_at FROM llm_providers WHERE provider_id = ?`, rec.ProviderID).Scan(&existingBaseURL, &existingStoredKey, &existingCreated)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return LLMProviderRecord{}, err
+	}
+	existingKey, err := s.decryptSecretAllowLegacy(llmProviderAAD(rec.ProviderID), existingStoredKey)
+	if err != nil {
 		return LLMProviderRecord{}, err
 	}
 	apiKey := rec.APIKey
@@ -130,11 +134,11 @@ func (s *Store) UpsertLLMProvider(ctx context.Context, rec LLMProviderRecord) (L
 		}
 	}
 
-	if err := execUpsertLLMProviderTx(ctx, tx, rec, apiKey, string(modelsBytes), createdAt, now); err != nil {
+	if err := s.execUpsertLLMProviderTx(ctx, tx, rec, apiKey, string(modelsBytes), createdAt, now); err != nil {
 		return LLMProviderRecord{}, fmt.Errorf("store: upsert llm provider: %w", err)
 	}
 
-	saved, err := scanLLMProvider(tx.QueryRowContext(ctx, `
+	saved, err := s.scanLLMProvider(tx.QueryRowContext(ctx, `
 SELECT provider_id, display_name, protocol, base_url, api_key, models_json, enabled, is_default, default_model_id, created_at, updated_at
 FROM llm_providers WHERE provider_id = ?
 `, rec.ProviderID))
@@ -177,7 +181,7 @@ func (s *Store) ImportLLMProviders(ctx context.Context, records []LLMProviderRec
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	existing, existingOrder, err := loadExistingProvidersTx(ctx, tx)
+	existing, existingOrder, err := s.loadExistingProvidersTx(ctx, tx)
 	if err != nil {
 		return ImportLLMProvidersResult{}, err
 	}
@@ -228,7 +232,7 @@ func (s *Store) ImportLLMProviders(ctx context.Context, records []LLMProviderRec
 			createdAt = prev.createdAt
 		}
 
-		if err := execUpsertLLMProviderTx(ctx, tx, rec, apiKey, item.modelsJSON, createdAt, now); err != nil {
+		if err := s.execUpsertLLMProviderTx(ctx, tx, rec, apiKey, item.modelsJSON, createdAt, now); err != nil {
 			return ImportLLMProvidersResult{}, fmt.Errorf("store: import llm provider %q: %w", rec.ProviderID, err)
 		}
 	}
@@ -260,7 +264,7 @@ func prepareImportProviderRows(records []LLMProviderRecord) ([]preparedProviderR
 	return prepared, incomingIDs, hasDefault, nil
 }
 
-func loadExistingProvidersTx(ctx context.Context, tx *sql.Tx) (map[string]existingProviderInfo, []string, error) {
+func (s *Store) loadExistingProvidersTx(ctx context.Context, tx *sql.Tx) (map[string]existingProviderInfo, []string, error) {
 	existing := make(map[string]existingProviderInfo)
 	var existingOrder []string
 	rows, err := tx.QueryContext(ctx, `SELECT provider_id, api_key, base_url, created_at FROM llm_providers ORDER BY provider_id ASC`)
@@ -270,11 +274,15 @@ func loadExistingProvidersTx(ctx context.Context, tx *sql.Tx) (map[string]existi
 	defer func() { _ = rows.Close() }()
 
 	for rows.Next() {
-		var id, key, baseURL, created string
-		if err := rows.Scan(&id, &key, &baseURL, &created); err != nil {
+		var id, storedKey, baseURL, created string
+		if err := rows.Scan(&id, &storedKey, &baseURL, &created); err != nil {
 			return nil, nil, err
 		}
-		existing[id] = existingProviderInfo{apiKey: key, baseURL: baseURL, createdAt: created}
+		plainKey, err := s.decryptSecretAllowLegacy(llmProviderAAD(id), storedKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		existing[id] = existingProviderInfo{apiKey: plainKey, baseURL: baseURL, createdAt: created}
 		existingOrder = append(existingOrder, id)
 	}
 	if err := rows.Err(); err != nil {
@@ -297,7 +305,15 @@ func validateMergeOrigins(prepared []preparedProviderRow, existing map[string]ex
 	return nil
 }
 
-func execUpsertLLMProviderTx(ctx context.Context, tx *sql.Tx, rec LLMProviderRecord, apiKey, modelsJSON, createdAt, updatedAt string) error {
+func (s *Store) execUpsertLLMProviderTx(ctx context.Context, tx *sql.Tx, rec LLMProviderRecord, plainAPIKey, modelsJSON, createdAt, updatedAt string) error {
+	storedKey := ""
+	if plainAPIKey != "" {
+		var err error
+		storedKey, err = s.encryptSecret(llmProviderAAD(rec.ProviderID), plainAPIKey)
+		if err != nil {
+			return err
+		}
+	}
 	_, err := tx.ExecContext(ctx, `
 INSERT INTO llm_providers (provider_id, display_name, protocol, base_url, api_key, models_json, enabled, is_default, default_model_id, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -311,20 +327,25 @@ ON CONFLICT(provider_id) DO UPDATE SET
 	is_default = excluded.is_default,
 	default_model_id = excluded.default_model_id,
 	updated_at = excluded.updated_at
-`, rec.ProviderID, rec.DisplayName, rec.Protocol, rec.BaseURL, apiKey, modelsJSON, boolToInt(rec.Enabled), boolToInt(rec.IsDefault), rec.DefaultModelID, createdAt, updatedAt)
+`, rec.ProviderID, rec.DisplayName, rec.Protocol, rec.BaseURL, storedKey, modelsJSON, boolToInt(rec.Enabled), boolToInt(rec.IsDefault), rec.DefaultModelID, createdAt, updatedAt)
 	return err
 }
 
-func scanLLMProvider(row scanner) (LLMProviderRecord, error) {
+func (s *Store) scanLLMProvider(row scanner) (LLMProviderRecord, error) {
 	var rec LLMProviderRecord
-	var modelsJSON, createdStr, updatedStr string
+	var storedKey, modelsJSON, createdStr, updatedStr string
 	var enabledInt, defaultInt int
 	if err := row.Scan(
-		&rec.ProviderID, &rec.DisplayName, &rec.Protocol, &rec.BaseURL, &rec.APIKey,
+		&rec.ProviderID, &rec.DisplayName, &rec.Protocol, &rec.BaseURL, &storedKey,
 		&modelsJSON, &enabledInt, &defaultInt, &rec.DefaultModelID, &createdStr, &updatedStr,
 	); err != nil {
 		return LLMProviderRecord{}, err
 	}
+	plainKey, err := s.decryptSecretAllowLegacy(llmProviderAAD(rec.ProviderID), storedKey)
+	if err != nil {
+		return LLMProviderRecord{}, err
+	}
+	rec.APIKey = plainKey
 	rec.Enabled = enabledInt != 0
 	rec.IsDefault = defaultInt != 0
 	_ = json.Unmarshal([]byte(modelsJSON), &rec.Models)

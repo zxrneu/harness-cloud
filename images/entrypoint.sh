@@ -37,6 +37,15 @@ else
   export DSH_CLOUD_BROWSER_BRIDGE_DISABLED=1
 fi
 
+SANDBOX_REMOTE_LINK="${PROFILE_SCOPE_DIR}/dsh-sandbox-remote"
+SANDBOX_REMOTE_SRC="${DSH_CLOUD_ROOT}/packages/sandbox-remote"
+if [[ -d "${SANDBOX_REMOTE_SRC}" ]]; then
+  if [[ ! -L "${SANDBOX_REMOTE_LINK}" && ! -e "${SANDBOX_REMOTE_LINK}" ]] || [[ -L "${SANDBOX_REMOTE_LINK}" && ! -e "${SANDBOX_REMOTE_LINK}" ]]; then
+    mkdir -p "${PROFILE_SCOPE_DIR}"
+    ln -sfn "${SANDBOX_REMOTE_SRC}" "${SANDBOX_REMOTE_LINK}"
+  fi
+fi
+
 BIND_HOST="${DSH_CLOUD_BIND_HOST:-$(hostname -i 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}')}"
 if [[ -z "${BIND_HOST}" || "${BIND_HOST}" == "0.0.0.0" || "${BIND_HOST}" == "::" || "${BIND_HOST}" == "127.0.0.1" ]]; then
   if command -v ip >/dev/null 2>&1; then
@@ -60,6 +69,10 @@ ARGS+=(
   --profile web
   --patch "${CLOUD_PATCH}"
 )
+
+if [[ -n "${DSH_SANDBOX_BROKER_URL:-}" && -n "${DSH_CLOUD_SLIM_PATCH:-}" && -f "${DSH_CLOUD_SLIM_PATCH}" ]]; then
+  ARGS+=(--patch "${DSH_CLOUD_SLIM_PATCH}")
+fi
 
 if [[ -n "${DSH_CLOUD_LLM_PATCH:-}" && -f "${DSH_CLOUD_LLM_PATCH}" ]]; then
   ARGS+=(--patch "${DSH_CLOUD_LLM_PATCH}")

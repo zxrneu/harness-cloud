@@ -30,7 +30,9 @@ build-admin-ui:
 	$(NPM) --prefix internal/admin/frontend run build
 
 test-js: build-admin-ui test-browser-bridge
+	$(NODE) --test guest-plugin/tests/activity-idle-pty.test.mjs
 	$(NODE) --test pi-guest-shim/tests/*.test.mjs
+	$(NODE) --test packages/sandbox-remote/tests/*.test.mjs
 	$(NODE) --test internal/webassets/tests/cloud-common.test.mjs
 	$(NODE) --test internal/admin/frontend/tests/*.test.mjs
 

@@ -85,6 +85,21 @@ type Config struct {
 	CubeSandboxDomain          string
 	CubeSandboxCACertPath      string
 	CubeSandboxTimeout         time.Duration
+	CubeSandboxFreezeMode      string        // "plan-a" (default, stop dsh then pause) or "plan-c" (hot-freeze dsh in RAM + fast resume)
+	CubeSandboxStalePauseAge   time.Duration // Plan C+ demotion threshold to thin snapshot (default 2h)
+	SandboxMode                string        // "off" (default legacy), "slim-host" (Solution 1), or "multitenant" (Solution 2)
+	SandboxBackend             string        // "local" (default), "podman", or "cubesandbox"
+	SandboxWarmPoolSize        int           // pre-warmed untainted sandboxes (default 2)
+	SandboxHotWindow           time.Duration // post-lease active hot window before Pause (default 75s)
+	SandboxDestroyTTL          time.Duration // Paused -> Destroyed retention window (default 2h)
+	SandboxMaxRunning          int           // global concurrent active sandboxes cap (default 32)
+	SandboxMaxPerTenant        int           // per-tenant active sandboxes cap (default 2)
+	SandboxImage               string        // OCI image for tool sandboxes (Solution 1/2)
+	SandboxCubeTemplateID      string        // CubeSandbox template ID for tool sandboxes
+	SandboxSkillsDir           string        // host dir mounted :ro at /opt/skills inside sandboxes
+	SandboxPluginStoreDir      string        // host dir mounted :ro at /opt/dsh-plugin-store inside sandboxes
+	MultiTenantHostURL         string        // Solution 2 resident multi-tenant DSH Host upstream URL
+	MultiTenantHMACSecret      string        // Solution 2 shared HMAC secret for gateway/broker/egress auth
 
 	// envParseErrors collects any malformed HARNESS_CLOUD_* / DSH_CLOUD_* environment variables
 	// seen during Default() so Validate() fails fast instead of silently falling back.
@@ -165,6 +180,21 @@ func Default() Config {
 		CubeSandboxDomain:          cloudEnvOr("CUBE_DOMAIN", "cube.app"),
 		CubeSandboxCACertPath:      strings.TrimSpace(cloudEnv("CUBE_CA_CERT")),
 		CubeSandboxTimeout:         cloudEnvDuration("CUBE_TIMEOUT", 30*time.Minute, recordErr),
+		CubeSandboxFreezeMode:      strings.ToLower(strings.TrimSpace(cloudEnvOr("CUBE_FREEZE_MODE", "plan-a"))),
+		CubeSandboxStalePauseAge:   cloudEnvDuration("CUBE_STALE_PAUSE_AGE", 2*time.Hour, recordErr),
+		SandboxMode:                strings.ToLower(strings.TrimSpace(cloudEnvOr("SANDBOX_MODE", "off"))),
+		SandboxBackend:             strings.ToLower(strings.TrimSpace(cloudEnvOr("SANDBOX_BACKEND", "local"))),
+		SandboxWarmPoolSize:        cloudEnvInt("SANDBOX_WARM_POOL_SIZE", 2, recordErr),
+		SandboxHotWindow:           cloudEnvDuration("SANDBOX_HOT_WINDOW", 75*time.Second, recordErr),
+		SandboxDestroyTTL:          cloudEnvDuration("SANDBOX_DESTROY_TTL", 2*time.Hour, recordErr),
+		SandboxMaxRunning:          cloudEnvInt("SANDBOX_MAX_RUNNING", 32, recordErr),
+		SandboxMaxPerTenant:        cloudEnvInt("SANDBOX_MAX_PER_TENANT", 2, recordErr),
+		SandboxImage:               cloudEnvOr("SANDBOX_IMAGE", "localhost/harness-cloud-sandbox:latest"),
+		SandboxCubeTemplateID:      strings.TrimSpace(cloudEnv("SANDBOX_CUBE_TEMPLATE_ID")),
+		SandboxSkillsDir:           strings.TrimSpace(cloudEnv("SANDBOX_SKILLS_DIR")),
+		SandboxPluginStoreDir:      strings.TrimSpace(cloudEnv("SANDBOX_PLUGIN_STORE_DIR")),
+		MultiTenantHostURL:         strings.TrimSpace(cloudEnv("MULTITENANT_HOST_URL")),
+		MultiTenantHMACSecret:      strings.TrimSpace(cloudEnv("MULTITENANT_HMAC_SECRET")),
 		envParseErrors:             parseErrs,
 	}
 }

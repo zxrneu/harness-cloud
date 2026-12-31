@@ -235,10 +235,65 @@ func (e *EnvdClient) ReadFile(ctx context.Context, sandboxID, domain, token, use
 	return err
 }
 
+// DialPort establishes a TCP (or TLS when CubeProxy uses https) connection to CubeProxy
+// and returns the upstream Host header ("<port>-<sandboxID>.<domain>") required to route traffic to port inside the MicroVM.
+func (e *EnvdClient) DialPort(ctx context.Context, sandboxID, domain string, port int) (net.Conn, string, error) {
+	d := strings.TrimSpace(domain)
+	if d == "" {
+		d = e.domain
+	}
+	upstreamHost := fmt.Sprintf("%d-%s.%s", port, sandboxID, d)
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	rawConn, err := dialer.DialContext(ctx, "tcp", e.proxyHost)
+	if err != nil {
+		return nil, "", err
+	}
+	if e.proxyScheme == "https" {
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			ServerName: stripPort(upstreamHost),
+			RootCAs:    e.rootCAs,
+			MinVersion: tls.VersionTLS12,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = rawConn.Close()
+			return nil, "", err
+		}
+		return tlsConn, upstreamHost, nil
+	}
+	return rawConn, upstreamHost, nil
+}
+
 // RunCommand executes a command synchronously via envd Connect-RPC /process.Process/Start.
 func (e *EnvdClient) RunCommand(ctx context.Context, sandboxID, domain, token string, cmdReq CommandRequest) (CommandResult, error) {
+	var res CommandResult
+	var stdoutBuf, stderrBuf bytes.Buffer
+	exitCode, err := e.StartProcessStream(
+		ctx,
+		sandboxID,
+		domain,
+		token,
+		cmdReq,
+		func(pid int) { res.PID = pid },
+		&stdoutBuf,
+		&stderrBuf,
+	)
+	res.ExitCode = exitCode
+	res.Stdout = stdoutBuf.String()
+	res.Stderr = stderrBuf.String()
+	return res, err
+}
+
+// StartProcessStream executes a command via envd Connect-RPC /process.Process/Start, invoking onStart as soon
+// as the remote PID is reported and streaming decoded stdout/stderr chunks directly into stdoutW/stderrW.
+func (e *EnvdClient) StartProcessStream(
+	ctx context.Context,
+	sandboxID, domain, token string,
+	cmdReq CommandRequest,
+	onStart func(pid int),
+	stdoutW, stderrW io.Writer,
+) (int, error) {
 	if cmdReq.Cmd == "" {
-		return CommandResult{}, errors.New("cubesandbox: command cmd is required")
+		return 0, errors.New("cubesandbox: command cmd is required")
 	}
 	user := strings.TrimSpace(cmdReq.User)
 	if user == "" {
@@ -259,7 +314,7 @@ func (e *EnvdClient) RunCommand(ctx context.Context, sandboxID, domain, token st
 		"process": procObj,
 	})
 	if err != nil {
-		return CommandResult{}, err
+		return 0, err
 	}
 
 	// Connect streaming envelope: 1-byte flags (0x00 = data frame) + 4-byte big-endian length + JSON payload.
@@ -274,7 +329,7 @@ func (e *EnvdClient) RunCommand(ctx context.Context, sandboxID, domain, token st
 	host := e.envdHost(sandboxID, domain)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.proxyURL+"/process.Process/Start", &frame)
 	if err != nil {
-		return CommandResult{}, err
+		return 0, err
 	}
 	req.Host = host
 	req.Header.Set("Content-Type", "application/connect+json")
@@ -286,16 +341,16 @@ func (e *EnvdClient) RunCommand(ctx context.Context, sandboxID, domain, token st
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return CommandResult{}, fmt.Errorf("cubesandbox: envd process start: %w", err)
+		return 0, fmt.Errorf("cubesandbox: envd process start: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return CommandResult{}, fmt.Errorf("cubesandbox: envd process start returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return 0, fmt.Errorf("cubesandbox: envd process start returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
-	return decodeConnectProcessStream(resp.Body)
+	return decodeConnectProcessStreamTo(resp.Body, onStart, stdoutW, stderrW)
 }
 
 type connectStartEvent struct {
@@ -326,7 +381,21 @@ type connectEndStream struct {
 func decodeConnectProcessStream(r io.Reader) (CommandResult, error) {
 	var res CommandResult
 	var stdoutBuf, stderrBuf bytes.Buffer
+	exitCode, err := decodeConnectProcessStreamTo(
+		r,
+		func(pid int) { res.PID = pid },
+		&stdoutBuf,
+		&stderrBuf,
+	)
+	res.ExitCode = exitCode
+	res.Stdout = stdoutBuf.String()
+	res.Stderr = stderrBuf.String()
+	return res, err
+}
+
+func decodeConnectProcessStreamTo(r io.Reader, onStart func(pid int), stdoutW, stderrW io.Writer) (int, error) {
 	var header [5]byte
+	exitCode := 0
 	sawEnd := false
 	sawTrailer := false
 
@@ -337,16 +406,16 @@ func decodeConnectProcessStream(r io.Reader) (CommandResult, error) {
 			break
 		}
 		if err != nil {
-			return res, fmt.Errorf("cubesandbox: decode envd frame header: %w", err)
+			return exitCode, fmt.Errorf("cubesandbox: decode envd frame header: %w", err)
 		}
 		flags := header[0]
 		frameLen := binary.BigEndian.Uint32(header[1:5])
 		if frameLen > maxFrameBytes {
-			return res, fmt.Errorf("cubesandbox: envd frame exceeds limit (%d bytes)", frameLen)
+			return exitCode, fmt.Errorf("cubesandbox: envd frame exceeds limit (%d bytes)", frameLen)
 		}
 		msg := make([]byte, frameLen)
 		if _, err := io.ReadFull(r, msg); err != nil {
-			return res, fmt.Errorf("cubesandbox: decode envd frame body: %w", err)
+			return exitCode, fmt.Errorf("cubesandbox: decode envd frame body: %w", err)
 		}
 
 		// flags & 0x02 marks the Connect EndStreamResponse trailer.
@@ -355,9 +424,7 @@ func decodeConnectProcessStream(r io.Reader) (CommandResult, error) {
 			var end connectEndStream
 			if len(bytes.TrimSpace(msg)) > 0 {
 				if err := json.Unmarshal(msg, &end); err == nil && end.Error != nil {
-					res.Stdout = stdoutBuf.String()
-					res.Stderr = stderrBuf.String()
-					return res, fmt.Errorf("cubesandbox: envd rpc error (%s): %s", end.Error.Code, end.Error.Message)
+					return exitCode, fmt.Errorf("cubesandbox: envd rpc error (%s): %s", end.Error.Code, end.Error.Message)
 				}
 			}
 			break
@@ -367,38 +434,36 @@ func decodeConnectProcessStream(r io.Reader) (CommandResult, error) {
 		if err := json.Unmarshal(msg, &ev); err != nil {
 			continue
 		}
-		if ev.Event.Start != nil {
-			res.PID = ev.Event.Start.PID
+		if ev.Event.Start != nil && onStart != nil {
+			onStart(ev.Event.Start.PID)
 		}
 		if ev.Event.Data != nil {
-			if ev.Event.Data.Stdout != "" {
+			if ev.Event.Data.Stdout != "" && stdoutW != nil {
 				if decoded, decErr := base64.StdEncoding.DecodeString(ev.Event.Data.Stdout); decErr == nil {
-					stdoutBuf.Write(decoded)
+					_, _ = stdoutW.Write(decoded)
 				}
 			}
-			if ev.Event.Data.Stderr != "" {
+			if ev.Event.Data.Stderr != "" && stderrW != nil {
 				if decoded, decErr := base64.StdEncoding.DecodeString(ev.Event.Data.Stderr); decErr == nil {
-					stderrBuf.Write(decoded)
+					_, _ = stderrW.Write(decoded)
 				}
 			}
 		}
 		if ev.Event.End != nil {
 			sawEnd = true
-			res.ExitCode = ev.Event.End.ExitCode
-			if ev.Event.End.Error != "" && res.ExitCode == 0 {
-				res.ExitCode = 1
+			exitCode = ev.Event.End.ExitCode
+			if ev.Event.End.Error != "" && exitCode == 0 {
+				exitCode = 1
 			}
-			if ev.Event.End.Error != "" {
-				stderrBuf.WriteString(ev.Event.End.Error)
+			if ev.Event.End.Error != "" && stderrW != nil {
+				_, _ = io.WriteString(stderrW, ev.Event.End.Error)
 			}
 		}
 	}
-	res.Stdout = stdoutBuf.String()
-	res.Stderr = stderrBuf.String()
 	if !sawEnd && !sawTrailer {
-		return res, errors.New("cubesandbox: envd process stream ended unexpectedly without completion frame")
+		return exitCode, errors.New("cubesandbox: envd process stream ended unexpectedly without completion frame")
 	}
-	return res, nil
+	return exitCode, nil
 }
 
 func applyEnvdAuth(h http.Header, username, token string) {

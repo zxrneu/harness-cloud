@@ -41,28 +41,37 @@ type TokenRecord struct {
 	TenantID  string
 	AgentType string
 	Token     string
+	Frozen    bool
 	IssuedAt  time.Time
 	ExpiresAt time.Time
 }
 
-// Proxy authenticates per-instance virtual tokens, enforces tenant quotas, routes both legacy
-// single-upstream calls and admin-managed multi-provider `/internal/llm/p/<providerId>/*` calls,
-// injects the matching real upstream API key on the host, and streams SSE without buffering.
+// Proxy authenticates per-instance virtual tokens, short-lived lease-bound dsh_st_* sandbox tokens,
+// and resident multi-tenant HMAC headers; enforces tenant quotas; routes legacy single-upstream calls,
+// admin-managed `/internal/llm/p/<providerId>/*`, BYOK `/internal/llm/byok/<name>/*`, and credential-injecting
+// `/internal/egress/{git,connector}/<name>/*` calls without ever exposing real secrets to sandboxes.
 type Proxy struct {
-	upstreamURL   *url.URL
-	masterAPIKey  string
-	store         *store.Store
-	reverseProxy  *httputil.ReverseProxy
-	transport     *http.Transport
-	allowAllPaths atomic.Bool
+	upstreamURL        *url.URL
+	masterAPIKey       string
+	store              *store.Store
+	reverseProxy       *httputil.ReverseProxy
+	transport          *http.Transport
+	egressTransport    *http.Transport
+	allowAllPaths      atomic.Bool
+	allowPrivateEgress atomic.Bool
 
 	inflightMu sync.Mutex
 	inFlight   map[string]int
 
-	mu         sync.RWMutex
-	byToken    map[[32]byte]TokenRecord
-	byInstance map[string][32]byte // "<tenantID>:<agentType>" -> sha256(active virtual token)
-	providers  map[string]store.LLMProviderRecord
+	hmacNonceMu sync.Mutex
+	hmacNonces  map[string]time.Time
+
+	mu            sync.RWMutex
+	byToken       map[[32]byte]TokenRecord
+	byInstance    map[string][32]byte // "<tenantID>:<agentType>" -> sha256(active virtual token)
+	providers     map[string]store.LLMProviderRecord
+	sandboxTokens *sandboxTokenRegistry
+	hmacSecret    []byte
 }
 
 func newUpstreamTransport() *http.Transport {
@@ -90,17 +99,27 @@ func New(upstreamBaseURL, masterAPIKey string, st *store.Store) (*Proxy, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &Proxy{
-		upstreamURL:  parsed,
-		masterAPIKey: masterAPIKey,
-		store:        st,
-		reverseProxy: rp,
-		transport:    tr,
-		inFlight:     make(map[string]int),
-		byToken:      make(map[[32]byte]TokenRecord),
-		byInstance:   make(map[string][32]byte),
-		providers:    make(map[string]store.LLMProviderRecord),
-	}, nil
+	p := &Proxy{
+		upstreamURL:   parsed,
+		masterAPIKey:  masterAPIKey,
+		store:         st,
+		reverseProxy:  rp,
+		transport:     tr,
+		inFlight:      make(map[string]int),
+		hmacNonces:    make(map[string]time.Time),
+		byToken:       make(map[[32]byte]TokenRecord),
+		byInstance:    make(map[string][32]byte),
+		providers:     make(map[string]store.LLMProviderRecord),
+		sandboxTokens: newSandboxTokenRegistry(),
+	}
+	p.egressTransport = newSSRFGuardedTransport(&p.allowPrivateEgress)
+	return p, nil
+}
+
+// SetAllowPrivateEgress toggles whether tenant BYOK and Egress Connector routes may dial loopback/private IPs.
+// Defaults to false (SSRF protection enabled); set true only in unit tests or explicitly trusted private deployments.
+func (p *Proxy) SetAllowPrivateEgress(allow bool) {
+	p.allowPrivateEgress.Store(allow)
 }
 
 // SetAllowAllPaths toggles whether arbitrary upstream subpaths/methods are forwarded (false = strict inference allowlist).
@@ -292,12 +311,27 @@ func (p *Proxy) acquireInFlightSlot(tenantID string, hasQuota bool, remaining in
 	}, true
 }
 
-// ServeHTTP verifies the container's virtual token, checks tenant quota, enforces endpoint allowlist, and forwards upstream.
+// ServeHTTP verifies virtual/sandbox/HMAC credentials, checks tenant quota, enforces endpoint allowlists, and forwards upstream.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	candidate := extractCandidateToken(r)
-	rec, ok := p.verifyToken(candidate)
+	// Reject any path traversal segments (raw or decoded) before dispatching.
+	if hasPathTraversal(r.URL.Path) || (r.URL.RawPath != "" && hasPathTraversal(r.URL.RawPath)) {
+		writeJSONError(w, http.StatusBadRequest, "illegal path traversal in proxy request")
+		return
+	}
+
+	// Route /internal/egress/* to credential-injecting Git/Connector egress proxy.
+	if strings.HasPrefix(r.URL.Path, "/internal/egress/") {
+		p.serveEgressConnector(w, r)
+		return
+	}
+
+	rec, scopes, ok := p.authenticateLLMCaller(r)
 	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "invalid or revoked harness-cloud virtual LLM token")
+		writeJSONError(w, http.StatusUnauthorized, "invalid, frozen, or revoked harness-cloud proxy credential")
+		return
+	}
+	if len(scopes) > 0 && !scopeAllows(scopes, "llm") {
+		writeJSONError(w, http.StatusForbidden, "sandbox token lacks required llm scope")
 		return
 	}
 
@@ -331,15 +365,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseSlot()
 
-	// Reject any path traversal segments (raw or decoded) so tenants cannot escape scoped upstream base paths.
-	if hasPathTraversal(r.URL.Path) || (r.URL.RawPath != "" && hasPathTraversal(r.URL.RawPath)) {
-		writeJSONError(w, http.StatusBadRequest, "illegal path traversal in LLM proxy request")
-		return
-	}
-
 	// Bound inbound request payload size to prevent memory/bandwidth exhaustion.
 	if r.Body != nil {
 		r.Body = http.MaxBytesReader(w, r.Body, maxLLMRequestBodyBytes)
+	}
+
+	// Host-managed per-tenant BYOK provider route: /internal/llm/byok/<secretName>/<rest...>
+	const byokPrefix = "/internal/llm/byok/"
+	if strings.HasPrefix(r.URL.Path, byokPrefix) {
+		p.serveTenantBYOKProvider(w, r, rec.TenantID, strings.TrimPrefix(r.URL.Path, byokPrefix))
+		return
 	}
 
 	// Dynamic admin-managed provider route: /internal/llm/p/<providerId>/<rest...>
@@ -901,7 +936,7 @@ func (p *Proxy) verifyToken(candidate string) (TokenRecord, bool) {
 	p.mu.RLock()
 	rec, ok := p.byToken[candHash]
 	p.mu.RUnlock()
-	if !ok {
+	if !ok || rec.Frozen {
 		return TokenRecord{}, false
 	}
 	if len(rec.Token) != len(candidate) || subtle.ConstantTimeCompare([]byte(rec.Token), []byte(candidate)) != 1 {
