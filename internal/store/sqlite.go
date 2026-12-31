@@ -59,10 +59,11 @@ type scanner interface {
 // Store wraps SQLite persistence for the harness-cloud control plane.
 // db is a serialized single-connection writer handle; readDB is a concurrent query-only WAL reader pool.
 type Store struct {
-	db       *sql.DB
-	readDB   *sql.DB
-	encKeyMu sync.RWMutex
-	encKey   [32]byte
+	db           *sql.DB
+	readDB       *sql.DB
+	encKeyMu     sync.RWMutex
+	encKey       [32]byte
+	legacyEncKey *[32]byte
 }
 
 func buildSQLiteDSN(dbPath string, readOnly bool) string {
@@ -96,7 +97,7 @@ func Open(dbPath string) (*Store, error) {
 		_ = f.Close()
 	}
 
-	masterKey, err := loadOrCreateMasterKey(dbPath, dir)
+	masterKey, legacyKey, err := loadOrCreateMasterKey(dbPath, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +129,7 @@ func Open(dbPath string) (*Store, error) {
 	_ = os.Chmod(dbPath, 0o600)
 	_ = os.Chmod(dbPath+"-wal", 0o600)
 	_ = os.Chmod(dbPath+"-shm", 0o600)
-	return &Store{db: writeDB, readDB: readDB, encKey: masterKey}, nil
+	return &Store{db: writeDB, readDB: readDB, encKey: masterKey, legacyEncKey: legacyKey}, nil
 }
 
 // Close checkpoints WAL and releases both reader and writer SQLite database handles.

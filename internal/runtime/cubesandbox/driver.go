@@ -207,7 +207,7 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 	// Ensure any stale dsh process from an unclean prior shutdown is stopped before rotating secrets.
 	_ = d.stopGuestDSH(ctx, st, 2*time.Second)
 
-	hasLLMPatch, err := d.prepareAndInjectSecrets(ctx, st, spec)
+	hasLLMPatch, patchHash, err := d.prepareAndInjectSecrets(ctx, st, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -217,10 +217,10 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 	envs := buildGuestEnvs(spec, domain, upstreamHost, hasLLMPatch)
 
 	// Launch standard dsh-cloud-entrypoint detached in its own session/process group (PGID == PID)
-	// as unprivileged user harness (uid 1000), returning the child PID (and /proc/<pid>/stat start time)
-	// on stdout so root records it inside root-owned /run/dsh-cloud-ctrl/dsh.pid.
+	// as unprivileged user harness (uid 1000), returning the child PID (and /proc/<pid>/stat start time
+	// parsed after the closing ')' of comm so spaces in process names cannot shift field offsets).
 	launchCmd := fmt.Sprintf(
-		": > %s && if command -v setsid >/dev/null 2>&1; then setsid %s </dev/null >>%s 2>&1 & else nohup %s </dev/null >>%s 2>&1 & fi; pid=$!; st=$(awk '{print $22}' \"/proc/$pid/stat\" 2>/dev/null || true); printf '%%s %%s\\n' \"$pid\" \"$st\"",
+		": > %s && if command -v setsid >/dev/null 2>&1; then setsid %s </dev/null >>%s 2>&1 & else nohup %s </dev/null >>%s 2>&1 & fi; pid=$!; stat_line=$(cat \"/proc/$pid/stat\" 2>/dev/null || true); after=${stat_line##*) }; st=$(printf '%%s\\n' \"$after\" | awk '{print $20}'); printf '%%s %%s\\n' \"$pid\" \"$st\"",
 		guestLogPath, guestEntrypoint, guestLogPath, guestEntrypoint, guestLogPath,
 	)
 	res, runErr := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
@@ -245,10 +245,6 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 		}
 	}
 
-	patchHash, patchHashErr := hashFileContents(spec.LLMPatchFile)
-	if patchHashErr != nil {
-		patchHash = ""
-	}
 	st.FrozenDSH = false
 	st.PausedAt = time.Time{}
 	st.CachedLLMPatchHash = patchHash
@@ -260,7 +256,7 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 	return d.buildGuestHandle(st.SandboxID, upstreamHost), nil
 }
 
-func (d *Driver) prepareAndInjectSecrets(ctx context.Context, st TenantState, spec runtime.StartSpec) (bool, error) {
+func (d *Driver) prepareAndInjectSecrets(ctx context.Context, st TenantState, spec runtime.StartSpec) (bool, string, error) {
 	// Recreate runtime secret and root-owned control directories cleanly; use `chown -h` so
 	// symlinks planted inside persistent tenant volumes cannot be followed to root-owned files.
 	prepCmd := fmt.Sprintf(`set -eu
@@ -276,24 +272,26 @@ chmod 0700 /run/dsh-cloud /run/dsh-cloud-llm
 		Args: []string{"-c", prepCmd},
 		User: "root",
 	}); runErr != nil || res.ExitCode != 0 {
-		return false, fmt.Errorf("cubesandbox: prepare runtime dirs failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
+		return false, "", fmt.Errorf("cubesandbox: prepare runtime dirs failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
 	}
 
 	// Inject ephemeral gateway secret via envd Files API (never exposed in CubeAPI metadata or envVars).
 	if err := d.envd.WriteFile(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, guestUser, guestSecretPath, []byte(spec.GatewaySecret+"\n")); err != nil {
-		return false, fmt.Errorf("cubesandbox: inject gateway secret: %w", err)
+		return false, "", fmt.Errorf("cubesandbox: inject gateway secret: %w", err)
 	}
 
 	hasLLMPatch := false
-	if spec.LLMPatchFile != "" {
-		patchBytes, readErr := os.ReadFile(spec.LLMPatchFile)
+	patchHash := ""
+	if strings.TrimSpace(spec.LLMPatchFile) != "" {
+		patchBytes, readErr := os.ReadFile(strings.TrimSpace(spec.LLMPatchFile))
 		if readErr != nil {
-			return false, fmt.Errorf("cubesandbox: read llm patch file: %w", readErr)
+			return false, "", fmt.Errorf("cubesandbox: read llm patch file: %w", readErr)
 		}
 		if err := d.envd.WriteFile(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, guestUser, guestLLMPatch, patchBytes); err != nil {
-			return false, fmt.Errorf("cubesandbox: inject llm patch: %w", err)
+			return false, "", fmt.Errorf("cubesandbox: inject llm patch: %w", err)
 		}
 		hasLLMPatch = true
+		patchHash = hashBytes(patchBytes)
 	}
 
 	// Tighten file permissions on injected secrets without following symlinks.
@@ -306,10 +304,10 @@ chmod 0700 /run/dsh-cloud /run/dsh-cloud-llm
 		Args: []string{"-c", chmodCmd},
 		User: "root",
 	}); runErr != nil || res.ExitCode != 0 {
-		return false, fmt.Errorf("cubesandbox: secure runtime secret perms failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
+		return false, "", fmt.Errorf("cubesandbox: secure runtime secret perms failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
 	}
 
-	return hasLLMPatch, nil
+	return hasLLMPatch, patchHash, nil
 }
 
 func buildGuestEnvs(spec runtime.StartSpec, domain, upstreamHost string, hasLLMPatch bool) map[string]string {

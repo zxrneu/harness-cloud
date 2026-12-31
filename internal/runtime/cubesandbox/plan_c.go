@@ -50,6 +50,11 @@ func (d *Driver) lockTenant(tenantID string) func() {
 	return tmu.Unlock
 }
 
+func hashBytes(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 func hashFileContents(path string) (string, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
@@ -59,8 +64,7 @@ func hashFileContents(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:]), nil
+	return hashBytes(raw), nil
 }
 
 func isAllDigits(s string) bool {
@@ -105,7 +109,7 @@ func buildPlanCLivenessCheckCmd(expectedStartTime string) string {
 	startCheck := ""
 	if isAllDigits(expectedStartTime) {
 		startCheck = fmt.Sprintf(`
-  st=$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null || true)
+  st=$(printf '%%s\n' "$after" | awk '{print $20}')
   [ "$st" = "%s" ] || exit 1`, expectedStartTime)
 	}
 	return fmt.Sprintf(`set -u
@@ -117,10 +121,10 @@ if [ -f %s ] && [ ! -L %s ]; then
   stat_line=$(cat "/proc/$pid/stat" 2>/dev/null || true)
   [ -n "$stat_line" ] || exit 1
   after=${stat_line##*) }
-  proc_state=${after%% *}
+  proc_state=${after%%%% *}
   [ "$proc_state" != "Z" ] || exit 1
-  uid_line=$(grep -m1 '^Uid:' "/proc/$pid/status" 2>/dev/null || true)
-  case "$uid_line" in *1000*) ;; *) exit 1 ;; esac
+  proc_uid=$(awk '$1=="Uid:" {print $2; exit}' "/proc/$pid/status" 2>/dev/null || true)
+  [ "$proc_uid" = "1000" ] || exit 1
   cmd_line=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
   case "$cmd_line" in *dsh*|*node*) ;; *) exit 1 ;; esac%s
   echo ALIVE

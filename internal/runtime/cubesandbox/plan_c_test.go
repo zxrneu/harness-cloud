@@ -408,7 +408,11 @@ func TestPlanCDemoteFailureKeepsFrozenDSHAndFallbackOnEnvOrPatchError(t *testing
 	checked := lastCheckScript
 	mu.Unlock()
 	if !strings.Contains(checked, "987654") {
-		t.Fatalf("expected liveness check script to validate recorded PID start time 987654, got %q", checked)
+		t.Fatalf("expected liveness check request to validate recorded PID start time 987654, got %q", checked)
+	}
+	script := buildPlanCLivenessCheckCmd("987654")
+	if !strings.Contains(script, "proc_state=${after%% *}") || !strings.Contains(script, `awk '{print $20}'`) || !strings.Contains(script, `[ "$proc_uid" = "1000" ]`) {
+		t.Fatalf("unexpected Plan C+ liveness script:\n%s", script)
 	}
 
 	// 4. Pause again, then change boot environment (PublicBaseURL) -> must fall back to Plan A relaunch!

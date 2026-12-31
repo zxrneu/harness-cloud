@@ -481,3 +481,60 @@ func TestArtifactsAndDeleteTenantTransactionalCascade(t *testing.T) {
 		t.Fatalf("expected bob sandbox intact, got %v", err)
 	}
 }
+
+func TestLegacySHA256MasterKeyDecryptionCompatibility(t *testing.T) {
+	t.Setenv("HARNESS_CLOUD_MASTER_KEY", "existing-prod-master-passphrase")
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy_kdf.sqlite")
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.EnsureTenant(ctx, TenantRecord{TenantID: "alice", NodeID: "n1", Driver: "local"}); err != nil {
+		t.Fatalf("EnsureTenant: %v", err)
+	}
+
+	// Simulate an existing enc:v1: ciphertext previously written with legacy single-round SHA-256 derivation.
+	legacyKey := deriveLegacyStoreKey("existing-prod-master-passphrase")
+	aad := tenantSecretAAD("alice", TenantSecretKindEgress, "github")
+	legacyCiphertext, err := encryptSecretWithKey(legacyKey, aad, "ghp_legacy_secret_value")
+	if err != nil {
+		t.Fatalf("encryptSecretWithKey: %v", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.db.ExecContext(ctx, `
+		INSERT INTO tenant_secrets (tenant_id, kind, name, protocol, base_url, secret_ciphertext, metadata_json, enabled, created_at, updated_at)
+		VALUES ('alice', 'egress', 'github', 'bearer', 'https://api.github.com', ?, '{}', 1, ?, ?)
+	`, legacyCiphertext, now, now); err != nil {
+		t.Fatalf("seed legacy secret row: %v", err)
+	}
+
+	// Upgraded PBKDF2 store must seamlessly decrypt the legacy row via fallback.
+	got, err := st.GetTenantSecret(ctx, "alice", TenantSecretKindEgress, "github")
+	if err != nil {
+		t.Fatalf("GetTenantSecret legacy fallback: %v", err)
+	}
+	if got.SecretValue != "ghp_legacy_secret_value" {
+		t.Fatalf("expected legacy secret value decrypted, got %q", got.SecretValue)
+	}
+
+	// Re-saving must migrate the row to PBKDF2 ciphertext (no longer decryptable by legacyKey alone).
+	if _, err := st.UpsertTenantSecret(ctx, got); err != nil {
+		t.Fatalf("re-save UpsertTenantSecret: %v", err)
+	}
+	var migratedCiphertext string
+	if err := st.db.QueryRowContext(ctx, `SELECT secret_ciphertext FROM tenant_secrets WHERE tenant_id='alice' AND name='github'`).Scan(&migratedCiphertext); err != nil {
+		t.Fatalf("query migrated ciphertext: %v", err)
+	}
+	if _, err := decryptSecretStrictWithKey(legacyKey, aad, migratedCiphertext); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("expected re-saved secret to use PBKDF2 key (not legacy SHA-256), got err=%v", err)
+	}
+
+	// Wrong master key must still fail strictly.
+	st.SetEncryptionKey("wrong-passphrase")
+	if _, err := st.GetTenantSecret(ctx, "alice", TenantSecretKindEgress, "github"); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("expected ErrInvalidCiphertext with wrong key, got %v", err)
+	}
+}

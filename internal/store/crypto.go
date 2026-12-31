@@ -28,12 +28,16 @@ const (
 // ErrInvalidCiphertext indicates a stored secret ciphertext failed prefix validation or AES-GCM authentication.
 var ErrInvalidCiphertext = errors.New("store: failed to authenticate or decrypt secret ciphertext")
 
+func deriveLegacyStoreKey(secret string) [32]byte {
+	return sha256.Sum256([]byte("harness-cloud:store-aes256gcm:v1:" + secret))
+}
+
 func deriveStoreKey(secret string) [32]byte {
 	var out [32]byte
 	derived, err := pbkdf2.Key(sha256.New, secret, []byte(storeKDFSalt), storeKDFIterations, len(out))
 	if err != nil {
 		// Unreachable for valid sha256 + 32-byte keyLen, fallback safely if ever triggered.
-		return sha256.Sum256([]byte("harness-cloud:store-aes256gcm:v1:" + secret))
+		return deriveLegacyStoreKey(secret)
 	}
 	copy(out[:], derived)
 	return out
@@ -51,18 +55,19 @@ func tenantSecretAAD(tenantID string, kind TenantSecretKind, name string) string
 	return "tenant_secrets:v1:" + tenantID + "\x00" + string(kind) + "\x00" + name
 }
 
-func loadOrCreateMasterKey(dbPath, dir string) ([32]byte, error) {
+func loadOrCreateMasterKey(dbPath, dir string) ([32]byte, *[32]byte, error) {
 	var zero [32]byte
 	if envKey := strings.TrimSpace(os.Getenv("HARNESS_CLOUD_MASTER_KEY")); envKey != "" {
-		return deriveStoreKey(envKey), nil
+		legacy := deriveLegacyStoreKey(envKey)
+		return deriveStoreKey(envKey), &legacy, nil
 	}
 	trimmedPath := strings.TrimSpace(dbPath)
 	if trimmedPath == ":memory:" || strings.HasPrefix(trimmedPath, "file::memory:") {
 		var ephemeral [32]byte
 		if _, err := rand.Read(ephemeral[:]); err != nil {
-			return zero, fmt.Errorf("store: generate ephemeral memory key: %w", err)
+			return zero, nil, fmt.Errorf("store: generate ephemeral memory key: %w", err)
 		}
-		return ephemeral, nil
+		return ephemeral, nil, nil
 	}
 
 	keyPath := filepath.Join(dir, masterKeyFilename)
@@ -88,36 +93,37 @@ func loadOrCreateMasterKey(dbPath, dir string) ([32]byte, error) {
 
 	if key, err := readExisting(); err == nil {
 		_ = os.Chmod(keyPath, 0o600)
-		return key, nil
+		return key, nil, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return zero, fmt.Errorf("store: read master key: %w", err)
+		return zero, nil, fmt.Errorf("store: read master key: %w", err)
 	}
 
 	var generated [32]byte
 	if _, err := rand.Read(generated[:]); err != nil {
-		return zero, fmt.Errorf("store: generate master key: %w", err)
+		return zero, nil, fmt.Errorf("store: generate master key: %w", err)
 	}
 	encoded := hex.EncodeToString(generated[:]) + "\n"
 
 	f, err := os.OpenFile(keyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return readExisting()
+			k, rErr := readExisting()
+			return k, nil, rErr
 		}
-		return zero, fmt.Errorf("store: create master key: %w", err)
+		return zero, nil, fmt.Errorf("store: create master key: %w", err)
 	}
 	_, writeErr := f.WriteString(encoded)
 	_ = f.Chmod(0o600)
 	closeErr := f.Close()
 	if writeErr != nil {
 		_ = os.Remove(keyPath)
-		return zero, fmt.Errorf("store: write master key: %w", writeErr)
+		return zero, nil, fmt.Errorf("store: write master key: %w", writeErr)
 	}
 	if closeErr != nil {
 		_ = os.Remove(keyPath)
-		return zero, fmt.Errorf("store: close master key: %w", closeErr)
+		return zero, nil, fmt.Errorf("store: close master key: %w", closeErr)
 	}
-	return generated, nil
+	return generated, nil, nil
 }
 
 func parseMasterKeyBytes(raw []byte) ([32]byte, error) {
@@ -141,27 +147,47 @@ func parseMasterKeyBytes(raw []byte) ([32]byte, error) {
 	return out, errors.New("store: invalid master key length")
 }
 
-// SetEncryptionKey overrides the Store's at-rest AES-256-GCM key using deterministic SHA-256 domain separation.
+// SetEncryptionKey overrides the Store's at-rest AES-256-GCM key using PBKDF2-HMAC-SHA256
+// while keeping a read-only legacy SHA-256 fallback for migrating pre-existing enc:v1: rows.
 func (s *Store) SetEncryptionKey(rawSecret string) {
 	derived := deriveStoreKey(rawSecret)
+	legacy := deriveLegacyStoreKey(rawSecret)
 	s.encKeyMu.Lock()
 	s.encKey = derived
+	s.legacyEncKey = &legacy
 	s.encKeyMu.Unlock()
 }
 
-func (s *Store) encryptionKey() [32]byte {
+func (s *Store) encryptionKeys() ([32]byte, *[32]byte) {
 	s.encKeyMu.RLock()
 	k := s.encKey
+	var legacyCopy *[32]byte
+	if s.legacyEncKey != nil {
+		lk := *s.legacyEncKey
+		legacyCopy = &lk
+	}
 	s.encKeyMu.RUnlock()
-	return k
+	return k, legacyCopy
 }
 
 func (s *Store) encryptSecret(aad, plaintext string) (string, error) {
-	return encryptSecretWithKey(s.encryptionKey(), aad, plaintext)
+	key, _ := s.encryptionKeys()
+	return encryptSecretWithKey(key, aad, plaintext)
 }
 
 func (s *Store) decryptSecretStrict(aad, stored string) (string, error) {
-	return decryptSecretStrictWithKey(s.encryptionKey(), aad, stored)
+	key, legacyKey := s.encryptionKeys()
+	plain, err := decryptSecretStrictWithKey(key, aad, stored)
+	if err == nil {
+		return plain, nil
+	}
+	if errors.Is(err, ErrInvalidCiphertext) && legacyKey != nil {
+		if legacyPlain, lErr := decryptSecretStrictWithKey(*legacyKey, aad, stored); lErr == nil {
+			slog.Warn("store: decrypted secret with legacy SHA-256 derived master key; re-save record to migrate to PBKDF2", "aad", aad)
+			return legacyPlain, nil
+		}
+	}
+	return "", err
 }
 
 func (s *Store) decryptSecretAllowLegacy(aad, stored string) (string, error) {
