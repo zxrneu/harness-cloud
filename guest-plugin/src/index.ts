@@ -200,35 +200,44 @@ export function apply(ctx: Context, config: Config): void {
     })
   }
 
+  const resolveRequestPeer = (headers?: Record<string, string | readonly string[] | undefined>) => {
+    if (!headers) return undefined
+    const candidate = readSingleHeader(headers, headerName)
+    if (!matchesSecret(candidate, expectedSecret)) return undefined
+    const role = readSingleHeader(headers, DEFAULT_ROLE_HEADER)
+    if (!role || role === 'owner') return ownerPeer
+    if (isValidCollaboratorRole(role)) {
+      const actor = readSingleHeader(headers, DEFAULT_ACTOR_HEADER)
+      if (isValidActorName(actor)) {
+        return collaboratorPeers.resolvePeer(actor, role) as ReturnType<typeof ctx.connection.createPeer>
+      }
+    }
+    return undefined
+  }
+
   ctx.connection.authentication.register({
     authenticate(request) {
-      const candidate = readSingleHeader(request.headers, headerName)
-      if (!matchesSecret(candidate, expectedSecret)) return undefined
-      const role = readSingleHeader(request.headers, DEFAULT_ROLE_HEADER)
-      if (!role || role === 'owner') return ownerPeer
-      if (isValidCollaboratorRole(role)) {
-        const actor = readSingleHeader(request.headers, DEFAULT_ACTOR_HEADER)
-        if (isValidActorName(actor)) {
-          return collaboratorPeers.resolvePeer(actor, role) as ReturnType<typeof ctx.connection.createPeer>
-        }
-      }
-      return undefined
+      return resolveRequestPeer(request.headers)
     },
   })
 
   // Prepend webserver/authorize bail listener so secret-authenticated internal port-preview,
   // peer-revocation, and SuperAgent management routes bypass DSH's client-connection Origin/Host checks.
+  // Note: `/orchestrator/api/*` routes use DSH's default `required` auth policy, which requires
+  // `{ kind: 'allow', peer }` (omitting `peer` causes webServer.authorize to fail with 503).
   if (typeof ctxAny.on === 'function') {
     ctxAny.on(
       'webserver/authorize',
       (request) => {
         const pathname = request?.url?.pathname || ''
+        if (pathname === '/orchestrator/api' || pathname.startsWith('/orchestrator/api/')) {
+          const peer = resolveRequestPeer(request?.headers)
+          return peer ? { kind: 'allow', peer } : { kind: 'deny', status: 401 }
+        }
         if (
           pathname !== DEFAULT_PORTS_PATH &&
           pathname !== DEFAULT_PORT_WS_PATH &&
           pathname !== DEFAULT_PEER_REVOKE_PATH &&
-          pathname !== '/orchestrator/api' &&
-          !pathname.startsWith('/orchestrator/api/') &&
           !pathname.startsWith(DEFAULT_PORT_PROXY_PREFIX)
         ) {
           return undefined

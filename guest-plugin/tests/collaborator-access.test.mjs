@@ -154,12 +154,38 @@ test('cloud-guest authenticates owner vs collaborator roles, enforces default-de
         assert.equal(writePeer.disposed, false);
         assert.ok(host.invalidations.length >= 1);
 
-        // Verify webserver/authorize authorizes /orchestrator/api/* only when gateway secret matches.
+        // Verify webserver/authorize authorizes /orchestrator/api/* with a live peer
+        // (required by DSH webServer.authorize for auth='required' routes; omitting peer causes 503).
         assert.equal(host.listeners.has('webserver/authorize'), true);
         const authz = host.listeners.get('webserver/authorize');
+        const ownerAuthz = authz({
+            url: new URL('http://127.0.0.1:3080/orchestrator/api/state'),
+            headers: { 'x-dsh-cloud-gateway-secret': secret },
+        });
+        assert.equal(ownerAuthz.kind, 'allow');
+        assert.equal(ownerAuthz.peer, ownerPeer);
+
+        const collabAuthz = authz({
+            url: new URL('http://127.0.0.1:3080/orchestrator/api/state'),
+            headers: {
+                'x-dsh-cloud-gateway-secret': secret,
+                [DEFAULT_ROLE_HEADER]: 'collaborator-write',
+                [DEFAULT_ACTOR_HEADER]: 'bob',
+            },
+        });
+        assert.equal(collabAuthz.kind, 'allow');
+        assert.equal(collabAuthz.peer, writePeer);
+
         assert.deepEqual(
-            authz({ url: new URL('http://127.0.0.1:3080/orchestrator/api/state'), headers: { 'x-dsh-cloud-gateway-secret': secret } }),
-            { kind: 'allow' },
+            authz({
+                url: new URL('http://127.0.0.1:3080/orchestrator/api/state'),
+                headers: {
+                    'x-dsh-cloud-gateway-secret': secret,
+                    [DEFAULT_ROLE_HEADER]: 'admin-root',
+                    [DEFAULT_ACTOR_HEADER]: 'alice',
+                },
+            }),
+            { kind: 'deny', status: 401 },
         );
         assert.deepEqual(
             authz({ url: new URL('http://127.0.0.1:3080/orchestrator/api/state'), headers: {} }),

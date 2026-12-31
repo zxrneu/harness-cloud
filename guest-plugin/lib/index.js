@@ -153,31 +153,38 @@ export function apply(ctx, config) {
             collaboratorPeers.disposeAll();
         });
     }
+    const resolveRequestPeer = (headers) => {
+        if (!headers)
+            return undefined;
+        const candidate = readSingleHeader(headers, headerName);
+        if (!matchesSecret(candidate, expectedSecret))
+            return undefined;
+        const role = readSingleHeader(headers, DEFAULT_ROLE_HEADER);
+        if (!role || role === 'owner')
+            return ownerPeer;
+        if (isValidCollaboratorRole(role)) {
+            const actor = readSingleHeader(headers, DEFAULT_ACTOR_HEADER);
+            if (isValidActorName(actor)) {
+                return collaboratorPeers.resolvePeer(actor, role);
+            }
+        }
+        return undefined;
+    };
     ctx.connection.authentication.register({
         authenticate(request) {
-            const candidate = readSingleHeader(request.headers, headerName);
-            if (!matchesSecret(candidate, expectedSecret))
-                return undefined;
-            const role = readSingleHeader(request.headers, DEFAULT_ROLE_HEADER);
-            if (!role || role === 'owner')
-                return ownerPeer;
-            if (isValidCollaboratorRole(role)) {
-                const actor = readSingleHeader(request.headers, DEFAULT_ACTOR_HEADER);
-                if (isValidActorName(actor)) {
-                    return collaboratorPeers.resolvePeer(actor, role);
-                }
-            }
-            return undefined;
+            return resolveRequestPeer(request.headers);
         },
     });
     if (typeof ctx.on === 'function') {
         ctx.on('webserver/authorize', (request) => {
             const pathname = request?.url?.pathname || '';
+            if (pathname === '/orchestrator/api' || pathname.startsWith('/orchestrator/api/')) {
+                const peer = resolveRequestPeer(request?.headers);
+                return peer ? { kind: 'allow', peer } : { kind: 'deny', status: 401 };
+            }
             if (pathname !== DEFAULT_PORTS_PATH &&
                 pathname !== DEFAULT_PORT_WS_PATH &&
                 pathname !== DEFAULT_PEER_REVOKE_PATH &&
-                pathname !== '/orchestrator/api' &&
-                !pathname.startsWith('/orchestrator/api/') &&
                 !pathname.startsWith(DEFAULT_PORT_PROXY_PREFIX)) {
                 return undefined;
             }
