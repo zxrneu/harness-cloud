@@ -135,6 +135,8 @@ func writeBrokerError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrFSNotRegular),
 		errors.Is(err, ErrFSNotDirectory),
 		errors.Is(err, ErrDisallowedPreviewPort),
+		errors.Is(err, ErrInvalidPTYShell),
+		errors.Is(err, ErrInvalidPTYTerm),
 		errors.Is(err, artifactstore.ErrInvalidArtifactPath),
 		errors.Is(err, artifactstore.ErrArtifactNotRegular):
 		httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeInvalidRequest, err.Error())

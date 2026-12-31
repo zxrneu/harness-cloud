@@ -30,13 +30,14 @@ type EgressTokenManager interface {
 }
 
 // SandboxTokenRecord captures the lease-bound metadata associated with a short-lived dsh_st_* egress token.
+// Plaintext token bytes are intentionally never retained in memory; only their SHA-256 digest is stored.
 type SandboxTokenRecord struct {
 	TenantID  string
 	SessionID string
 	SandboxID string
 	LeaseID   string
 	Scopes    []string
-	Token     string
+	tokenHash [32]byte
 	IssuedAt  time.Time
 	ExpiresAt time.Time
 }
@@ -47,6 +48,7 @@ type MemoryEgressTokenManager struct {
 	byHash    map[[32]byte]SandboxTokenRecord
 	byLease   map[string][32]byte
 	bySandbox map[string]map[string]struct{} // sandboxID -> set(leaseID)
+	lastSweep time.Time
 	nowFn     func() time.Time
 }
 
@@ -65,6 +67,39 @@ func (m *MemoryEgressTokenManager) now() time.Time {
 		return m.nowFn().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (m *MemoryEgressTokenManager) deleteRecordLocked(hash [32]byte, rec SandboxTokenRecord) {
+	delete(m.byHash, hash)
+	if curHash, ok := m.byLease[rec.LeaseID]; ok && curHash == hash {
+		delete(m.byLease, rec.LeaseID)
+	}
+	if sset := m.bySandbox[rec.SandboxID]; sset != nil {
+		delete(sset, rec.LeaseID)
+		if len(sset) == 0 {
+			delete(m.bySandbox, rec.SandboxID)
+		}
+	}
+}
+
+func (m *MemoryEgressTokenManager) purgeExpiredLocked(now time.Time) int {
+	removed := 0
+	for hash, rec := range m.byHash {
+		if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
+			m.deleteRecordLocked(hash, rec)
+			removed++
+		}
+	}
+	m.lastSweep = now
+	return removed
+}
+
+// PurgeExpired removes all expired dsh_st_* token records from memory and returns the count evicted.
+func (m *MemoryEgressTokenManager) PurgeExpired() int {
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.purgeExpiredLocked(now)
 }
 
 // IssueSandboxToken mints a cryptographically random dsh_st_* token bound to (tenantID, sandboxID, leaseID, scopes, expiresAt).
@@ -87,30 +122,31 @@ func (m *MemoryEgressTokenManager) IssueSandboxToken(req EgressTokenIssueRequest
 		}
 	}
 
+	now := m.now()
 	rec := SandboxTokenRecord{
 		TenantID:  req.TenantID,
 		SessionID: req.SessionID,
 		SandboxID: req.SandboxID,
 		LeaseID:   req.LeaseID,
 		Scopes:    scopesCopy,
-		Token:     tok,
-		IssuedAt:  m.now(),
+		tokenHash: hash,
+		IssuedAt:  now,
 		ExpiresAt: req.ExpiresAt.UTC(),
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if len(m.byHash) > 0 && (m.lastSweep.IsZero() || now.Sub(m.lastSweep) >= time.Minute) {
+		m.purgeExpiredLocked(now)
+	}
+
 	if prevHash, existed := m.byLease[req.LeaseID]; existed {
 		if prevRec, ok := m.byHash[prevHash]; ok {
-			if sset := m.bySandbox[prevRec.SandboxID]; sset != nil {
-				delete(sset, req.LeaseID)
-				if len(sset) == 0 {
-					delete(m.bySandbox, prevRec.SandboxID)
-				}
-			}
+			m.deleteRecordLocked(prevHash, prevRec)
+		} else {
+			delete(m.byLease, req.LeaseID)
 		}
-		delete(m.byHash, prevHash)
 	}
 
 	m.byHash[hash] = rec
@@ -150,13 +186,7 @@ func (m *MemoryEgressTokenManager) RevokeLeaseToken(leaseID string) {
 	}
 	delete(m.byLease, leaseID)
 	if rec, exists := m.byHash[hash]; exists {
-		delete(m.byHash, hash)
-		if sset := m.bySandbox[rec.SandboxID]; sset != nil {
-			delete(sset, leaseID)
-			if len(sset) == 0 {
-				delete(m.bySandbox, rec.SandboxID)
-			}
-		}
+		m.deleteRecordLocked(hash, rec)
 	}
 }
 
@@ -177,7 +207,8 @@ func (m *MemoryEgressTokenManager) RevokeSandboxTokens(sandboxID string) {
 	delete(m.bySandbox, sandboxID)
 }
 
-// VerifySandboxToken performs constant-time lookup and expiry verification of a candidate dsh_st_* token.
+// VerifySandboxToken performs constant-time hash verification and expiry enforcement of a candidate dsh_st_* token,
+// proactively evicting expired entries so leaked leases do not accumulate in memory.
 func (m *MemoryEgressTokenManager) VerifySandboxToken(candidate string) (SandboxTokenRecord, bool) {
 	candidate = strings.TrimSpace(candidate)
 	if !strings.HasPrefix(candidate, "dsh_st_") {
@@ -192,10 +223,15 @@ func (m *MemoryEgressTokenManager) VerifySandboxToken(candidate string) (Sandbox
 	if !ok {
 		return SandboxTokenRecord{}, false
 	}
-	if len(rec.Token) != len(candidate) || subtle.ConstantTimeCompare([]byte(rec.Token), []byte(candidate)) != 1 {
+	if subtle.ConstantTimeCompare(rec.tokenHash[:], hash[:]) != 1 {
 		return SandboxTokenRecord{}, false
 	}
 	if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
+		m.mu.Lock()
+		if cur, exists := m.byHash[hash]; exists && !cur.ExpiresAt.IsZero() && now.After(cur.ExpiresAt) {
+			m.deleteRecordLocked(hash, cur)
+		}
+		m.mu.Unlock()
 		return SandboxTokenRecord{}, false
 	}
 	return rec, true

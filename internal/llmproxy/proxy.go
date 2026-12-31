@@ -51,15 +51,20 @@ type TokenRecord struct {
 // admin-managed `/internal/llm/p/<providerId>/*`, BYOK `/internal/llm/byok/<name>/*`, and credential-injecting
 // `/internal/egress/{git,connector}/<name>/*` calls without ever exposing real secrets to sandboxes.
 type Proxy struct {
-	upstreamURL   *url.URL
-	masterAPIKey  string
-	store         *store.Store
-	reverseProxy  *httputil.ReverseProxy
-	transport     *http.Transport
-	allowAllPaths atomic.Bool
+	upstreamURL        *url.URL
+	masterAPIKey       string
+	store              *store.Store
+	reverseProxy       *httputil.ReverseProxy
+	transport          *http.Transport
+	egressTransport    *http.Transport
+	allowAllPaths      atomic.Bool
+	allowPrivateEgress atomic.Bool
 
 	inflightMu sync.Mutex
 	inFlight   map[string]int
+
+	hmacNonceMu sync.Mutex
+	hmacNonces  map[string]time.Time
 
 	mu            sync.RWMutex
 	byToken       map[[32]byte]TokenRecord
@@ -94,18 +99,27 @@ func New(upstreamBaseURL, masterAPIKey string, st *store.Store) (*Proxy, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &Proxy{
+	p := &Proxy{
 		upstreamURL:   parsed,
 		masterAPIKey:  masterAPIKey,
 		store:         st,
 		reverseProxy:  rp,
 		transport:     tr,
 		inFlight:      make(map[string]int),
+		hmacNonces:    make(map[string]time.Time),
 		byToken:       make(map[[32]byte]TokenRecord),
 		byInstance:    make(map[string][32]byte),
 		providers:     make(map[string]store.LLMProviderRecord),
 		sandboxTokens: newSandboxTokenRegistry(),
-	}, nil
+	}
+	p.egressTransport = newSSRFGuardedTransport(&p.allowPrivateEgress)
+	return p, nil
+}
+
+// SetAllowPrivateEgress toggles whether tenant BYOK and Egress Connector routes may dial loopback/private IPs.
+// Defaults to false (SSRF protection enabled); set true only in unit tests or explicitly trusted private deployments.
+func (p *Proxy) SetAllowPrivateEgress(allow bool) {
+	p.allowPrivateEgress.Store(allow)
 }
 
 // SetAllowAllPaths toggles whether arbitrary upstream subpaths/methods are forwarded (false = strict inference allowlist).

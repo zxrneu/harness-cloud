@@ -353,7 +353,7 @@ func TestBrokerHTTP_FS_AllOps_VersionGuards_Symlinks_ReadOnlyMounts_AndQuota413(
 	doBrokerJSON(t, srv.URL, http.MethodPost, "/internal/sandbox/v1/exec", bearerHdr(aliceTok), map[string]any{
 		"leaseId": lease.LeaseID,
 		"cmd":     "ln",
-		"args":    []string{"-s", "/etc/passwd", "/workspace/default/sym_passwd"},
+		"args":    []string{"-s", "/etc/passwd", "sym_passwd"},
 	})
 	lstatResp, rawLstat := doBrokerJSON(t, srv.URL, http.MethodGet,
 		"/internal/sandbox/v1/fs?leaseId="+lease.LeaseID+"&op=lstat&path=/workspace/default/sym_passwd",
@@ -400,7 +400,7 @@ func TestBrokerHTTP_ExecTruncation_ArtifactAutoAndExplicitPromote_AndQuota413(t 
 	execResp, rawExec := doBrokerJSON(t, srv.URL, http.MethodPost, "/internal/sandbox/v1/exec", bearerHdr(aliceTok), map[string]any{
 		"leaseId":        lease.LeaseID,
 		"cmd":            "bash",
-		"args":           []string{"-c", "printf '<svg>ok</svg>' > /artifacts/plot.svg && ln -s /etc/passwd /artifacts/leak.txt && head -c 32768 /dev/zero | tr '\\0' 'A'"},
+		"args":           []string{"-c", `printf '<svg>ok</svg>' > "${DSH_SANDBOX_ARTIFACTS_DIR}/plot.svg" && ln -s /etc/passwd "${DSH_SANDBOX_ARTIFACTS_DIR}/leak.txt" && head -c 32768 /dev/zero | tr '\0' 'A'`},
 		"maxOutputBytes": 1024,
 	})
 	if execResp.StatusCode != http.StatusOK {
@@ -446,7 +446,7 @@ func TestBrokerHTTP_ExecTruncation_ArtifactAutoAndExplicitPromote_AndQuota413(t 
 	doBrokerJSON(t, srv.URL, http.MethodPost, "/internal/sandbox/v1/exec", bearerHdr(aliceTok), map[string]any{
 		"leaseId": lease.LeaseID,
 		"cmd":     "bash",
-		"args":    []string{"-c", "head -c 3000 /dev/zero | tr '\\0' 'Z' > /artifacts/over_quota.bin"},
+		"args":    []string{"-c", `head -c 3000 /dev/zero | tr '\0' 'Z' > "${DSH_SANDBOX_ARTIFACTS_DIR}/over_quota.bin"`},
 	})
 	overProm, rawOver := doBrokerJSON(t, srv.URL, http.MethodPost, "/internal/sandbox/v1/artifacts/promote", bearerHdr(aliceTok), map[string]any{
 		"leaseId":     lease.LeaseID,
@@ -828,7 +828,7 @@ func TestBrokerHTTP_Renew_Stdin_TimeoutCascadingKill_ExplicitKill_AndColdCreate(
 	toResp, rawTo := doBrokerJSON(t, srv.URL, http.MethodPost, "/internal/sandbox/v1/exec", bearerHdr(aliceTok), map[string]any{
 		"leaseId":   lease.LeaseID,
 		"cmd":       "sh",
-		"args":      []string{"-c", "sleep 300 & echo $! > /workspace/default/to_child.pid; wait"},
+		"args":      []string{"-c", `sleep 300 & echo $! > "${DSH_SANDBOX_WORKSPACE_DIR}/to_child.pid"; wait`},
 		"timeoutMs": 150,
 	})
 	if toResp.StatusCode != http.StatusOK {
@@ -854,7 +854,7 @@ func TestBrokerHTTP_Renew_Stdin_TimeoutCascadingKill_ExplicitKill_AndColdCreate(
 		_, rawBG := doBrokerJSON(t, srv.URL, http.MethodPost, "/internal/sandbox/v1/exec", bearerHdr(aliceTok), map[string]any{
 			"leaseId": lease.LeaseID,
 			"cmd":     "sh",
-			"args":    []string{"-c", "echo $$ > /workspace/default/kill_target.pgid; sleep 300"},
+			"args":    []string{"-c", `echo $$ > "${DSH_SANDBOX_WORKSPACE_DIR}/kill_target.pgid"; sleep 300`},
 		})
 		var bg ExecResponse
 		_ = json.Unmarshal(rawBG, &bg)
@@ -863,7 +863,8 @@ func TestBrokerHTTP_Renew_Stdin_TimeoutCascadingKill_ExplicitKill_AndColdCreate(
 
 	pgidPath := filepath.Join(broker.Config().DataDir, "tenants", "alice", "workspaces", "default", "kill_target.pgid")
 	var targetPGID int
-	for time.Now().Before(time.Now().Add(3 * time.Second)) {
+	pgidDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(pgidDeadline) {
 		if raw, err := os.ReadFile(pgidPath); err == nil {
 			if p, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && p > 1 {
 				targetPGID = p

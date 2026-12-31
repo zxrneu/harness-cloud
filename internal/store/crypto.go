@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,13 +21,22 @@ import (
 const (
 	encryptedValuePrefix = "enc:v1:"
 	masterKeyFilename    = ".harness-master.key"
+	storeKDFSalt         = "harness-cloud:store-aes256gcm:v1:pbkdf2"
+	storeKDFIterations   = 210_000
 )
 
 // ErrInvalidCiphertext indicates a stored secret ciphertext failed prefix validation or AES-GCM authentication.
 var ErrInvalidCiphertext = errors.New("store: failed to authenticate or decrypt secret ciphertext")
 
 func deriveStoreKey(secret string) [32]byte {
-	return sha256.Sum256([]byte("harness-cloud:store-aes256gcm:v1:" + secret))
+	var out [32]byte
+	derived, err := pbkdf2.Key(sha256.New, secret, []byte(storeKDFSalt), storeKDFIterations, len(out))
+	if err != nil {
+		// Unreachable for valid sha256 + 32-byte keyLen, fallback safely if ever triggered.
+		return sha256.Sum256([]byte("harness-cloud:store-aes256gcm:v1:" + secret))
+	}
+	copy(out[:], derived)
+	return out
 }
 
 func llmProviderAAD(providerID string) string {
@@ -160,6 +171,7 @@ func (s *Store) decryptSecretAllowLegacy(aad, stored string) (string, error) {
 	if strings.HasPrefix(stored, encryptedValuePrefix) {
 		return s.decryptSecretStrict(aad, stored)
 	}
+	slog.Warn("store: decrypted legacy plaintext secret without AES-256-GCM envelope; re-save record to encrypt at rest", "aad", aad)
 	return stored, nil
 }
 

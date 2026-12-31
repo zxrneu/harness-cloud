@@ -3,10 +3,23 @@
  * @module @deepseek-ai/dsh-cloud-guest/activity
  */
 
-async function inspectTerminalBusy(terminalController, agent, terminal) {
+async function inspectTerminalBusy(terminalController, agent, hasAgentsService, terminal) {
     if (terminal.state !== 'running')
         return false;
-    if (typeof terminalController?.inspectActivity === 'function' && agent !== undefined && typeof terminal.id === 'string' && terminal.id !== '') {
+    const hasInspect = typeof terminalController?.inspectActivity === 'function' && typeof terminal.id === 'string' && terminal.id !== '';
+    if (agent === undefined && hasAgentsService) {
+        if (hasInspect) {
+            try {
+                const act = await terminalController.inspectActivity(undefined, terminal.id);
+                return act === 'busy';
+            }
+            catch {
+                return false;
+            }
+        }
+        return false;
+    }
+    if (hasInspect && agent !== undefined) {
         try {
             const act = await terminalController.inspectActivity(agent, terminal.id);
             if (act === 'idle')
@@ -61,18 +74,23 @@ export async function inspectCloudGuestStatus(ctx) {
             for (const session of sessions.list())
                 sessionIds.add(session.id);
         }
+        const hasAgentsService = agents !== undefined;
+        const pendingChecks = [];
         for (const sessionId of sessionIds) {
             const liveAgent = agentById.get(sessionId);
             for (const terminal of terminalController.list(sessionId)) {
                 if (terminal.state !== 'running')
                     continue;
-                const busy = await inspectTerminalBusy(terminalController, liveAgent, terminal);
-                if (busy) {
-                    runningTerminals += 1;
-                }
-                else {
-                    idleTerminals += 1;
-                }
+                pendingChecks.push(inspectTerminalBusy(terminalController, liveAgent, hasAgentsService, terminal));
+            }
+        }
+        const results = await Promise.all(pendingChecks);
+        for (const busy of results) {
+            if (busy) {
+                runningTerminals += 1;
+            }
+            else {
+                idleTerminals += 1;
             }
         }
     }

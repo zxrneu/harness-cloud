@@ -1335,6 +1335,17 @@ func (b *Broker) PromoteArtifact(ctx context.Context, authedTenantID string, req
 
 // OpenPTY attaches a new interactive PTY handle inside the active sandbox bound to leaseID.
 func (b *Broker) OpenPTY(ctx context.Context, authedTenantID, leaseID string, spec PTYOpenSpec) (PTYHandle, error) {
+	shellBin, err := validateAllowedPTYShell(spec.Shell)
+	if err != nil {
+		return nil, err
+	}
+	spec.Shell = shellBin
+	termType, err := validatePTYTerm(spec.Term)
+	if err != nil {
+		return nil, err
+	}
+	spec.Term = termType
+
 	lease, sbx, err := b.resolveAuthorizedActiveLease(authedTenantID, leaseID)
 	if err != nil {
 		return nil, err

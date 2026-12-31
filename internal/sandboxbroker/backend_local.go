@@ -623,9 +623,18 @@ func (b *LocalProcessSandboxBackend) Exec(ctx context.Context, sandboxID string,
 	if spec.ExecID != "" {
 		envMap["DSH_EXEC_ID"] = spec.ExecID
 	}
-	if !entry.useMountNS {
+	if entry.useMountNS {
+		envMap["DSH_SANDBOX_WORKSPACE_DIR"] = defaultVirtualCwd
+		envMap["DSH_SANDBOX_ARTIFACTS_DIR"] = "/artifacts"
+		envMap["DSH_SANDBOX_SKILLS_DIR"] = "/opt/skills"
+		envMap["DSH_SANDBOX_TMP_DIR"] = "/tmp"
+	} else {
 		envMap["HOME"] = entry.homeDir
 		envMap["TMPDIR"] = entry.tmpDir
+		envMap["DSH_SANDBOX_WORKSPACE_DIR"] = b.translateVirtualPathFallback(entry, defaultVirtualCwd)
+		envMap["DSH_SANDBOX_ARTIFACTS_DIR"] = entry.artifactsDir
+		envMap["DSH_SANDBOX_SKILLS_DIR"] = entry.skillsMountSrc
+		envMap["DSH_SANDBOX_TMP_DIR"] = entry.tmpDir
 	}
 
 	var cmd *exec.Cmd

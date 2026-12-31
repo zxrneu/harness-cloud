@@ -1,19 +1,26 @@
 package llmproxy
 
 import (
+	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/zxrneu/harness-cloud/internal/sandboxbroker"
@@ -25,10 +32,206 @@ const (
 	HeaderHMACTenantID = "X-DSH-Tenant-ID"
 	// HeaderHMACTimestamp carries the Unix seconds timestamp used for replay-bounded HMAC verification.
 	HeaderHMACTimestamp = "X-DSH-Timestamp"
-	// HeaderHMACSignature carries hex(HMAC-SHA256(secret, method + "\n" + path + "\n" + tenantId + "\n" + ts)).
+	// HeaderHMACNonce carries a per-request unique nonce rejected if replayed within hmacSkewWindow.
+	HeaderHMACNonce = "X-DSH-Nonce"
+	// HeaderHMACBodySHA256 carries the lowercase hex SHA-256 digest of the request body.
+	HeaderHMACBodySHA256 = "X-DSH-Content-SHA256"
+	// HeaderHMACSignature carries hex(HMAC-SHA256(secret, method\npath\nrawQuery\ntenantId\nts\nnonce\nbodySHA256)).
 	HeaderHMACSignature = "X-DSH-Signature"
-	hmacSkewWindow      = 5 * time.Minute
+
+	hmacSkewWindow   = 5 * time.Minute
+	maxHMACNonceSize = 128
+	maxHMACNonces    = 65536
 )
+
+var (
+	// ErrEgressTargetBlocked indicates a tenant BYOK or Egress Connector target resolved to a forbidden
+	// scheme or non-public IP address (loopback, RFC1918 private, link-local / cloud metadata, CGNAT, etc.).
+	ErrEgressTargetBlocked = errors.New("llmproxy: egress target blocked by SSRF policy")
+	// ErrInvalidEgressHeader indicates an egress connector configured an invalid or sensitive HTTP header name.
+	ErrInvalidEgressHeader = errors.New("llmproxy: invalid or forbidden egress auth header")
+)
+
+var (
+	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	thisNetPrefix   = netip.MustParsePrefix("0.0.0.0/8")
+	ietfProtoPrefix = netip.MustParsePrefix("192.0.0.0/24")
+	reservedV4      = netip.MustParsePrefix("240.0.0.0/4")
+	ipv6Discard     = netip.MustParsePrefix("100::/64")
+)
+
+var forbiddenEgressHeaders = map[string]struct{}{
+	"Host":                {},
+	"Content-Length":      {},
+	"Transfer-Encoding":   {},
+	"Connection":          {},
+	"Keep-Alive":          {},
+	"Te":                  {},
+	"Trailer":             {},
+	"Upgrade":             {},
+	"Proxy-Authorization": {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Connection":    {},
+	"Cookie":              {},
+	"Origin":              {},
+	"Referer":             {},
+	"Forwarded":           {},
+	"Via":                 {},
+}
+
+func isBlockedEgressAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return true
+	}
+	if addr.Is4() {
+		if cgnatPrefix.Contains(addr) ||
+			benchmarkPrefix.Contains(addr) ||
+			thisNetPrefix.Contains(addr) ||
+			ietfProtoPrefix.Contains(addr) ||
+			reservedV4.Contains(addr) {
+			return true
+		}
+	} else if ipv6Discard.Contains(addr) {
+		return true
+	}
+	return false
+}
+
+func validateEgressURL(rawBase string) (*url.URL, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawBase), "/")
+	target, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid upstream URL")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(target.Scheme))
+	if scheme == "" {
+		return nil, fmt.Errorf("invalid upstream URL")
+	}
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("%w: scheme %q not permitted", ErrEgressTargetBlocked, target.Scheme)
+	}
+	if target.Host == "" {
+		return nil, fmt.Errorf("invalid upstream URL")
+	}
+	if target.User != nil {
+		return nil, fmt.Errorf("%w: userinfo in upstream URL not permitted", ErrEgressTargetBlocked)
+	}
+	target.Scheme = scheme
+	return target, nil
+}
+
+func newSSRFGuardedTransport(allowPrivate *atomic.Bool) *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return &http.Transport{
+		// Do not inherit arbitrary host proxy env vars for tenant-supplied URLs when SSRF protection is active.
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if allowPrivate != nil && allowPrivate.Load() {
+				return dialer.DialContext(ctx, network, address)
+			}
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid address %q", ErrEgressTargetBlocked, address)
+			}
+			if ipAddr, parseErr := netip.ParseAddr(host); parseErr == nil {
+				if isBlockedEgressAddr(ipAddr) {
+					return nil, fmt.Errorf("%w: ip %s denied", ErrEgressTargetBlocked, ipAddr)
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.String(), port))
+			}
+			resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			if len(resolved) == 0 {
+				return nil, fmt.Errorf("%w: host %q resolved no addresses", ErrEgressTargetBlocked, host)
+			}
+			// Reject if ANY resolved address is non-public (prevents multi-A/DNS-rebinding bypasses),
+			// then dial the validated literal IP directly so no second DNS resolution occurs.
+			validated := make([]netip.Addr, 0, len(resolved))
+			for _, ip := range resolved {
+				addr, ok := netip.AddrFromSlice(ip.IP)
+				if !ok || isBlockedEgressAddr(addr) {
+					return nil, fmt.Errorf("%w: host %q resolved to blocked address", ErrEgressTargetBlocked, host)
+				}
+				validated = append(validated, addr.Unmap())
+			}
+			var lastErr error
+			for _, addr := range validated {
+				conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+				if dErr == nil {
+					return conn, nil
+				}
+				lastErr = dErr
+			}
+			return nil, lastErr
+		},
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 120 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+func isValidHTTPHeaderToken(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if isAlphaNum {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validateEgressAuthHeader(raw string) (string, error) {
+	hdr := strings.TrimSpace(raw)
+	if hdr == "" {
+		return "X-API-Key", nil
+	}
+	if !isValidHTTPHeaderToken(hdr) {
+		return "", fmt.Errorf("%w: invalid header syntax", ErrInvalidEgressHeader)
+	}
+	canonical := http.CanonicalHeaderKey(hdr)
+	if _, blocked := forbiddenEgressHeaders[canonical]; blocked {
+		return "", fmt.Errorf("%w: header %q is forbidden", ErrInvalidEgressHeader, canonical)
+	}
+	lower := strings.ToLower(canonical)
+	if strings.HasPrefix(lower, "x-forwarded-") ||
+		strings.HasPrefix(lower, "x-real-ip") ||
+		strings.HasPrefix(lower, "x-dsh-") ||
+		strings.HasPrefix(lower, "sec-") ||
+		strings.HasPrefix(lower, "proxy-") {
+		return "", fmt.Errorf("%w: header %q is forbidden", ErrInvalidEgressHeader, canonical)
+	}
+	return canonical, nil
+}
 
 type sandboxTokenRegistry struct {
 	*sandboxbroker.MemoryEgressTokenManager
@@ -128,17 +331,63 @@ func (p *Proxy) RevokeSandboxTokens(sandboxID string) {
 	p.sandboxTokens.RevokeSandboxTokens(sandboxID)
 }
 
-// SignInternalHMAC computes the replay-bounded HMAC signature for trusted resident-host -> egress-proxy requests.
-func SignInternalHMAC(secret, method, reqPath, tenantID string, ts int64) string {
+// SHA256Hex returns the lowercase hexadecimal SHA-256 digest of payload.
+func SHA256Hex(payload []byte) string {
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
+}
+
+// SignInternalHMAC computes the replay-bounded HMAC signature for trusted resident-host -> egress-proxy requests,
+// covering HTTP method, path, raw query string, tenant ID, Unix timestamp, unique nonce, and body SHA-256 digest.
+func SignInternalHMAC(secret, method, reqPath, rawQuery, tenantID string, ts int64, nonce, bodySHA256 string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(strings.ToUpper(strings.TrimSpace(method))))
 	mac.Write([]byte("\n"))
 	mac.Write([]byte(reqPath))
 	mac.Write([]byte("\n"))
+	mac.Write([]byte(rawQuery))
+	mac.Write([]byte("\n"))
 	mac.Write([]byte(strings.TrimSpace(tenantID)))
 	mac.Write([]byte("\n"))
 	mac.Write([]byte(strconv.FormatInt(ts, 10)))
+	mac.Write([]byte("\n"))
+	mac.Write([]byte(strings.TrimSpace(nonce)))
+	mac.Write([]byte("\n"))
+	mac.Write([]byte(strings.ToLower(strings.TrimSpace(bodySHA256))))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (p *Proxy) recordAndCheckHMACNonce(tenantID, nonce string, now time.Time) bool {
+	key := tenantID + "\x00" + nonce
+	p.hmacNonceMu.Lock()
+	defer p.hmacNonceMu.Unlock()
+	if p.hmacNonces == nil {
+		p.hmacNonces = make(map[string]time.Time)
+	}
+	if exp, exists := p.hmacNonces[key]; exists && now.Before(exp) {
+		return false
+	}
+	// Prune expired nonces periodically or when the map grows large.
+	if len(p.hmacNonces) >= 1024 {
+		for k, exp := range p.hmacNonces {
+			if !now.Before(exp) {
+				delete(p.hmacNonces, k)
+			}
+		}
+	}
+	if len(p.hmacNonces) >= maxHMACNonces {
+		return false
+	}
+	p.hmacNonces[key] = now.Add(hmacSkewWindow)
+	return true
+}
+
+func scrubInternalHMACHeaders(req *http.Request) {
+	req.Header.Del(HeaderHMACTenantID)
+	req.Header.Del(HeaderHMACTimestamp)
+	req.Header.Del(HeaderHMACNonce)
+	req.Header.Del(HeaderHMACBodySHA256)
+	req.Header.Del(HeaderHMACSignature)
 }
 
 func (p *Proxy) verifyInternalHMAC(r *http.Request) (string, bool) {
@@ -150,31 +399,57 @@ func (p *Proxy) verifyInternalHMAC(r *http.Request) (string, bool) {
 	}
 	tenants := r.Header.Values(HeaderHMACTenantID)
 	tss := r.Header.Values(HeaderHMACTimestamp)
+	nonces := r.Header.Values(HeaderHMACNonce)
+	bodyDigests := r.Header.Values(HeaderHMACBodySHA256)
 	sigs := r.Header.Values(HeaderHMACSignature)
-	if len(tenants) != 1 || len(tss) != 1 || len(sigs) != 1 {
+	if len(tenants) != 1 || len(tss) != 1 || len(nonces) != 1 || len(bodyDigests) != 1 || len(sigs) != 1 {
 		return "", false
 	}
 	tenantID := strings.TrimSpace(tenants[0])
 	tsStr := strings.TrimSpace(tss[0])
+	nonce := strings.TrimSpace(nonces[0])
+	claimedBodyHash := strings.ToLower(strings.TrimSpace(bodyDigests[0]))
 	sigHex := strings.TrimSpace(sigs[0])
-	if tenantID == "" || tsStr == "" || sigHex == "" {
+	if tenantID == "" || tsStr == "" || nonce == "" || len(nonce) > maxHMACNonceSize || len(claimedBodyHash) != 64 || sigHex == "" {
 		return "", false
 	}
 	ts, err := strconv.ParseInt(tsStr, 10, 64)
 	if err != nil {
 		return "", false
 	}
-	skew := time.Since(time.Unix(ts, 0))
+	now := time.Now()
+	skew := now.Sub(time.Unix(ts, 0))
 	if skew < -hmacSkewWindow || skew > hmacSkewWindow {
 		return "", false
 	}
-	expected := SignInternalHMAC(string(secret), r.Method, r.URL.Path, tenantID, ts)
+
+	var bodyBytes []byte
+	if r.Body != nil {
+		limited := io.LimitReader(r.Body, maxLLMRequestBodyBytes+1)
+		readBytes, rErr := io.ReadAll(limited)
+		_ = r.Body.Close()
+		if rErr != nil || int64(len(readBytes)) > maxLLMRequestBodyBytes {
+			return "", false
+		}
+		bodyBytes = readBytes
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		r.ContentLength = int64(len(bodyBytes))
+	}
+	actualBodyHash := SHA256Hex(bodyBytes)
+	if subtle.ConstantTimeCompare([]byte(actualBodyHash), []byte(claimedBodyHash)) != 1 {
+		return "", false
+	}
+
+	expected := SignInternalHMAC(string(secret), r.Method, r.URL.Path, r.URL.RawQuery, tenantID, ts, nonce, actualBodyHash)
 	gotBytes, err := hex.DecodeString(sigHex)
 	if err != nil {
 		return "", false
 	}
 	expBytes, _ := hex.DecodeString(expected)
 	if !hmac.Equal(gotBytes, expBytes) {
+		return "", false
+	}
+	if !p.recordAndCheckHMACNonce(tenantID, nonce, now) {
 		return "", false
 	}
 	return tenantID, true
@@ -194,7 +469,6 @@ func (p *Proxy) authenticateLLMCaller(r *http.Request) (TokenRecord, []string, b
 		return TokenRecord{
 			TenantID:  srec.TenantID,
 			AgentType: "sandbox",
-			Token:     srec.Token,
 			IssuedAt:  srec.IssuedAt,
 			ExpiresAt: srec.ExpiresAt,
 		}, srec.Scopes, true
@@ -262,15 +536,19 @@ func (p *Proxy) serveTenantBYOKProvider(w http.ResponseWriter, r *http.Request, 
 		writeJSONError(w, http.StatusForbidden, "BYOK endpoint or method is not permitted")
 		return
 	}
-	target, err := url.Parse(strings.TrimRight(secretRec.BaseURL, "/"))
-	if err != nil || target.Scheme == "" || target.Host == "" {
+	target, err := validateEgressURL(secretRec.BaseURL)
+	if err != nil {
+		if errors.Is(err, ErrEgressTargetBlocked) {
+			writeJSONError(w, http.StatusForbidden, "BYOK upstream URL scheme or host is blocked")
+			return
+		}
 		writeJSONError(w, http.StatusBadGateway, "invalid BYOK upstream base URL")
 		return
 	}
 
 	reqBytes := prepareRequestBodyForUsage(r, secretRec.Protocol, cleanedSuffix)
 	rp := &httputil.ReverseProxy{
-		Transport:     p.transport,
+		Transport:     p.egressTransport,
 		FlushInterval: -1,
 		Director: func(req *http.Request) {
 			req.URL.Scheme = target.Scheme
@@ -280,9 +558,15 @@ func (p *Proxy) serveTenantBYOKProvider(w http.ResponseWriter, r *http.Request, 
 			req.Host = target.Host
 			req.Header.Del("Accept-Encoding")
 			scrubAuthHeaders(req)
+			scrubInternalHMACHeaders(req)
 			applyProtocolAuth(req, secretRec.Protocol, secretRec.SecretValue)
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
+			if errors.Is(proxyErr, ErrEgressTargetBlocked) {
+				slog.Warn("llmproxy BYOK target blocked by SSRF guard", "tenant", tenantID, "name", name, "error", proxyErr)
+				writeJSONError(rw, http.StatusForbidden, "BYOK upstream target address is blocked")
+				return
+			}
 			slog.Warn("llmproxy BYOK upstream request failed", "tenant", tenantID, "name", name, "error", proxyErr)
 			writeJSONError(rw, http.StatusBadGateway, "upstream BYOK LLM request failed")
 		},
@@ -379,17 +663,32 @@ func (p *Proxy) serveEgressConnector(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, err := url.Parse(strings.TrimRight(secretRec.BaseURL, "/"))
-	if err != nil || target.Scheme == "" || target.Host == "" {
+	target, err := validateEgressURL(secretRec.BaseURL)
+	if err != nil {
+		if errors.Is(err, ErrEgressTargetBlocked) {
+			writeJSONError(w, http.StatusForbidden, "egress connector upstream URL scheme or host is blocked")
+			return
+		}
 		writeJSONError(w, http.StatusBadGateway, "invalid egress connector upstream URL")
 		return
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(secretRec.Protocol))
+	var customAuthHeader string
+	if proto == "header" {
+		validatedHdr, hErr := validateEgressAuthHeader(secretRec.Metadata["header"])
+		if hErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "egress connector auth header is invalid or forbidden")
+			return
+		}
+		customAuthHeader = validatedHdr
 	}
 
 	cleanedSuffix := cleanSubpath(suffix)
 	slog.Info("egress credential proxy forwarding", "tenant", tenantID, "sandbox", sandboxID, "kind", kind, "connector", connectorName, "method", r.Method)
 
 	rp := &httputil.ReverseProxy{
-		Transport:     p.transport,
+		Transport:     p.egressTransport,
 		FlushInterval: -1,
 		Director: func(req *http.Request) {
 			req.URL.Scheme = target.Scheme
@@ -399,11 +698,9 @@ func (p *Proxy) serveEgressConnector(w http.ResponseWriter, r *http.Request) {
 			req.Host = target.Host
 			req.Header.Del("Accept-Encoding")
 			scrubAuthHeaders(req)
-			req.Header.Del(HeaderHMACTenantID)
-			req.Header.Del(HeaderHMACTimestamp)
-			req.Header.Del(HeaderHMACSignature)
+			scrubInternalHMACHeaders(req)
 
-			switch strings.ToLower(strings.TrimSpace(secretRec.Protocol)) {
+			switch proto {
 			case "git-basic", "basic":
 				user := strings.TrimSpace(secretRec.Metadata["username"])
 				if user == "" {
@@ -412,16 +709,17 @@ func (p *Proxy) serveEgressConnector(w http.ResponseWriter, r *http.Request) {
 				cred := base64.StdEncoding.EncodeToString([]byte(user + ":" + secretRec.SecretValue))
 				req.Header.Set("Authorization", "Basic "+cred)
 			case "header":
-				hdr := strings.TrimSpace(secretRec.Metadata["header"])
-				if hdr == "" {
-					hdr = "X-API-Key"
-				}
-				req.Header.Set(hdr, secretRec.SecretValue)
+				req.Header.Set(customAuthHeader, secretRec.SecretValue)
 			default:
 				req.Header.Set("Authorization", "Bearer "+secretRec.SecretValue)
 			}
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
+			if errors.Is(proxyErr, ErrEgressTargetBlocked) {
+				slog.Warn("egress proxy target blocked by SSRF guard", "tenant", tenantID, "connector", connectorName, "error", proxyErr)
+				writeJSONError(rw, http.StatusForbidden, "egress connector upstream target address is blocked")
+				return
+			}
 			slog.Warn("egress proxy upstream request failed", "tenant", tenantID, "connector", connectorName, "error", proxyErr)
 			writeJSONError(rw, http.StatusBadGateway, "upstream egress connector request failed")
 		},

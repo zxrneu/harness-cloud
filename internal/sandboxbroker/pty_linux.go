@@ -294,21 +294,27 @@ func (h *localLinuxPTYHandle) Close() error {
 }
 
 func listNonZombieChildPIDsLinux(pid int) []int {
+	return listNonZombieChildPIDsInProcRoot("/proc", pid)
+}
+
+func listNonZombieChildPIDsInProcRoot(procRoot string, pid int) []int {
 	if pid <= 1 {
 		return nil
 	}
-	taskDir := fmt.Sprintf("/proc/%d/task", pid)
+	taskDir := filepath.Join(procRoot, strconv.Itoa(pid), "task")
 	tasks, err := os.ReadDir(taskDir)
 	if err != nil {
-		return nil
+		return listNonZombieChildPIDsByProcScan(procRoot, pid)
 	}
 	var out []int
 	seen := make(map[int]struct{})
+	childrenReadable := false
 	for _, td := range tasks {
 		raw, rErr := os.ReadFile(filepath.Join(taskDir, td.Name(), "children"))
 		if rErr != nil {
 			continue
 		}
+		childrenReadable = true
 		for _, field := range strings.Fields(string(raw)) {
 			cpid, pErr := strconv.Atoi(field)
 			if pErr != nil || cpid <= 1 {
@@ -318,27 +324,75 @@ func listNonZombieChildPIDsLinux(pid int) []int {
 				continue
 			}
 			seen[cpid] = struct{}{}
-			if !isZombieProcessLinux(cpid) {
+			if !isZombieProcessInProcRoot(procRoot, cpid) {
 				out = append(out, cpid)
 			}
 		}
 	}
+	if !childrenReadable {
+		// Some container kernels disable CONFIG_PROC_CHILDREN so /proc/<pid>/task/<tid>/children
+		// does not exist; fall back to scanning /proc/<cand>/stat PPID entries instead of degrading silently.
+		return listNonZombieChildPIDsByProcScan(procRoot, pid)
+	}
 	return out
 }
 
-func isZombieProcessLinux(pid int) bool {
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+func listNonZombieChildPIDsByProcScan(procRoot string, parentPID int) []int {
+	entries, err := os.ReadDir(procRoot)
 	if err != nil {
-		return true
+		return nil
 	}
+	var out []int
+	for _, de := range entries {
+		if !de.IsDir() {
+			continue
+		}
+		cpid, pErr := strconv.Atoi(de.Name())
+		if pErr != nil || cpid <= 1 || cpid == parentPID {
+			continue
+		}
+		raw, rErr := os.ReadFile(filepath.Join(procRoot, de.Name(), "stat"))
+		if rErr != nil {
+			continue
+		}
+		state, ppid, ok := parseProcStatStateAndPPID(raw)
+		if !ok || ppid != parentPID || state == 'Z' {
+			continue
+		}
+		out = append(out, cpid)
+	}
+	return out
+}
+
+func parseProcStatStateAndPPID(raw []byte) (byte, int, bool) {
 	s := string(raw)
 	rparen := strings.LastIndexByte(s, ')')
 	if rparen < 0 || rparen+2 >= len(s) {
+		return 0, 0, false
+	}
+	fields := strings.Fields(s[rparen+1:])
+	if len(fields) < 2 || len(fields[0]) == 0 {
+		return 0, 0, false
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, 0, false
+	}
+	return fields[0][0], ppid, true
+}
+
+func isZombieProcessLinux(pid int) bool {
+	return isZombieProcessInProcRoot("/proc", pid)
+}
+
+func isZombieProcessInProcRoot(procRoot string, pid int) bool {
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return true
+	}
+	state, _, ok := parseProcStatStateAndPPID(raw)
+	if !ok {
 		return false
 	}
-	rest := strings.TrimSpace(s[rparen+1:])
-	if len(rest) == 0 {
-		return false
-	}
-	return rest[0] == 'Z'
+	return state == 'Z'
 }

@@ -70,6 +70,7 @@ type Driver struct {
 	defaultLLMProxyBaseURL   string
 	defaultOutboundHTTPProxy string
 	keepalives               map[string]*keepaliveEntry
+	tenantLocks              map[string]*sync.Mutex
 }
 
 // NewDriver constructs a validated CubeSandbox RuntimeDriver.
@@ -123,6 +124,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		defaultLLMProxyBaseURL:   strings.TrimSpace(cfg.LLMProxyBaseURL),
 		defaultOutboundHTTPProxy: strings.TrimSpace(cfg.OutboundHTTPProxy),
 		keepalives:               make(map[string]*keepaliveEntry),
+		tenantLocks:              make(map[string]*sync.Mutex),
 	}, nil
 }
 
@@ -170,6 +172,9 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 		return nil, errors.New("cubesandbox: template ID is required")
 	}
 
+	unlock := d.lockTenant(spec.TenantID)
+	defer unlock()
+
 	netCfg := buildSandboxNetworkConfig(spec)
 	st, err := d.ensureSandboxRunning(ctx, spec.TenantID, templateID, netCfg)
 	if err != nil {
@@ -190,8 +195,8 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 		return nil, err
 	}
 
-	// Plan C+ fast path: if DSH was hot-frozen in RAM and the LLM catalog patch hash is unchanged,
-	// resume immediately without stopping/restarting Node.js + Cordis (sub-second wake!).
+	// Plan C+ fast path: if DSH was hot-frozen in RAM and the LLM catalog patch hash and boot environment
+	// fingerprint are unchanged, resume immediately without restarting Node.js + Cordis (sub-second wake!).
 	if handle, resumed, hErr := d.tryHotResumePlanC(ctx, &st, spec); hErr != nil {
 		return nil, hErr
 	} else if resumed {
@@ -212,10 +217,10 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 	envs := buildGuestEnvs(spec, domain, upstreamHost, hasLLMPatch)
 
 	// Launch standard dsh-cloud-entrypoint detached in its own session/process group (PGID == PID)
-	// as unprivileged user harness (uid 1000), returning the child PID on stdout so root records it
-	// inside root-owned /run/dsh-cloud-ctrl/dsh.pid (preventing uid 1000 from forging PID 1/envd).
+	// as unprivileged user harness (uid 1000), returning the child PID (and /proc/<pid>/stat start time)
+	// on stdout so root records it inside root-owned /run/dsh-cloud-ctrl/dsh.pid.
 	launchCmd := fmt.Sprintf(
-		": > %s && if command -v setsid >/dev/null 2>&1; then setsid %s </dev/null >>%s 2>&1 & else nohup %s </dev/null >>%s 2>&1 & fi; echo $!",
+		": > %s && if command -v setsid >/dev/null 2>&1; then setsid %s </dev/null >>%s 2>&1 & else nohup %s </dev/null >>%s 2>&1 & fi; pid=$!; st=$(awk '{print $22}' \"/proc/$pid/stat\" 2>/dev/null || true); printf '%%s %%s\\n' \"$pid\" \"$st\"",
 		guestLogPath, guestEntrypoint, guestLogPath, guestEntrypoint, guestLogPath,
 	)
 	res, runErr := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
@@ -228,15 +233,26 @@ func (d *Driver) Start(ctx context.Context, spec runtime.StartSpec) (*runtime.In
 	if runErr != nil || res.ExitCode != 0 {
 		return nil, fmt.Errorf("cubesandbox: launch dsh failed (exit=%d err=%v stderr=%s)", res.ExitCode, runErr, strings.TrimSpace(res.Stderr))
 	}
-	if pid, pErr := strconv.Atoi(strings.TrimSpace(res.Stdout)); pErr == nil && pid > 1 {
-		if wErr := d.envd.WriteFile(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, "root", guestPIDPath, []byte(strconv.Itoa(pid)+"\n")); wErr != nil {
-			return nil, fmt.Errorf("cubesandbox: record guest pid: %w", wErr)
+	st.GuestPIDStartTime = ""
+	if fields := strings.Fields(res.Stdout); len(fields) > 0 {
+		if pid, pErr := strconv.Atoi(fields[0]); pErr == nil && pid > 1 {
+			if wErr := d.envd.WriteFile(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, "root", guestPIDPath, []byte(strconv.Itoa(pid)+"\n")); wErr != nil {
+				return nil, fmt.Errorf("cubesandbox: record guest pid: %w", wErr)
+			}
+			if len(fields) > 1 && isAllDigits(fields[1]) {
+				st.GuestPIDStartTime = fields[1]
+			}
 		}
 	}
 
+	patchHash, patchHashErr := hashFileContents(spec.LLMPatchFile)
+	if patchHashErr != nil {
+		patchHash = ""
+	}
 	st.FrozenDSH = false
 	st.PausedAt = time.Time{}
-	st.CachedLLMPatchHash = hashFileContents(spec.LLMPatchFile)
+	st.CachedLLMPatchHash = patchHash
+	st.CachedBootFingerprint = computeBootFingerprint(spec, domain, upstreamHost, hasLLMPatch)
 	_ = d.state.Save(st)
 
 	started = true
@@ -337,6 +353,9 @@ func buildGuestEnvs(spec runtime.StartSpec, domain, upstreamHost string, hasLLMP
 // Stop gracefully shuts down dsh inside the MicroVM, cleans runtime secrets, caches disk usage,
 // and pauses the CubeSandbox MicroVM so /home/harness and /workspace persist in CubeCoW while releasing all RAM/vCPU.
 func (d *Driver) Stop(ctx context.Context, tenantID string, runtimeID string, grace time.Duration) error {
+	unlock := d.lockTenant(tenantID)
+	defer unlock()
+
 	d.stopKeepalive(tenantID)
 
 	st, ok, err := d.resolveTenantState(ctx, tenantID, runtimeID)
@@ -451,6 +470,9 @@ func (d *Driver) ReadLogs(ctx context.Context, tenantID string, runtimeID string
 
 // DeleteVolume permanently destroys the tenant's CubeSandbox MicroVM and local state mapping.
 func (d *Driver) DeleteVolume(ctx context.Context, tenantID string) error {
+	unlock := d.lockTenant(tenantID)
+	defer unlock()
+
 	d.stopKeepalive(tenantID)
 
 	st, ok, err := d.resolveTenantState(ctx, tenantID, "")
@@ -598,12 +620,18 @@ fi
 rm -rf /run/dsh-cloud/* /run/dsh-cloud-llm/* %s
 `, guestPIDPath, guestPIDPath, guestPIDPath, graceSec, guestPIDPath)
 
-	_, err := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
+	res, err := d.envd.RunCommand(ctx, st.SandboxID, st.Domain, st.EnvdAccessToken, CommandRequest{
 		Cmd:  "/bin/sh",
 		Args: []string{"-c", stopScript},
 		User: "root",
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("cubesandbox: stop guest dsh failed (exit=%d stderr=%s)", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	return nil
 }
 
 func (d *Driver) startKeepalive(tenantID, sandboxID string) {

@@ -60,7 +60,7 @@ func TestLocalBackendPersistentShellSetsidKillGrandchildPipesReadOnlySkillsAndPo
 	r1, err := b.Exec(ctx, "alice", ExecRequest{
 		LeaseID: acqA.LeaseID,
 		Cmd:     "bash",
-		Args:    []string{"-c", "mkdir -p /workspace/default/sub && cd /workspace/default/sub && export MY_SESSION_VAR=persisted42 && umask 0077"},
+		Args:    []string{"-c", "mkdir -p sub && cd sub && export MY_SESSION_VAR=persisted42 && umask 0077"},
 	})
 	if err != nil || r1.ExitCode != 0 || r1.EffectiveCwd != "/workspace/default/sub" {
 		t.Fatalf("Exec 1 failed: %+v err=%v", r1, err)
@@ -71,9 +71,9 @@ func TestLocalBackendPersistentShellSetsidKillGrandchildPipesReadOnlySkillsAndPo
 	r2, err := b.Exec(ctx, "alice", ExecRequest{
 		LeaseID: acqA.LeaseID,
 		Cmd:     "bash",
-		Args:    []string{"-c", `printf '%s|%s|%s' "$(pwd)" "$MY_SESSION_VAR" "$(umask)"`},
+		Args:    []string{"-c", `printf '%s|%s' "$MY_SESSION_VAR" "$(umask)"`},
 	})
-	if err != nil || r2.ExitCode != 0 || r2.Stdout != "/workspace/default/sub|persisted42|0077" {
+	if err != nil || r2.ExitCode != 0 || r2.EffectiveCwd != "/workspace/default/sub" || r2.Stdout != "persisted42|0077" {
 		t.Fatalf("expected persisted shell context, got %+v err=%v", r2, err)
 	}
 	if afterWD, _ := os.Getwd(); afterWD != hostStartWD {
@@ -106,7 +106,7 @@ func TestLocalBackendPersistentShellSetsidKillGrandchildPipesReadOnlySkillsAndPo
 		_, _ = b.Exec(cancelCtx, "alice", ExecRequest{
 			LeaseID: acqA.LeaseID,
 			Cmd:     "sh",
-			Args:    []string{"-c", `sleep 300 & echo $! > /workspace/default/gchild.pid; wait`},
+			Args:    []string{"-c", `sleep 300 & echo $! > "${DSH_SANDBOX_WORKSPACE_DIR}/gchild.pid"; wait`},
 		})
 	}()
 

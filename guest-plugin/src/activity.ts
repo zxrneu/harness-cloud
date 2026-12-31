@@ -41,19 +41,33 @@ type TerminalActivityState = 'idle' | 'busy' | 'unknown'
 async function inspectTerminalBusy(
   terminalController: unknown,
   agent: unknown,
+  hasAgentsService: boolean,
   terminal: { readonly id?: string; readonly state: string },
 ): Promise<boolean> {
   if (terminal.state !== 'running') return false
   const tc = terminalController as {
     inspectActivity?: (agent: unknown, id: string) => Promise<TerminalActivityState> | TerminalActivityState
   }
-  if (typeof tc?.inspectActivity === 'function' && agent !== undefined && typeof terminal.id === 'string' && terminal.id !== '') {
+  const hasInspect = typeof tc?.inspectActivity === 'function' && typeof terminal.id === 'string' && terminal.id !== ''
+  if (agent === undefined && hasAgentsService) {
+    // Orphaned session with no live agent: only block idle sleep if inspectActivity explicitly reports busy.
+    if (hasInspect) {
+      try {
+        const act = await tc.inspectActivity!(undefined, terminal.id!)
+        return act === 'busy'
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
+  if (hasInspect && agent !== undefined) {
     try {
-      const act = await tc.inspectActivity(agent, terminal.id)
+      const act = await tc.inspectActivity!(agent, terminal.id!)
       if (act === 'idle') return false
       return true
     } catch {
-      // Fail closed (treat as busy) if inspection throws transiently.
+      // Fail closed (treat as busy) if inspection throws transiently for a live agent.
       return true
     }
   }
@@ -104,16 +118,28 @@ export async function inspectCloudGuestStatus(ctx: Context): Promise<CloudGuestS
     if (sessions !== undefined) {
       for (const session of sessions.list()) sessionIds.add(session.id)
     }
+    const hasAgentsService = agents !== undefined
+    const pendingChecks: Array<Promise<boolean>> = []
     for (const sessionId of sessionIds) {
       const liveAgent = agentById.get(sessionId)
       for (const terminal of terminalController.list(sessionId)) {
         if (terminal.state !== 'running') continue
-        const busy = await inspectTerminalBusy(terminalController, liveAgent, terminal as { id?: string; state: string })
-        if (busy) {
-          runningTerminals += 1
-        } else {
-          idleTerminals += 1
-        }
+        pendingChecks.push(
+          inspectTerminalBusy(
+            terminalController,
+            liveAgent,
+            hasAgentsService,
+            terminal as { id?: string; state: string },
+          ),
+        )
+      }
+    }
+    const results = await Promise.all(pendingChecks)
+    for (const busy of results) {
+      if (busy) {
+        runningTerminals += 1
+      } else {
+        idleTerminals += 1
       }
     }
   }

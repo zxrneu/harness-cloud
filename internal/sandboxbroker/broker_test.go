@@ -136,7 +136,7 @@ func TestBrokerWarmPoolSub200msClaimAndIrreversibleSingleTenantTaint(t *testing.
 	execRes, err := b.Exec(ctx, "alice", ExecRequest{
 		LeaseID: acqAlice.LeaseID,
 		Cmd:     "bash",
-		Args:    []string{"-c", "echo ALICE_SECRET_DATA > /workspace/default/alice.txt && cat /opt/skills/SKILL.md"},
+		Args:    []string{"-c", `echo ALICE_SECRET_DATA > "${DSH_SANDBOX_WORKSPACE_DIR}/alice.txt" && cat "${DSH_SANDBOX_SKILLS_DIR}/SKILL.md"`},
 	})
 	if err != nil || execRes.ExitCode != 0 || !strings.Contains(execRes.Stdout, "demo skill") {
 		t.Fatalf("Exec alice failed: %+v err=%v", execRes, err)
@@ -177,7 +177,7 @@ func TestBrokerWarmPoolSub200msClaimAndIrreversibleSingleTenantTaint(t *testing.
 	bobCheck, err := b.Exec(ctx, "bob", ExecRequest{
 		LeaseID: acqBob.LeaseID,
 		Cmd:     "bash",
-		Args:    []string{"-c", "ls -la /workspace/default"},
+		Args:    []string{"-c", `ls -la "${DSH_SANDBOX_WORKSPACE_DIR}"`},
 	})
 	if err != nil || strings.Contains(bobCheck.Stdout, "alice.txt") {
 		t.Fatalf("Bob saw Alice's workspace file: %+v err=%v", bobCheck, err)
@@ -342,7 +342,7 @@ func TestBrokerFourStateLifecycleBusyPTYGateDestroyTTLColdRebuildAndReconcile(t 
 	if res, err := b.Exec(ctx, "alice", ExecRequest{
 		LeaseID: acq.LeaseID,
 		Cmd:     "bash",
-		Args:    []string{"-c", "echo PERSIST_ME > /workspace/default/keep.txt && echo EPHEMERAL > /tmp/gone.txt"},
+		Args:    []string{"-c", `echo PERSIST_ME > "${DSH_SANDBOX_WORKSPACE_DIR}/keep.txt" && echo EPHEMERAL > "${DSH_SANDBOX_TMP_DIR}/gone.txt"`},
 	}); err != nil || res.ExitCode != 0 {
 		t.Fatalf("seed files: %+v err=%v", res, err)
 	}
@@ -419,7 +419,7 @@ func TestBrokerFourStateLifecycleBusyPTYGateDestroyTTLColdRebuildAndReconcile(t 
 	verifyRes, err := b.Exec(ctx, "alice", ExecRequest{
 		LeaseID: rebuilt.LeaseID,
 		Cmd:     "bash",
-		Args:    []string{"-c", "cat /workspace/default/keep.txt && test ! -e /tmp/gone.txt"},
+		Args:    []string{"-c", `cat "${DSH_SANDBOX_WORKSPACE_DIR}/keep.txt" && test ! -e "${DSH_SANDBOX_TMP_DIR}/gone.txt"`},
 	})
 	if err != nil || verifyRes.ExitCode != 0 || strings.TrimSpace(verifyRes.Stdout) != "PERSIST_ME" {
 		t.Fatalf("expected /workspace preserved and /tmp reset after ColdRebuilt: %+v err=%v", verifyRes, err)

@@ -106,6 +106,61 @@ func (b *Broker) handlePTYActivity(w http.ResponseWriter, r *http.Request, authe
 	httputil.WriteJSON(w, http.StatusOK, snap)
 }
 
+var (
+	// ErrInvalidPTYShell indicates the requested PTY shell is not on the interactive shell allowlist.
+	ErrInvalidPTYShell = errors.New("sandboxbroker: unsupported pty shell")
+	// ErrInvalidPTYTerm indicates the requested PTY TERM value contains disallowed characters.
+	ErrInvalidPTYTerm = errors.New("sandboxbroker: invalid pty term value")
+)
+
+var allowedPTYShells = map[string]string{
+	"/bin/bash":     "/bin/bash",
+	"/usr/bin/bash": "/usr/bin/bash",
+	"bash":          "/bin/bash",
+	"/bin/sh":       "/bin/sh",
+	"/usr/bin/sh":   "/usr/bin/sh",
+	"sh":            "/bin/sh",
+	"/bin/zsh":      "/bin/zsh",
+	"/usr/bin/zsh":  "/usr/bin/zsh",
+	"zsh":           "/bin/zsh",
+	"/bin/dash":     "/bin/dash",
+	"/usr/bin/dash": "/usr/bin/dash",
+	"dash":          "/bin/dash",
+	"/bin/ash":      "/bin/ash",
+	"/usr/bin/ash":  "/usr/bin/ash",
+	"ash":           "/bin/ash",
+}
+
+func validateAllowedPTYShell(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	canonical, ok := allowedPTYShells[trimmed]
+	if !ok {
+		return "", ErrInvalidPTYShell
+	}
+	return canonical, nil
+}
+
+func validatePTYTerm(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > 64 {
+		return "", ErrInvalidPTYTerm
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '+' {
+			continue
+		}
+		return "", ErrInvalidPTYTerm
+	}
+	return trimmed, nil
+}
+
 func (b *Broker) handlePTYWebSocket(w http.ResponseWriter, r *http.Request, authedTenantID string) {
 	if r.Method != http.MethodGet {
 		httputil.WriteAPIError(w, http.StatusMethodNotAllowed, httputil.ErrCodeMethodNotAllowed, "method not allowed")
@@ -119,8 +174,16 @@ func (b *Broker) handlePTYWebSocket(w http.ResponseWriter, r *http.Request, auth
 	cols := clampPTYDim(q.Get("cols"), 80)
 	rows := clampPTYDim(q.Get("rows"), 24)
 	cwd := strings.TrimSpace(q.Get("cwd"))
-	shellBin := strings.TrimSpace(q.Get("shell"))
-	termType := strings.TrimSpace(q.Get("term"))
+	shellBin, shellErr := validateAllowedPTYShell(q.Get("shell"))
+	if shellErr != nil {
+		writeBrokerError(w, shellErr)
+		return
+	}
+	termType, termErr := validatePTYTerm(q.Get("term"))
+	if termErr != nil {
+		writeBrokerError(w, termErr)
+		return
+	}
 
 	// Open PTY BEFORE hijacking the HTTP connection so any authz/lease/backend errors return clean JSON HTTP responses!
 	ptyHandle, err := b.OpenPTY(r.Context(), authedTenantID, leaseID, PTYOpenSpec{

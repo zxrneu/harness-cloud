@@ -116,6 +116,7 @@ func TestSandboxEgressTokensScopesAndCredentialInjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	p.SetAllowPrivateEgress(true)
 	p.SetHMACSecret("resident-host-hmac-secret")
 
 	// Mint lease-bound dsh_st_* token scoped ONLY to git:github and connector:jira (NO llm scope!).
@@ -168,16 +169,235 @@ func TestSandboxEgressTokensScopesAndCredentialInjection(t *testing.T) {
 		t.Fatalf("expected 401 immediately after RevokeSandboxTokens, got %d", rec.Code)
 	}
 
-	// 5. Resident multi-tenant host authenticates via replay-bounded HMAC to invoke tenant BYOK without seeing real key.
+	// 5. Resident multi-tenant host authenticates via replay-bounded HMAC (query + body digest + nonce).
 	now := time.Now().Unix()
 	byokPath := "/internal/llm/byok/my-openai/chat/completions"
-	req = httptest.NewRequest(http.MethodPost, byokPath, strings.NewReader(`{"model":"gpt-4o"}`))
+	byokBody := `{"model":"gpt-4o"}`
+	bodyHash := SHA256Hex([]byte(byokBody))
+	nonce := "nonce-byok-1"
+	req = httptest.NewRequest(http.MethodPost, byokPath, strings.NewReader(byokBody))
 	req.Header.Set(HeaderHMACTenantID, "alice")
 	req.Header.Set(HeaderHMACTimestamp, strconv.FormatInt(now, 10))
-	req.Header.Set(HeaderHMACSignature, SignInternalHMAC("resident-host-hmac-secret", http.MethodPost, byokPath, "alice", now))
+	req.Header.Set(HeaderHMACNonce, nonce)
+	req.Header.Set(HeaderHMACBodySHA256, bodyHash)
+	req.Header.Set(HeaderHMACSignature, SignInternalHMAC("resident-host-hmac-secret", http.MethodPost, byokPath, "", "alice", now, nonce, bodyHash))
 	rec = httptest.NewRecorder()
 	p.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || gotBYOKAuth != "Bearer sk-real-byok-key" {
 		t.Fatalf("expected BYOK HMAC 200 + real key injected, got code=%d auth=%q body=%s", rec.Code, gotBYOKAuth, rec.Body.String())
+	}
+}
+
+func TestEgressSSRFBlockingAndForbiddenHeaders(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "ssrf.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.EnsureTenant(ctx, store.TenantRecord{TenantID: "alice", NodeID: "n1", Driver: "local"}); err != nil {
+		t.Fatalf("EnsureTenant: %v", err)
+	}
+
+	upstreamHit := false
+	var gotCustomHeader string
+	loopbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHit = true
+		gotCustomHeader = r.Header.Get("X-Custom-Auth")
+		_, _ = io.WriteString(w, "reached")
+	}))
+	defer loopbackSrv.Close()
+
+	// Default proxy MUST have SSRF protection enabled (allowPrivateEgress == false).
+	p, err := New(loopbackSrv.URL, "master-key", st)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sbxTok, err := p.IssueSandboxToken(sandboxbroker.EgressTokenIssueRequest{
+		TenantID:  "alice",
+		SessionID: "s1",
+		SandboxID: "sbx-ssrf",
+		LeaseID:   "lease-ssrf",
+		Scopes:    []string{"*"},
+		ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("IssueSandboxToken: %v", err)
+	}
+
+	ssrfTargets := []struct {
+		name    string
+		baseURL string
+	}{
+		{"loopback-v4", loopbackSrv.URL},
+		{"cloud-metadata", "http://169.254.169.254"},
+		{"rfc1918-private", "http://10.0.0.1"},
+		{"cgnat-metadata", "http://100.100.100.200"},
+		{"file-scheme", "file:///etc/passwd"},
+		{"gopher-scheme", "gopher://example.com:70/1"},
+	}
+	for _, tc := range ssrfTargets {
+		if _, err := st.UpsertTenantSecret(ctx, store.TenantSecretRecord{
+			TenantID: "alice", Kind: store.TenantSecretKindEgress, Name: tc.name,
+			Protocol: "bearer", BaseURL: tc.baseURL, SecretValue: "secret", Enabled: true,
+		}); err != nil {
+			t.Fatalf("UpsertTenantSecret %s: %v", tc.name, err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/internal/egress/connector/"+tc.name+"/probe", nil)
+		req.Header.Set("Authorization", "Bearer "+sbxTok)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("SSRF target %s (%s): expected 403 Forbidden, got %d body=%s", tc.name, tc.baseURL, rec.Code, rec.Body.String())
+		}
+	}
+	// Also verify BYOK blocks loopback/metadata targets!
+	if _, err := st.UpsertTenantSecret(ctx, store.TenantSecretRecord{
+		TenantID: "alice", Kind: store.TenantSecretKindBYOK, Name: "evil-byok",
+		Protocol: "openai-completions", BaseURL: loopbackSrv.URL + "/v1", SecretValue: "sk-evil", Enabled: true,
+	}); err != nil {
+		t.Fatalf("UpsertTenantSecret evil-byok: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/internal/llm/byok/evil-byok/chat/completions", strings.NewReader(`{"model":"x"}`))
+	req.Header.Set("Authorization", "Bearer "+sbxTok)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("BYOK SSRF loopback target: expected 403 Forbidden, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if upstreamHit {
+		t.Fatalf("SSRF guard failed: loopback upstream server was reached!")
+	}
+
+	// Now allow private egress solely to verify custom header allow/deny enforcement against loopbackSrv.
+	p.SetAllowPrivateEgress(true)
+	forbiddenHeaders := []string{
+		"Host",
+		"host",
+		"Content-Length",
+		"Transfer-Encoding",
+		"Connection",
+		"X-Forwarded-For",
+		"X-DSH-Tenant-ID",
+		"Proxy-Authorization",
+		"Bad Header",
+		"Injected\r\nX-Evil: 1",
+	}
+	for i, badHdr := range forbiddenHeaders {
+		name := "badhdr-" + strconv.Itoa(i)
+		if _, err := st.UpsertTenantSecret(ctx, store.TenantSecretRecord{
+			TenantID: "alice", Kind: store.TenantSecretKindEgress, Name: name,
+			Protocol: "header", BaseURL: loopbackSrv.URL, SecretValue: "val",
+			Metadata: map[string]string{"header": badHdr}, Enabled: true,
+		}); err != nil {
+			t.Fatalf("UpsertTenantSecret %s: %v", name, err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/internal/egress/connector/"+name+"/test", nil)
+		req.Header.Set("Authorization", "Bearer "+sbxTok)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("forbidden header %q: expected 400 Bad Request, got %d body=%s", badHdr, rec.Code, rec.Body.String())
+		}
+	}
+	if upstreamHit {
+		t.Fatalf("forbidden header request should not reach upstream server")
+	}
+
+	// Valid custom header succeeds and injects the secret.
+	if _, err := st.UpsertTenantSecret(ctx, store.TenantSecretRecord{
+		TenantID: "alice", Kind: store.TenantSecretKindEgress, Name: "goodhdr",
+		Protocol: "header", BaseURL: loopbackSrv.URL, SecretValue: "custom-secret-val",
+		Metadata: map[string]string{"header": "X-Custom-Auth"}, Enabled: true,
+	}); err != nil {
+		t.Fatalf("UpsertTenantSecret goodhdr: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/internal/egress/connector/goodhdr/test", nil)
+	req.Header.Set("Authorization", "Bearer "+sbxTok)
+	rec = httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || gotCustomHeader != "custom-secret-val" {
+		t.Fatalf("valid custom header failed: code=%d got=%q body=%s", rec.Code, gotCustomHeader, rec.Body.String())
+	}
+}
+
+func TestInternalHMACQueryBodyTamperingAndNonceReplay(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "hmac.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.EnsureTenant(ctx, store.TenantRecord{TenantID: "alice", NodeID: "n1", Driver: "local"}); err != nil {
+		t.Fatalf("EnsureTenant: %v", err)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(HeaderHMACSignature) != "" || r.Header.Get(HeaderHMACNonce) != "" {
+			t.Errorf("internal HMAC headers leaked to upstream!")
+		}
+		_, _ = io.WriteString(w, "ok:"+r.URL.RawQuery)
+	}))
+	defer upstream.Close()
+
+	if _, err := st.UpsertTenantSecret(ctx, store.TenantSecretRecord{
+		TenantID: "alice", Kind: store.TenantSecretKindEgress, Name: "svc",
+		Protocol: "bearer", BaseURL: upstream.URL, SecretValue: "tok", Enabled: true,
+	}); err != nil {
+		t.Fatalf("UpsertTenantSecret: %v", err)
+	}
+
+	p, err := New(upstream.URL, "master-key", st)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	p.SetAllowPrivateEgress(true)
+	secret := "super-hmac-secret"
+	p.SetHMACSecret(secret)
+
+	makeSigned := func(targetURL, body, nonce string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, targetURL, strings.NewReader(body))
+		now := time.Now().Unix()
+		bodyHash := SHA256Hex([]byte(body))
+		req.Header.Set(HeaderHMACTenantID, "alice")
+		req.Header.Set(HeaderHMACTimestamp, strconv.FormatInt(now, 10))
+		req.Header.Set(HeaderHMACNonce, nonce)
+		req.Header.Set(HeaderHMACBodySHA256, bodyHash)
+		req.Header.Set(HeaderHMACSignature, SignInternalHMAC(secret, http.MethodPost, req.URL.Path, req.URL.RawQuery, "alice", now, nonce, bodyHash))
+		return req
+	}
+
+	// 1. Valid request succeeds.
+	req1 := makeSigned("/internal/egress/connector/svc/items?op=read", `{"a":1}`, "nonce-1")
+	rec1 := httptest.NewRecorder()
+	p.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || rec1.Body.String() != "ok:op=read" {
+		t.Fatalf("expected valid signed request 200, got %d %q", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Exact replay with same nonce MUST be rejected with 401!
+	reqReplay := makeSigned("/internal/egress/connector/svc/items?op=read", `{"a":1}`, "nonce-1")
+	recReplay := httptest.NewRecorder()
+	p.ServeHTTP(recReplay, reqReplay)
+	if recReplay.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on HMAC nonce replay, got %d", recReplay.Code)
+	}
+
+	// 3. Query string tampering MUST be rejected with 401!
+	reqTamperQ := makeSigned("/internal/egress/connector/svc/items?op=read", `{"a":1}`, "nonce-2")
+	reqTamperQ.URL.RawQuery = "op=delete"
+	recTamperQ := httptest.NewRecorder()
+	p.ServeHTTP(recTamperQ, reqTamperQ)
+	if recTamperQ.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on query tampering, got %d", recTamperQ.Code)
+	}
+
+	// 4. Body tampering MUST be rejected with 401!
+	reqTamperB := makeSigned("/internal/egress/connector/svc/items?op=read", `{"a":1}`, "nonce-3")
+	reqTamperB.Body = io.NopCloser(strings.NewReader(`{"a":999}`))
+	recTamperB := httptest.NewRecorder()
+	p.ServeHTTP(recTamperB, reqTamperB)
+	if recTamperB.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on body tampering, got %d", recTamperB.Code)
 	}
 }
