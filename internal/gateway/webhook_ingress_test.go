@@ -197,7 +197,11 @@ func TestSuperAgentWebhookGitHubAndFeishu(t *testing.T) {
 		t.Fatalf("ListAllSuperAgentSettings gitlab secret = %q, want %q", allSettings["repo-bot"].GitLabWebhookSecret, "gl-super-token")
 	}
 
-	// 9. When FeishuEncryptKey is configured, unsigned Feishu requests MUST be rejected with 401.
+	// 9. When FeishuEncryptKey is configured:
+	//    - Plaintext unsigned requests MUST be rejected with 401.
+	//    - Encrypted url_verification without X-Lark-Signature (real Feishu console handshake) succeeds with 200.
+	//    - Encrypted url_verification with an invalid X-Lark-Signature MUST be rejected with 401.
+	//    - Encrypted non-challenge events without X-Lark-Signature MUST be rejected with 401.
 	if _, err := st.UpsertSuperAgentSettings(ctx, store.SuperAgentSettingsRecord{
 		TenantID:                "repo-bot",
 		WebhookEnabled:          true,
@@ -213,6 +217,39 @@ func TestSuperAgentWebhookGitHubAndFeishu(t *testing.T) {
 	recFSUnsigned := httptest.NewRecorder()
 	mux.ServeHTTP(recFSUnsigned, reqFSUnsigned)
 	if recFSUnsigned.Code != http.StatusUnauthorized {
-		t.Fatalf("unsigned feishu webhook with encrypt key = %d, want 401", recFSUnsigned.Code)
+		t.Fatalf("unsigned plaintext feishu webhook with encrypt key = %d, want 401", recFSUnsigned.Code)
+	}
+
+	encChallengeNoSig, _ := json.Marshal(map[string]string{
+		"encrypt": encryptFeishu("fs-encrypt-key-secret", []byte(`{"type":"url_verification","token":"fs-verify-token","challenge":"chal-nosig"}`)),
+	})
+	reqFSNoSigChal := httptest.NewRequest(http.MethodPost, "/webhooks/superagent/repo-bot/feishu", bytes.NewReader(encChallengeNoSig))
+	recFSNoSigChal := httptest.NewRecorder()
+	mux.ServeHTTP(recFSNoSigChal, reqFSNoSigChal)
+	if recFSNoSigChal.Code != http.StatusOK {
+		t.Fatalf("unsigned encrypted feishu url_verification = %d, want 200 body=%s", recFSNoSigChal.Code, recFSNoSigChal.Body.String())
+	}
+	var noSigChalResp map[string]string
+	_ = json.Unmarshal(recFSNoSigChal.Body.Bytes(), &noSigChalResp)
+	if noSigChalResp["challenge"] != "chal-nosig" {
+		t.Fatalf("unexpected unsigned encrypted challenge response: %+v", noSigChalResp)
+	}
+
+	reqFSBadSigChal := httptest.NewRequest(http.MethodPost, "/webhooks/superagent/repo-bot/feishu", bytes.NewReader(encChallengeNoSig))
+	reqFSBadSigChal.Header.Set("X-Lark-Signature", "deadbeef")
+	recFSBadSigChal := httptest.NewRecorder()
+	mux.ServeHTTP(recFSBadSigChal, reqFSBadSigChal)
+	if recFSBadSigChal.Code != http.StatusUnauthorized {
+		t.Fatalf("bad-sig encrypted feishu url_verification = %d, want 401", recFSBadSigChal.Code)
+	}
+
+	encEventNoSig, _ := json.Marshal(map[string]string{
+		"encrypt": encryptFeishu("fs-encrypt-key-secret", []byte(`{"schema":"2.0","header":{"event_id":"ev-nosig","event_type":"im.message.receive_v1","token":"fs-verify-token"}}`)),
+	})
+	reqFSNoSigEvent := httptest.NewRequest(http.MethodPost, "/webhooks/superagent/repo-bot/feishu", bytes.NewReader(encEventNoSig))
+	recFSNoSigEvent := httptest.NewRecorder()
+	mux.ServeHTTP(recFSNoSigEvent, reqFSNoSigEvent)
+	if recFSNoSigEvent.Code != http.StatusUnauthorized {
+		t.Fatalf("unsigned encrypted feishu event = %d, want 401 body=%s", recFSNoSigEvent.Code, recFSNoSigEvent.Body.String())
 	}
 }

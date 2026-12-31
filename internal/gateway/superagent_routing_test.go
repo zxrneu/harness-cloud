@@ -305,9 +305,15 @@ func TestSuperAgentRoutingOwnerAndCollaboratorRoles(t *testing.T) {
 		t.Fatalf("mallory _status = %d, want 403", recStatusMallory.Code)
 	}
 
-	// 9. GET /orchestrator/api/* is classified as a passive background poll; POST is not.
+	// 9. GET /orchestrator/api/* without X-Orchestrator-Interactive: 1 is a passive background poll;
+	//    interactive GET navigation (with X-Orchestrator-Interactive: 1) and POST mutations are active.
 	if !isPassiveBackgroundPoll(httptest.NewRequest(http.MethodGet, "/orchestrator/api/state", nil), "/orchestrator/api/state") {
-		t.Fatalf("expected GET /orchestrator/api/state to be a passive background poll")
+		t.Fatalf("expected GET /orchestrator/api/state without interactive header to be a passive background poll")
+	}
+	reqInteractiveGet := httptest.NewRequest(http.MethodGet, "/orchestrator/api/tickets", nil)
+	reqInteractiveGet.Header.Set("X-Orchestrator-Interactive", "1")
+	if isPassiveBackgroundPoll(reqInteractiveGet, "/orchestrator/api/tickets") {
+		t.Fatalf("expected interactive GET /orchestrator/api/tickets NOT to be a passive background poll")
 	}
 	if isPassiveBackgroundPoll(httptest.NewRequest(http.MethodPost, "/orchestrator/api/tickets/t1/retry", nil), "/orchestrator/api/tickets/t1/retry") {
 		t.Fatalf("expected POST /orchestrator/api/tickets/t1/retry NOT to be a passive background poll")

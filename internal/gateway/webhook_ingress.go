@@ -221,20 +221,34 @@ func (p *Proxy) handleFeishuWebhook(w http.ResponseWriter, r *http.Request, tena
 		Encrypt string `json:"encrypt"`
 	}
 	hasEncryptedBody := json.Unmarshal(rawBody, &encEnv) == nil && strings.TrimSpace(encEnv.Encrypt) != ""
+	hasSigHeaders := sig != "" || tsHeader != "" || nonce != ""
+	unsignedEncryptedChallengeOnly := false
 
-	// Whenever encryptKey is configured, require a valid X-Lark-Signature before any decryption
-	// (preventing signature-omission bypasses, timestamp replay, and AES-CBC padding oracles).
+	// Whenever encryptKey is configured:
+	// - Plaintext requests are always rejected (Feishu always encrypts when Encrypt Key is set).
+	// - Signed requests must pass X-Lark-Signature + clock skew + nonce replay checks before decryption.
+	// - Unsigned encrypted requests are only allowed for Feishu's console `url_verification` handshake
+	//   (which omits X-Lark-Signature headers in Feishu Open Platform); all non-challenge events still
+	//   require a valid signature, and every failure returns the same 401 to avoid padding-oracle signals.
 	if encryptKey != "" {
-		if !verifyFeishuSignature(tsHeader, nonce, encryptKey, rawBody, sig) {
+		if !hasEncryptedBody {
 			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu webhook authentication")
 			return
 		}
-		nonceKey := "fs-nonce:" + tenantID + ":" + tsHeader + ":" + nonce
-		if p.hasSeenWebhook(nonceKey) {
-			httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "replayed feishu webhook request")
-			return
+		if hasSigHeaders {
+			if !verifyFeishuSignature(tsHeader, nonce, encryptKey, rawBody, sig) {
+				httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu webhook authentication")
+				return
+			}
+			nonceKey := "fs-nonce:" + tenantID + ":" + tsHeader + ":" + nonce
+			if p.hasSeenWebhook(nonceKey) {
+				httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "replayed feishu webhook request")
+				return
+			}
+			p.markWebhookSeen(nonceKey)
+		} else {
+			unsignedEncryptedChallengeOnly = true
 		}
-		p.markWebhookSeen(nonceKey)
 	} else if hasEncryptedBody {
 		httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu webhook authentication")
 		return
@@ -287,6 +301,10 @@ func (p *Proxy) handleFeishuWebhook(w http.ResponseWriter, r *http.Request, tena
 		httputil.WriteJSON(w, http.StatusOK, map[string]string{
 			"challenge": evt.Challenge,
 		})
+		return
+	}
+	if unsignedEncryptedChallengeOnly {
+		httputil.WriteAPIError(w, http.StatusUnauthorized, httputil.ErrCodeUnauthorized, "invalid feishu webhook authentication")
 		return
 	}
 
@@ -383,15 +401,19 @@ func decryptFeishuPayload(encryptKey, encoded string) ([]byte, error) {
 	src := cipherText[aes.BlockSize:]
 	plain := make([]byte, len(src))
 	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plain, src)
-	// Strip PKCS#7 padding safely.
+	// Strip PKCS#7 padding in constant time over the final AES block to avoid timing side-channels.
 	padLen := int(plain[len(plain)-1])
-	if padLen == 0 || padLen > aes.BlockSize || padLen > len(plain) {
-		return nil, errors.New("invalid pkcs7 padding")
+	validPad := subtle.ConstantTimeLessOrEq(1, padLen) & subtle.ConstantTimeLessOrEq(padLen, aes.BlockSize)
+	blockStart := len(plain) - aes.BlockSize
+	for i := 0; i < aes.BlockSize; i++ {
+		distFromEnd := aes.BlockSize - i // 16..1
+		inPad := subtle.ConstantTimeLessOrEq(distFromEnd, padLen)
+		byteOK := subtle.ConstantTimeByteEq(plain[blockStart+i], byte(padLen))
+		// If inPad == 1, byteOK must be 1; if inPad == 0, ignore byteOK.
+		validPad &= (1 - inPad) | byteOK
 	}
-	for i := len(plain) - padLen; i < len(plain); i++ {
-		if int(plain[i]) != padLen {
-			return nil, errors.New("invalid pkcs7 padding byte")
-		}
+	if validPad != 1 {
+		return nil, errors.New("invalid pkcs7 padding")
 	}
 	return plain[:len(plain)-padLen], nil
 }

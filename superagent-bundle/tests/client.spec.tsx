@@ -143,3 +143,40 @@ it('tells a dsh-superagent that does not answer from a record it does not have, 
   expect(await failure(async () => Response.json({ error: 'Unknown ticket', code: 'unknownTicket' }, { status: 404 }))).toEqual({
     message: 'user unknownTicket', status: 404, missing: true, unreachable: false })
 })
+
+it('marks initial, navigation, and manual reloads as interactive while keeping timer and visibility polls passive', async () => {
+  vi.useFakeTimers()
+  const interactiveFlags: boolean[] = []
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    interactiveFlags.push(headers['x-orchestrator-interactive'] === '1')
+    return Response.json({ items: [], total: 0 })
+  }))
+  const messages = { offline: 'offline', notRunning: 'not running', serverError: (status: number) => `server ${status}`,
+    requestFailed: (status: number) => `request ${status}`, setup: () => 'setup', user: ({ code }: { code: string }) => code }
+  const call = caller(() => messages)
+  let setFilter = (_v: string) => {}
+  let reloadNow = async () => {}
+  function Harness() {
+    const [filter, update] = useState('open')
+    setFilter = update
+    const { reload } = usePoll(() => call('GET tickets', { query: { state: filter } }), [filter], 1000)
+    reloadNow = reload
+    return null
+  }
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  // 1. Initial mount -> interactive
+  await act(async () => { root.render(<Harness />) })
+  // 2. Periodic background timer -> passive
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+  // 3. Filter/route change -> interactive
+  await act(async () => { setFilter('closed') })
+  // 4. Manual reload -> interactive
+  await act(async () => { await reloadNow() })
+  // 5. Visibility change -> passive
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  expect(interactiveFlags).toEqual([true, false, true, true, false])
+  act(() => { root.unmount() })
+  vi.useRealTimers()
+})

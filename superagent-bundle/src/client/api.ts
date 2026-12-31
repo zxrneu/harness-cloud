@@ -28,16 +28,20 @@ export interface ApiMessages {
   user: (failure: UserFailure) => string
 }
 const isUserError = (code: unknown): code is UserErrorCode => typeof code === 'string' && Object.hasOwn(USER_ERRORS, code)
+let backgroundPollDepth = 0
 
 /** Calls one management endpoint; the `x-orchestrator-request` header marks the request as originating from this page. */
 async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown): Promise<T> {
   let response: Response
   const json = body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
+  const interactive = (method === 'GET' || method === 'HEAD') && backgroundPollDepth === 0
+    ? { 'x-orchestrator-interactive': '1' }
+    : {}
   try {
     const endpoint = typeof document !== 'undefined' && document.baseURI
       ? new URL(`orchestrator/api/${path}`, document.baseURI).toString()
       : `/orchestrator/api/${path}`
-    response = await fetch(endpoint, { method, ...json, headers: { 'x-orchestrator-request': '1', ...json.headers } })
+    response = await fetch(endpoint, { method, ...json, headers: { 'x-orchestrator-request': '1', ...interactive, ...json.headers } })
   } catch {
     throw new ApiError(messages.offline, 0, { unreachable: true })
   }
@@ -77,21 +81,28 @@ export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], int
     let timer: ReturnType<typeof setTimeout> | undefined
     // Serialize requests so a manual reload after a mutation runs after the current poll finishes.
     let queue = Promise.resolve()
-    const once = async () => {
+    const once = async (background: boolean) => {
       clearTimeout(timer)
       try {
-        const value = await loader.current()
+        let pending: Promise<T>
+        if (background) backgroundPollDepth++
+        try {
+          pending = loader.current()
+        } finally {
+          if (background) backgroundPollDepth--
+        }
+        const value = await pending
         if (active) setState(previous => same(previous.data, value) ? previous.error ? { data: previous.data as T } : previous : { data: value })
       } catch (failure) {
         if (active) setState(previous => ({ ...previous, error: failure instanceof Error ? failure : new Error(String(failure)) }))
       } finally {
-        if (active) timer = setTimeout(run, document.hidden ? intervalMs * HIDDEN_FACTOR : intervalMs)
+        if (active) timer = setTimeout(() => { void run(true) }, document.hidden ? intervalMs * HIDDEN_FACTOR : intervalMs)
       }
     }
-    const run = () => (queue = queue.then(once))
-    const shown = () => { if (!document.hidden) void run() }
-    refresh.current = run
-    void run()
+    const run = (background: boolean) => (queue = queue.then(() => once(background)))
+    const shown = () => { if (!document.hidden) void run(true) }
+    refresh.current = () => run(false)
+    void run(false)
     document.addEventListener('visibilitychange', shown)
     return () => { active = false; clearTimeout(timer); document.removeEventListener('visibilitychange', shown) }
     // eslint-disable-next-line react-hooks/exhaustive-deps

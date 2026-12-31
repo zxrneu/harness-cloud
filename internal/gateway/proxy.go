@@ -966,10 +966,14 @@ func isWebSocketUpgrade(r *http.Request) bool {
 // scale-to-zero.
 func isPassiveBackgroundPoll(r *http.Request, strippedPath string) bool {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		if strippedPath == "/api/experimental-inspector/bootstrap" ||
-			strippedPath == "/orchestrator/api" ||
-			strings.HasPrefix(strippedPath, "/orchestrator/api/") {
+		if strippedPath == "/api/experimental-inspector/bootstrap" {
 			return true
+		}
+		if strippedPath == "/orchestrator/api" || strings.HasPrefix(strippedPath, "/orchestrator/api/") {
+			// Active user navigation, search, and manual reloads in the Super-agent UI set
+			// X-Orchestrator-Interactive: 1 so browsing refreshes LastTrafficAt, while periodic
+			// background polls (and older clients omitting the header) remain passive.
+			return strings.TrimSpace(r.Header.Get("X-Orchestrator-Interactive")) != "1"
 		}
 	}
 	switch strippedPath {
