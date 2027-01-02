@@ -26,11 +26,15 @@ if [[ -d "${CLOUD_GUEST_SRC}" ]]; then
   fi
 fi
 
-BROWSER_BRIDGE_LINK="${PROFILE_SCOPE_DIR}/dsh-browser-bridge"
-BROWSER_BRIDGE_SRC="${DSH_CLOUD_ROOT}/dsh-browser-bridge/plugin"
-if [[ -d "${BROWSER_BRIDGE_SRC}" ]]; then
+PROFILE_NODE_MODULES="${DSH_HOME}/profiles/web/node_modules"
+BROWSER_BRIDGE_LINK="${PROFILE_NODE_MODULES}/dsh-browser-bridge"
+BROWSER_BRIDGE_SRC="${DSH_CLOUD_ROOT}/dsh-browser-bridge"
+if [[ -L "${PROFILE_SCOPE_DIR}/dsh-browser-bridge" ]]; then
+  rm -f "${PROFILE_SCOPE_DIR}/dsh-browser-bridge"
+fi
+if [[ "${DSH_CLOUD_BROWSER_BRIDGE_DISABLED:-0}" != "1" && -f "${BROWSER_BRIDGE_SRC}/package.json" ]]; then
   if [[ ! -L "${BROWSER_BRIDGE_LINK}" && ! -e "${BROWSER_BRIDGE_LINK}" ]] || [[ -L "${BROWSER_BRIDGE_LINK}" && ! -e "${BROWSER_BRIDGE_LINK}" ]]; then
-    mkdir -p "${PROFILE_SCOPE_DIR}"
+    mkdir -p "${PROFILE_NODE_MODULES}"
     ln -sfn "${BROWSER_BRIDGE_SRC}" "${BROWSER_BRIDGE_LINK}"
   fi
 else

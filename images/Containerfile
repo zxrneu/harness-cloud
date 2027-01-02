@@ -132,7 +132,10 @@ COPY apps/web/dist ./apps/web/dist
 COPY --from=dsh_cloud images/entrypoint.sh /usr/local/bin/dsh-cloud-entrypoint
 COPY --from=dsh_cloud images/cloud-guest.patch.yml /opt/dsh-cloud/images/cloud-guest.patch.yml
 COPY --from=dsh_cloud guest-plugin /opt/dsh-cloud/guest-plugin
-COPY --from=dsh_cloud dsh-browser-bridge/plugin /opt/dsh-cloud/dsh-browser-bridge/plugin
+COPY --from=dsh_cloud dsh-browser-bridge/package.json dsh-browser-bridge/cordis.patch.yml dsh-browser-bridge/icon.svg dsh-browser-bridge/README.md dsh-browser-bridge/README.zh.md dsh-browser-bridge/LICENSE /opt/dsh-cloud/dsh-browser-bridge/
+COPY --from=dsh_cloud dsh-browser-bridge/lib /opt/dsh-cloud/dsh-browser-bridge/lib
+COPY --from=dsh_cloud dsh-browser-bridge/assets /opt/dsh-cloud/dsh-browser-bridge/assets
+COPY --from=dsh_cloud dsh-browser-bridge/locale /opt/dsh-cloud/dsh-browser-bridge/locale
 
 RUN chmod 0755 /usr/local/bin/dsh-cloud-entrypoint
 

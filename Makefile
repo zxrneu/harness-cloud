@@ -35,11 +35,15 @@ test-js: build-admin-ui test-browser-bridge
 	$(NODE) --test internal/admin/frontend/tests/*.test.mjs
 
 test-browser-bridge:
+	@if [ ! -f dsh-browser-bridge/package.json ]; then \
+		echo "dsh-browser-bridge submodule is not initialized; run: git submodule update --init --recursive" >&2; \
+		exit 1; \
+	fi
 	$(NODE) dsh-browser-bridge/scripts/sync-shared.mjs --check
 	$(NODE) dsh-browser-bridge/scripts/pack-extension.mjs --check
 	$(NODE) --test dsh-browser-bridge/packages/protocol/tests/*.test.mjs
 	$(NODE) --test dsh-browser-bridge/extension/tests/*.test.mjs
-	$(NODE) --test dsh-browser-bridge/plugin/tests/*.test.mjs
+	$(NODE) --test dsh-browser-bridge/tests/*.test.mjs
 
 check-admin-assets: build-admin-ui
 	git diff --exit-code internal/admin/assets

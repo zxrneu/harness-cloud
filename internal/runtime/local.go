@@ -100,17 +100,22 @@ func (d *LocalProcessDriver) Start(_ context.Context, spec StartSpec) (*Instance
 			return nil, fmt.Errorf("local: symlink cloud-guest: %w", err)
 		}
 	}
-	browserBridgeSrc := filepath.Join(cloudRoot, "dsh-browser-bridge", "plugin")
+	browserBridgeSrc := filepath.Join(cloudRoot, "dsh-browser-bridge")
 	browserBridgeAvailable := false
-	if fi, statErr := os.Stat(browserBridgeSrc); statErr == nil && fi.IsDir() {
+	if fi, statErr := os.Stat(filepath.Join(browserBridgeSrc, "package.json")); statErr == nil && !fi.IsDir() {
 		browserBridgeAvailable = true
-		browserBridgeLink := filepath.Join(profileScope, "dsh-browser-bridge")
+		profileNodeModules := filepath.Dir(profileScope)
+		browserBridgeLink := filepath.Join(profileNodeModules, "dsh-browser-bridge")
 		if target, err := os.Readlink(browserBridgeLink); err != nil || target != browserBridgeSrc {
 			_ = os.RemoveAll(browserBridgeLink)
 			if err := os.Symlink(browserBridgeSrc, browserBridgeLink); err != nil {
 				_ = os.RemoveAll(secretDir)
 				return nil, fmt.Errorf("local: symlink browser-bridge: %w", err)
 			}
+		}
+		legacyBrowserBridgeLink := filepath.Join(profileScope, "dsh-browser-bridge")
+		if lfi, lErr := os.Lstat(legacyBrowserBridgeLink); lErr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(legacyBrowserBridgeLink)
 		}
 	}
 
