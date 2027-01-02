@@ -95,6 +95,7 @@ func ComputeNodeMaxOldSpaceMB(memoryBytes int64, percent int) int {
 type InstanceHandle struct {
 	RuntimeID    string
 	Endpoint     string // e.g. http://127.0.0.1:41234, http://192.168.110.20:18080, or vsock://1001:3080
+	GuestPort    int    // Optional in-guest listening port when different from Endpoint's published host port (e.g. 3080 in Podman)
 	UpstreamHost string // Optional Host authority sent to reverse proxies (e.g. 3080-<sandboxId>.cube.app)
 	Transport    http.RoundTripper
 	DialRaw      func(ctx context.Context) (net.Conn, error)

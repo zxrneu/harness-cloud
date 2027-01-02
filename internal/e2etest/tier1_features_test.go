@@ -192,11 +192,11 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		initial.Static["firecrackerEnableSnap"] != true {
 		t.Fatalf("unexpected Firecracker static fields: %+v", initial.Static)
 	}
-	if len(initial.OverriddenFields) != 37 {
-		t.Fatalf("overriddenFields len=%d, want 37", len(initial.OverriddenFields))
+	if len(initial.OverriddenFields) != 43 {
+		t.Fatalf("overriddenFields len=%d, want 43", len(initial.OverriddenFields))
 	}
 
-	// 2. PUT /cloud-api/v1/admin/config exercising ALL 37 DynamicOverrides fields
+	// 2. PUT /cloud-api/v1/admin/config exercising ALL 43 DynamicOverrides fields
 	all36 := map[string]any{
 		"idleTimeout":                "20m",
 		"idleCheckInterval":          "30s",
@@ -218,6 +218,12 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		"piEnabled":                  true,
 		"piRoamSharingEnabled":       true,
 		"piContainerImage":           "localhost/dsh-cloud-pi:v2",
+		"superAgentEnabled":          true,
+		"superAgentContainerImage":   "localhost/harness-cloud-superagent:v2",
+		"superAgentCpuMilli":         4000,
+		"superAgentMemoryBytes":      int64(2147483648),
+		"superAgentMaxKeepAlive":     5,
+		"superAgentWebhookMinAwake":  "6m",
 		"defaultWorkspace":           "pi-web",
 		"cubeSandboxTemplateId":      "tmpl-custom-v2",
 		"llmProxyContainerHost":      "llm-host.internal",
@@ -254,7 +260,7 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 			t.Fatalf("expected overriddenFields[%q]=true after setting all 37 fields", key)
 		}
 	}
-	// Assert effective Dynamic values for EVERY ONE of the 36 non-secret fields
+	// Assert effective Dynamic values for EVERY ONE of the 42 non-secret fields
 	wantDynamic := map[string]any{
 		"idleTimeout":                "20m",
 		"idleCheckInterval":          "30s",
@@ -276,6 +282,12 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		"piEnabled":                  true,
 		"piRoamSharingEnabled":       true,
 		"piContainerImage":           "localhost/dsh-cloud-pi:v2",
+		"superAgentEnabled":          true,
+		"superAgentContainerImage":   "localhost/harness-cloud-superagent:v2",
+		"superAgentCpuMilli":         float64(4000),
+		"superAgentMemoryBytes":      float64(2147483648),
+		"superAgentMaxKeepAlive":     float64(5),
+		"superAgentWebhookMinAwake":  "6m",
 		"defaultWorkspace":           "pi-web",
 		"cubeSandboxTemplateId":      "tmpl-custom-v2",
 		"llmProxyContainerHost":      "llm-host.internal",
@@ -305,8 +317,8 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		t.Fatalf("unexpected masterDeepSeekApiKey redaction: has=%v preview=%v",
 			updated.Dynamic["hasMasterDeepSeekApiKey"], updated.Dynamic["masterDeepSeekApiKeyPreview"])
 	}
-	if len(updated.AffectedContainerFields) != 7 {
-		t.Fatalf("affectedContainerFields=%v, want all 7 container fields", updated.AffectedContainerFields)
+	if len(updated.AffectedContainerFields) != 10 {
+		t.Fatalf("affectedContainerFields=%v, want all 10 container fields", updated.AffectedContainerFields)
 	}
 
 	// Verify live RuntimeStore.Current() reflects all 37 effective fields
@@ -428,7 +440,7 @@ func TestTier1_DynamicConfig27FieldsAndFirecrackerStatic(t *testing.T) {
 		t.Fatalf("DynamicOverrides.Count()=%d, want 2", ov.Count())
 	}
 	ovMap := ov.OverriddenMap()
-	if len(ovMap) != 37 || !ovMap["idleTimeout"] || !ovMap["allowUserLogs"] || ovMap["defaultCpuMilli"] {
+	if len(ovMap) != 43 || !ovMap["idleTimeout"] || !ovMap["allowUserLogs"] || ovMap["defaultCpuMilli"] {
 		t.Fatalf("unexpected OverriddenMap: len=%d idle=%v logs=%v cpu=%v",
 			len(ovMap), ovMap["idleTimeout"], ovMap["allowUserLogs"], ovMap["defaultCpuMilli"])
 	}

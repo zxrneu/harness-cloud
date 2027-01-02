@@ -18,6 +18,7 @@
 - **单实例生命周期控制**：支持单个租户启动、停止与重启；遇到活跃任务时默认返回 `409 Conflict` 并引导二次确认强制执行（`?force=1`）。
 - **租户预创建与实时配额管理**：支持预创建租户（可自定义初始 LLM Token / 磁盘配额及勾选“创建后立即启动”）；在详情抽屉内可随时修改单租户 `llmTokenQuota`、`diskQuotaBytes` 或一键重置已用 Token（Token 配额调整与归零立即在 `llmproxy` 生效）。
 - **按需磁盘占用与运行日志**：支持按需扫描数据卷大小与文件数（`GET .../disk-usage`），并支持查看最近实例输出日志（`GET .../logs?tail=200`：`podman` 驱动调用 `podman logs`，`local` 驱动读取有界内存环形缓冲，`firecracker` Phase 1 友好提示暂不支持）。
+- **多引擎与 SuperAgent 实例管理**：支持在新建租户对话框和实例详情抽屉中统一管理 `dsh`、`pi` 与 `superagent` 实例；对 Super-agent 实例直接展示「常驻（Keep-Alive）」「Webhook」「协作者人数」标签，并提供独立的管理员配置与白名单 API。
 - **双模式安全删除**：先停止/静默实例并清理数据库控制面记录与 `runtime-secrets/<tenant>`。默认保留宿主机租户数据卷；勾选“同时彻底删除宿主机数据卷”时前后端均强制校验 `confirmTenantId == tenantId`，且删除路径严格限定在 `<data-dir>/tenants/<tenant>` 目录内。
 
 ## 2. 动态配置中心（`runtime-config.json`）
@@ -25,7 +26,7 @@
 管理员可通过 `/admin` 的「动态配置中心」或 `/cloud-api/v1/admin/config*` REST 接口在运行期热更新控制面配置，无需重启 `harness-cloud`：
 
 - **覆盖模型与优先级**：启动期 CLI 参数与环境变量作为不可变基线，界面修改的覆盖项以 `0600` 权限原子写入 `<data-dir>/runtime-config.json`（仅记录被覆盖字段，重启自动保持），优先级为：`runtime-config.json` > CLI 参数 > 环境变量 > 内置默认值。
-- **37 项热更新配置与生效时机**：完整字段清单与生效分类（立即生效 / 下次启动或停机生效 / 新租户生效）见 [`configuration.zh.md`](configuration.zh.md#动态热更新配置37-项)。包含应用预览泛域名（`previewBaseDomain`）、同域路径回退（`previewPathFallbackEnabled`）、临时预览分享（`previewSharingEnabled`）及工作区单文件上传上限（`maxWorkspaceUploadBytes`）。修改容器启动参数且存在运行中实例时，控制台会提示一键滚动刷新运行中实例。
+- **43 项热更新配置与生效时机**：完整字段清单与生效分类（立即生效 / 下次启动或停机生效 / 新租户生效）见 [`configuration.zh.md`](configuration.zh.md#动态热更新配置43-项)。包含 SuperAgent 开关、容器镜像、CPU/内存覆盖配额、常驻上限与 Webhook 保活窗口，以及应用预览泛域名（`previewBaseDomain`）、同域路径回退（`previewPathFallbackEnabled`）、临时预览分享（`previewSharingEnabled`）及工作区单文件上传上限（`maxWorkspaceUploadBytes`）。修改容器启动参数且存在运行中实例时，控制台会提示一键滚动刷新运行中实例。
 - **宿主机手工编辑与一键恢复**：可直接在宿主机编辑 `<data-dir>/runtime-config.json`，随后点击控制台「从磁盘重载」或调用 `POST /cloud-api/v1/admin/config/reload` 校验并热加载（坏 JSON 会被拒绝且不影响当前运行态）；也可通过界面或 `POST /cloud-api/v1/admin/config/reset` 单项或全部恢复为启动默认值。
 - **只读节点概览**：监听地址、公网地址、驱动类型、数据目录、Firecracker 路径与管理员凭据状态（仅展示是否已配置）在「节点与静态环境」模块中以只读方式展示。
 
@@ -45,4 +46,4 @@
 
 - **应用端口预览（悬浮抽屉「端口」Tab）**：自动扫描容器内监听的用户应用端口或手动输入端口号，一键打开独立子域预览（支持 HTTP/SSE/WebSocket/HMR）；管理员开启 `previewSharingEnabled` 后可生成 `1h`/`24h`/`7d` 可撤销临时分享链接。
 - **工作区文件传输（悬浮抽屉「文件」Tab & 独立宽屏页 `/files`）**：浏览 `/workspace` 目录、拖拽上传多文件/文件夹、打包下载 `.zip`、安全解压 `.zip`/`.tar.gz`、新建/重命名/删除；Podman/Local 下即使实例休眠也可免唤醒直接读写。
-- **个人自助台（`/account`）**：查看当前实例运行状态、Token/磁盘配额、脱敏运行日志（受 `allowUserLogs` 热开关控制）、手动启停/重启实例、一键导出/导入 `.dsh` 与 `.pi` 归档备份，以及管理个人资料、密码、活跃登录设备会话与 Pi Roam 邀请协作。
+- **个人自助台（`/account`）**：查看当前实例运行状态、Token/磁盘配额、脱敏运行日志（受 `allowUserLogs` 热开关控制）、手动启停/重启实例、一键导出/导入 `.dsh`、`.pi` 与 `superagent` 归档备份，管理 SuperAgent 常驻模式、GitHub/飞书 Webhook 唤醒密钥与 `view`/`write` 协作者白名单（及直达「共享给我的 SuperAgent」），以及管理个人资料、密码、活跃登录设备会话与 Pi Roam 邀请协作。

@@ -27,6 +27,8 @@ type instancesListResponse struct {
 	DefaultLLMTokenQuota  int64                            `json:"defaultLlmTokenQuota"`
 	DefaultDiskQuotaBytes int64                            `json:"defaultDiskQuotaBytes"`
 	PiAvailable           bool                             `json:"piAvailable"`
+	SuperAgentAvailable   bool                             `json:"superAgentAvailable"`
+	KeepAliveSuperAgents  int                              `json:"keepAliveSuperAgents"`
 }
 
 type createTenantRequest struct {
@@ -77,9 +79,13 @@ func (h *Handler) handleListInstances(w http.ResponseWriter, r *http.Request) {
 		DefaultLLMTokenQuota:  cfg.DefaultLLMTokenQuota,
 		DefaultDiskQuotaBytes: cfg.DefaultDiskQuotaBytes,
 		PiAvailable:           h.manager.PiAvailable(),
+		SuperAgentAvailable:   h.manager.SuperAgentAvailable(),
 	}
 	seenTokenTenant := make(map[string]bool, len(items))
 	for _, it := range items {
+		if it.AgentType == store.AgentSuperAgent && it.KeepAlive {
+			resp.KeepAliveSuperAgents++
+		}
 		if !seenTokenTenant[it.TenantID] {
 			seenTokenTenant[it.TenantID] = true
 			resp.TotalTokensUsed += it.LLMTokensUsed
@@ -138,6 +144,10 @@ func (h *Handler) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodePiUnavailable, err.Error())
 			return
 		}
+		if errors.Is(err, orchestrator.ErrSuperAgentDisabled) || errors.Is(err, orchestrator.ErrSuperAgentUnsupportedByDriver) {
+			httputil.WriteAPIError(w, http.StatusBadRequest, httputil.ErrCodeSuperAgentUnavailable, err.Error())
+			return
+		}
 		if req.StartNow {
 			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())
 			return
@@ -180,6 +190,10 @@ func (h *Handler) handleStartInstance(w http.ResponseWriter, r *http.Request, te
 		}
 		if errors.Is(err, orchestrator.ErrPiDisabled) || errors.Is(err, orchestrator.ErrPiUnsupportedByDriver) {
 			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodePiUnavailable, err.Error())
+			return
+		}
+		if errors.Is(err, orchestrator.ErrSuperAgentDisabled) || errors.Is(err, orchestrator.ErrSuperAgentUnsupportedByDriver) {
+			httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeSuperAgentUnavailable, err.Error())
 			return
 		}
 		httputil.WriteAPIError(w, http.StatusServiceUnavailable, httputil.ErrCodeServiceUnavailable, err.Error())

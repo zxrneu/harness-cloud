@@ -12,6 +12,16 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { inspectCloudGuestStatus } from './activity.ts'
 import {
+  CLOUD_COLLABORATOR_PRINCIPAL_KIND,
+  CollaboratorPeerRegistry,
+  DEFAULT_ACTOR_HEADER,
+  DEFAULT_PEER_REVOKE_PATH,
+  DEFAULT_ROLE_HEADER,
+  createCollaboratorAccessPolicy,
+  isValidActorName,
+  isValidCollaboratorRole,
+} from './collaborator-access.ts'
+import {
   DEFAULT_PORTS_PATH,
   DEFAULT_PORT_PROXY_PREFIX,
   DEFAULT_PORT_WS_PATH,
@@ -140,32 +150,94 @@ export function apply(ctx: Context, config: Config): void {
   const resolved = resolveConfig(config)
   const headerName = resolved.secretHeader
   const expectedSecret = loadGatewaySecret(resolved.secretFile, resolved.unlinkSecretFile)
-  const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
+  const ownerPeer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
 
-  ctx.connection.authentication.register({
-    authenticate(request) {
-      const candidate = readSingleHeader(request.headers, headerName)
-      return matchesSecret(candidate, expectedSecret) ? peer : undefined
-    },
-  })
-
-  // Prepend webserver/authorize bail listener so secret-authenticated internal port-preview routes
-  // bypass DSH's client-connection Origin/Host checks (e.g. when previewing via a separate subdomain).
   const ctxAny = ctx as unknown as {
+    get?: (name: string) => unknown
+    inject?: (deps: readonly string[], callback: (scopedCtx: Context) => void) => void
     on?: (event: string, listener: (request: { url?: URL; headers?: Record<string, string | readonly string[] | undefined> }) => unknown, opts?: { prepend?: boolean }) => void
+    effect?: (cb: () => () => void) => void
     webServer: {
       register: (opts: { kind: 'exact' | 'prefix'; path: string; auth: string; handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void | Promise<void> }) => void
       registerUpgrade?: (opts: { path: string; auth: string; handler: (req: import('node:http').IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => void }) => void
     }
   }
+
+  let remoteAccessService: { registerPolicy?: (kind: string, policy: unknown) => (() => void) | void; invalidate?: (principal?: unknown) => void } | undefined
+  const getRemoteAccess = () => {
+    if (remoteAccessService) return remoteAccessService
+    const svc = typeof ctxAny.get === 'function' ? ctxAny.get('remoteAccess') : (ctx as unknown as { remoteAccess?: typeof remoteAccessService }).remoteAccess
+    if (svc) remoteAccessService = svc as typeof remoteAccessService
+    return remoteAccessService
+  }
+
+  const collaboratorPeers = new CollaboratorPeerRegistry(
+    ctx.connection as unknown as { createPeer: (opts: { principal: unknown }) => { principal?: unknown; dispose?: () => void } },
+    getRemoteAccess,
+  )
+
+  const mountPolicy = (targetCtx: Context) => {
+    const ra = getRemoteAccess()
+    if (ra && typeof ra.registerPolicy === 'function') {
+      try {
+        ra.registerPolicy(CLOUD_COLLABORATOR_PRINCIPAL_KIND, createCollaboratorAccessPolicy(targetCtx))
+      } catch {
+        // Policy already registered or remoteAccess unavailable in minimal test host.
+      }
+    }
+  }
+  if (getRemoteAccess()) {
+    mountPolicy(ctx)
+  } else if (typeof ctxAny.inject === 'function') {
+    ctxAny.inject(['remoteAccess'], (scopedCtx) => {
+      remoteAccessService = undefined
+      mountPolicy(scopedCtx)
+    })
+  }
+  if (typeof ctxAny.effect === 'function') {
+    ctxAny.effect(() => () => {
+      collaboratorPeers.disposeAll()
+    })
+  }
+
+  const resolveRequestPeer = (headers?: Record<string, string | readonly string[] | undefined>) => {
+    if (!headers) return undefined
+    const candidate = readSingleHeader(headers, headerName)
+    if (!matchesSecret(candidate, expectedSecret)) return undefined
+    const role = readSingleHeader(headers, DEFAULT_ROLE_HEADER)
+    if (!role || role === 'owner') return ownerPeer
+    if (isValidCollaboratorRole(role)) {
+      const actor = readSingleHeader(headers, DEFAULT_ACTOR_HEADER)
+      if (isValidActorName(actor)) {
+        return collaboratorPeers.resolvePeer(actor, role) as ReturnType<typeof ctx.connection.createPeer>
+      }
+    }
+    return undefined
+  }
+
+  ctx.connection.authentication.register({
+    authenticate(request) {
+      return resolveRequestPeer(request.headers)
+    },
+  })
+
+  // Prepend webserver/authorize bail listener so secret-authenticated internal port-preview,
+  // peer-revocation, and SuperAgent management routes bypass DSH's client-connection Origin/Host checks.
+  // Note: `/orchestrator/api/*` routes use DSH's default `required` auth policy, which requires
+  // `{ kind: 'allow', peer }` (omitting `peer` causes webServer.authorize to fail with 503).
   if (typeof ctxAny.on === 'function') {
     ctxAny.on(
       'webserver/authorize',
       (request) => {
         const pathname = request?.url?.pathname || ''
+        if (pathname === '/orchestrator/api' || pathname.startsWith('/orchestrator/api/')) {
+          const peer = resolveRequestPeer(request?.headers)
+          return peer ? { kind: 'allow', peer } : { kind: 'deny', status: 401 }
+        }
         if (
           pathname !== DEFAULT_PORTS_PATH &&
           pathname !== DEFAULT_PORT_WS_PATH &&
+          pathname !== DEFAULT_PEER_REVOKE_PATH &&
           !pathname.startsWith(DEFAULT_PORT_PROXY_PREFIX)
         ) {
           return undefined
@@ -176,6 +248,59 @@ export function apply(ctx: Context, config: Config): void {
       { prepend: true },
     )
   }
+
+  ctx.webServer.register({
+    kind: 'exact',
+    path: DEFAULT_PEER_REVOKE_PATH,
+    auth: 'anonymous',
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST', 'cache-control': 'no-store' })
+        res.end()
+        return
+      }
+      const candidate = readSingleHeader(req.headers, headerName)
+      if (!matchesSecret(candidate, expectedSecret)) {
+        res.writeHead(401, { 'cache-control': 'no-store' })
+        res.end()
+        return
+      }
+      const chunks: Buffer[] = []
+      let total = 0
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        total += buf.length
+        if (total > 8192) {
+          res.writeHead(413, { 'cache-control': 'no-store' })
+          res.end()
+          return
+        }
+        chunks.push(buf)
+      }
+      let actor = ''
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { actor?: unknown }
+        if (typeof parsed?.actor === 'string') actor = parsed.actor.trim()
+      } catch {
+        res.writeHead(400, { 'cache-control': 'no-store' })
+        res.end()
+        return
+      }
+      if (!isValidActorName(actor)) {
+        res.writeHead(400, { 'cache-control': 'no-store' })
+        res.end()
+        return
+      }
+      const revoked = collaboratorPeers.revokeActor(actor)
+      const body = JSON.stringify({ revoked, actor })
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': String(Buffer.byteLength(body)),
+        'cache-control': 'no-store',
+      })
+      res.end(body)
+    },
+  })
 
   ctx.webServer.register({
     kind: 'exact',

@@ -1,0 +1,55 @@
+# Cloud guest overlay for `dsh --profile superagent` inside harness-cloud containers and local processes.
+# Reuses `@deepseek-ai/dsh-cloud-guest` (gateway secret auth, multi-Principal collaborator remoteAccess
+# policy, status probe, and port preview) while mounting `@deepseek-ai/dsh-superagent`.
+
+- id: web-runtime
+  config:
+    publicUrl: !!js ctx.webStartup.publicUrl
+    surfaceContext: true
+    openBrowser: false
+    printUrl: false
+
+- id: authentication-token
+  disabled: true
+
+- id: remote-connection
+  disabled: true
+
+- id: open-in-app
+  disabled: true
+
+- id: ui-open-in-app
+  disabled: true
+
+# Disable official DeepSeek Account login and first-run credential onboarding;
+# unified LLM providers are managed centrally by harness-cloud administrators.
+- id: deepseek-account
+  disabled: true
+
+- id: llm-deepseek-account
+  disabled: true
+
+- id: ui-settings-account
+  disabled: true
+
+- id: ui-account-notifications
+  disabled: true
+
+- id: deepseek-chat-import
+  disabled: true
+
+- id: ui-settings-models
+  config:
+    credentialOnboarding: false
+
+- id: dsh-superagent
+  disabled: !!js process.env.DSH_CLOUD_SUPERAGENT_DISABLED === '1'
+  config:
+    stateDir: !!js process.env.DSH_SUPERAGENT_STATE_DIR ?? '/home/harness/.dsh/superagent-state'
+
+- insert:
+    - id: cloud-guest
+      name: '../guest-plugin/lib/index.js'
+      config:
+        secretFile: !!js process.env.DSH_CLOUD_SECRET_FILE ?? '/run/dsh-cloud/gateway-secret'
+        unlinkSecretFile: !!js process.env.DSH_CLOUD_KEEP_SECRET_FILE !== '1'

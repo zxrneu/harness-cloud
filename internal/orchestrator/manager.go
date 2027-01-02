@@ -26,6 +26,9 @@ const GuestStatusPath = "/_dsh_cloud/status"
 // PiRoamSSOPath is the internal shim endpoint that mints a one-time Pi Roam owner link redirect.
 const PiRoamSSOPath = "/_dsh_cloud/pi-roam-sso"
 
+// GuestPeerRevokePath is the secret-authenticated guest endpoint that immediately disposes a collaborator Peer.
+const GuestPeerRevokePath = "/_dsh_cloud/peers/revoke"
+
 // GuestActivity reports granular live workload counts from guest status probes.
 type GuestActivity struct {
 	RunningAgents    int `json:"runningAgents"`
@@ -73,6 +76,8 @@ type TenantStatus struct {
 	ActiveTasks           bool                `json:"activeTasks"`
 	Activity              *GuestActivity      `json:"activity,omitempty"`
 	Quiesced              bool                `json:"quiesced,omitempty"`
+	KeepAlive             bool                `json:"keepAlive,omitempty"`
+	WebhookEnabled        bool                `json:"webhookEnabled,omitempty"`
 	MaxImportArchiveBytes int64               `json:"maxImportArchiveBytes"`
 	LastError             string              `json:"lastError,omitempty"`
 }
@@ -95,10 +100,20 @@ var ErrPiDisabled = errors.New("pi agent is disabled by administrator configurat
 // ErrPiUnsupportedByDriver indicates the active runtime driver does not support Pi Agent containers.
 var ErrPiUnsupportedByDriver = errors.New("pi agent is currently supported only by the podman/docker runtime driver")
 
+// ErrSuperAgentDisabled indicates Super-agent workspaces are disabled in node configuration.
+var ErrSuperAgentDisabled = errors.New("super-agent is disabled by administrator configuration")
+
+// ErrSuperAgentUnsupportedByDriver indicates the active runtime driver does not support Super-agent instances.
+var ErrSuperAgentUnsupportedByDriver = errors.New("super-agent is supported only by the podman/docker and local runtime drivers")
+
+// ErrSuperAgentKeepAliveLimitReached indicates the configured global cap on keep-alive Super-agent instances has been reached.
+var ErrSuperAgentKeepAliveLimitReached = errors.New("maximum keep-alive super-agent instances limit reached")
+
 type bootFlight struct {
-	done chan struct{}
-	inst *ActiveInstance
-	err  error
+	done     chan struct{}
+	inst     *ActiveInstance
+	err      error
+	minAwake time.Duration
 }
 
 type quiesceEntry struct {
@@ -187,6 +202,20 @@ func (m *Manager) PiAvailable() bool {
 		return false
 	}
 	return m.driverSupportsAgent(store.AgentPi)
+}
+
+// SuperAgentAvailable reports whether Super-agent is both enabled in config and supported by the active runtime driver.
+func (m *Manager) SuperAgentAvailable() bool {
+	cfg := m.config()
+	if !cfg.SuperAgentEnabled {
+		return false
+	}
+	return m.driverSupportsAgent(store.AgentSuperAgent)
+}
+
+// Store returns the underlying SQLite control-plane store.
+func (m *Manager) Store() *store.Store {
+	return m.store
 }
 
 // PiRoamSharingAllowed reports whether tenantID currently permits external/cross-tenant Pi Roam collaboration.
@@ -348,10 +377,11 @@ func (m *Manager) ReconcileOnStartup(ctx context.Context) error {
 	return m.store.ResetTransientStates(ctx)
 }
 
-// StartBackgroundLoops launches the idle reaper and schedule wakeup tickers until ctx is cancelled.
+// StartBackgroundLoops launches the idle reaper, schedule wakeup tickers, and keep-alive recovery until ctx is cancelled.
 func (m *Manager) StartBackgroundLoops(ctx context.Context) {
 	go m.reaperLoop(ctx)
 	go m.scheduleWakeLoop(ctx)
+	go m.RestoreKeepAliveSuperAgents(ctx)
 }
 
 // GetRunning returns the live DSH ActiveInstance without triggering a cold start.
@@ -421,6 +451,11 @@ func (m *Manager) EnsureTenantRecordForAgent(ctx context.Context, tenantID strin
 	if volErr != nil {
 		return store.TenantRecord{}, volErr
 	}
+	if key.AgentType == store.AgentPi || key.AgentType == store.AgentSuperAgent {
+		if _, agentVolErr := m.ensureAgentVolume(ctx, tenantID, key.AgentType, cfg.DefaultDiskQuotaBytes); agentVolErr != nil {
+			return store.TenantRecord{}, agentVolErr
+		}
+	}
 
 	// Re-check quiesce before touching SQLite so a concurrent DeleteTenant cannot be resurrected.
 	m.mu.Lock()
@@ -484,6 +519,12 @@ func (m *Manager) StatusForAgent(ctx context.Context, tenantID string, agentType
 		LLMTokensUsed:         tenant.LLMTokensUsed,
 		Quiesced:              isQuiesced,
 		MaxImportArchiveBytes: cfg.MaxImportArchiveBytes,
+	}
+	if key.AgentType == store.AgentSuperAgent {
+		if saCfg, sErr := m.store.GetSuperAgentSettings(ctx, tenantID); sErr == nil {
+			out.KeepAlive = saCfg.KeepAlive
+			out.WebhookEnabled = saCfg.WebhookEnabled
+		}
 	}
 
 	m.mu.Lock()

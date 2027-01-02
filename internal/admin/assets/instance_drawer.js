@@ -122,12 +122,28 @@ export function createInstanceDrawer(deps) {
         const baseUrl = deps.getPublicBaseUrl().replace(/\/$/, '');
         const publicUrl = agent === 'pi'
             ? `${baseUrl || ''}/w/pi-web  |  ${baseUrl || ''}/w/pi-roam`
-            : baseUrl
-                ? `${baseUrl}/u/${inst.tenantId}/`
-                : `/u/${inst.tenantId}/`;
+            : agent === 'superagent'
+                ? baseUrl
+                    ? `${baseUrl}/s/${inst.tenantId}/`
+                    : `/s/${inst.tenantId}/`
+                : baseUrl
+                    ? `${baseUrl}/u/${inst.tenantId}/`
+                    : `/u/${inst.tenantId}/`;
+        const engineLabel = agent === 'pi'
+            ? 'Pi Agent (Pi Web / Pi Roam)'
+            : agent === 'superagent'
+                ? 'DeepSeek Super-agent (superagent)'
+                : 'DeepSeek Harness (DSH)';
+        const saMetaRows = agent === 'superagent'
+            ? kvRow('常驻模式 (Keep-Alive)', inst.keepAlive ? '已开启（免空闲休眠）' : '关闭（按空闲策略休眠）') +
+                kvRow('Webhook 唤醒', inst.webhookEnabled ? '已启用' : '未启用') +
+                kvRow('最近 Webhook', inst.lastWebhookAt ? formatAbsoluteTime(inst.lastWebhookAt) : '无') +
+                kvRow('授权协作者数', `${inst.collaboratorCount ?? 0} 人`)
+            : '';
         byId('drawer-meta-kv').innerHTML =
-            kvRow('引擎类型', agent === 'pi' ? 'Pi Agent (Pi Web / Pi Roam)' : 'DeepSeek Harness (DSH)') +
+            kvRow('引擎类型', engineLabel) +
                 kvRow('访问入口', publicUrl) +
+                saMetaRows +
                 kvRow('Runtime ID', inst.runtimeId || '—') +
                 kvRow('内部 Endpoint', inst.endpoint || '—') +
                 kvRow('数据卷路径', inst.volumePath || '—') +
@@ -137,6 +153,8 @@ export function createInstanceDrawer(deps) {
                 kvRow('下次定时唤醒', inst.nextScheduledAt ? formatAbsoluteTime(inst.nextScheduledAt) : '—') +
                 kvRow('创建时间', formatAbsoluteTime(inst.createdAt));
         renderDiskUsageSection(inst);
+        const saSection = byId('drawer-superagent-section');
+        saSection.hidden = agent !== 'superagent';
         byId('dq-used-hint').textContent =
             `已消耗 ${(inst.llmTokensUsed || 0).toLocaleString('en-US')} tokens`;
         byId('drawer-btn-reset-tokens').disabled = (inst.llmTokensUsed || 0) === 0;
@@ -145,6 +163,121 @@ export function createInstanceDrawer(deps) {
             const split = splitBytesDisplay(inst.diskQuotaBytes || 0, 'GiB');
             dqDiskNumInput.value = String(split.num);
             dqDiskUnitSelect.value = split.unit;
+        }
+    }
+    let lastGeneratedAdminSecret = '';
+    function renderSuperAgentSettingsPanel(st) {
+        byId('drawer-sa-keep-alive').checked = Boolean(st.keepAlive);
+        byId('drawer-sa-webhook-enabled').checked = Boolean(st.webhookEnabled);
+        const capChip = byId('drawer-sa-cap-chip');
+        if (st.maxKeepAlive > 0) {
+            capChip.textContent = `常驻上限 ${st.maxKeepAlive}`;
+            capChip.hidden = false;
+        }
+        else {
+            capChip.hidden = true;
+        }
+        const kvRow = (k, v) => `<div class="kv-row"><span class="kv-key">${esc(k)}</span><span class="kv-val">${esc(v)}</span></div>`;
+        byId('drawer-sa-secrets-kv').innerHTML =
+            kvRow('GitHub Secret', st.hasGitHubWebhookSecret ? '已配置' : '未配置') +
+                kvRow('GitLab Token', st.hasGitLabWebhookSecret ? '已配置' : '未配置') +
+                kvRow('飞书 Verification Token', st.hasFeishuVerificationToken ? '已配置' : '未配置') +
+                kvRow('飞书 Encrypt Key', st.hasFeishuEncryptKey ? '已配置' : '未配置');
+    }
+    function renderSuperAgentCollaboratorsPanel(tenantId, list) {
+        const mount = byId('drawer-sa-collab-list');
+        mount.innerHTML = '';
+        if (!list.length) {
+            mount.innerHTML = '<span class="muted-text">暂无协作者</span>';
+            return;
+        }
+        list.forEach((c) => {
+            const row = document.createElement('div');
+            row.className = 'kv-row';
+            row.style.alignItems = 'center';
+            const left = document.createElement('span');
+            left.className = 'kv-val';
+            left.textContent = `${c.username}${c.displayName ? ` (${c.displayName})` : ''} · ${c.role}`;
+            const rmBtn = document.createElement('button');
+            rmBtn.type = 'button';
+            rmBtn.className = 'btn btn-danger btn-xs';
+            rmBtn.textContent = '移除';
+            rmBtn.addEventListener('click', async () => {
+                rmBtn.disabled = true;
+                try {
+                    await fetchJSON(`/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/superagent/collaborators/${encodeURIComponent(c.username)}`, { method: 'DELETE' });
+                    notify(`已移除协作者 ${c.username}`, true);
+                    await loadSuperAgentSection(tenantId);
+                    await deps.onReloadList({ silent: true });
+                }
+                catch (err) {
+                    notify(`移除协作者失败：${errorMessage(err)}`, false);
+                }
+                finally {
+                    rmBtn.disabled = false;
+                }
+            });
+            row.appendChild(left);
+            row.appendChild(rmBtn);
+            mount.appendChild(row);
+        });
+    }
+    async function loadSuperAgentSection(tenantId) {
+        try {
+            const [sRes, cRes] = await Promise.all([
+                fetchJSON(`/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/superagent/settings`),
+                fetchJSON(`/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/superagent/collaborators`),
+            ]);
+            if (selectedTenantId !== tenantId || selectedAgent !== 'superagent' || !drawerDialog.open)
+                return;
+            renderSuperAgentSettingsPanel(sRes.settings);
+            renderSuperAgentCollaboratorsPanel(tenantId, cRes.collaborators || []);
+        }
+        catch (err) {
+            notify(`加载 SuperAgent 管理信息失败：${errorMessage(err)}`, false);
+        }
+    }
+    async function saveAdminSuperAgentSettings(extra, btn) {
+        if (!selectedTenantId || selectedAgent !== 'superagent')
+            return;
+        const tenantId = selectedTenantId;
+        const keepAlive = byId('drawer-sa-keep-alive').checked;
+        const webhookEnabled = byId('drawer-sa-webhook-enabled').checked;
+        if (btn)
+            btn.disabled = true;
+        try {
+            const res = await fetchJSON(`/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/superagent/settings`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    keepAlive,
+                    webhookEnabled,
+                    startIfKeepAlive: keepAlive,
+                    ...extra,
+                }),
+            });
+            const st = res.settings;
+            renderSuperAgentSettingsPanel(st);
+            const generated = st.generatedGitHubWebhookSecret ||
+                st.generatedGitLabWebhookSecret ||
+                st.generatedFeishuVerificationToken ||
+                st.generatedFeishuEncryptKey ||
+                '';
+            if (generated) {
+                lastGeneratedAdminSecret = generated;
+                byId('drawer-sa-secret-val').textContent = generated;
+                byId('drawer-sa-secret-box').hidden = false;
+            }
+            notify(`已更新租户 ${tenantId} 的 SuperAgent 设置`, true);
+            await deps.onReloadList({ silent: true });
+            await refreshSingleDetail(tenantId, 'superagent', false);
+        }
+        catch (err) {
+            notify(`保存 SuperAgent 设置失败：${errorMessage(err)}`, false);
+        }
+        finally {
+            if (btn)
+                btn.disabled = false;
         }
     }
     function switchDrawerTab(tab) {
@@ -166,6 +299,9 @@ export function createInstanceDrawer(deps) {
             deps.onInstanceUpdated(res.instance);
             if (selectedTenantId === tenantId && selectedAgent === agent && drawerDialog.open) {
                 renderDrawer(res.instance, hydrateQuotaInputs);
+                if (agent === 'superagent') {
+                    void loadSuperAgentSection(tenantId);
+                }
             }
         }
         catch (err) {
@@ -223,6 +359,8 @@ export function createInstanceDrawer(deps) {
         selectedTenantId = tenantId;
         selectedAgent = agent;
         quotaDirty = false;
+        lastGeneratedAdminSecret = '';
+        byId('drawer-sa-secret-box').hidden = true;
         drawerFeedbackEl.hidden = true;
         switchDrawerTab('overview');
         const existing = getSelectedInstance();
@@ -255,6 +393,8 @@ export function createInstanceDrawer(deps) {
             selectedTenantId = null;
             selectedAgent = 'dsh';
             quotaDirty = false;
+            lastGeneratedAdminSecret = '';
+            byId('drawer-sa-secret-box').hidden = true;
             deps.onSelectionChanged();
             deps.onClosed();
         });
@@ -290,6 +430,85 @@ export function createInstanceDrawer(deps) {
         byId('drawer-btn-disk').addEventListener('click', () => {
             if (selectedTenantId)
                 void loadDiskUsage(selectedTenantId, selectedAgent);
+        });
+        // SuperAgent admin controls
+        byId('drawer-sa-btn-save').addEventListener('click', (ev) => {
+            void saveAdminSuperAgentSettings({}, ev.currentTarget);
+        });
+        byId('drawer-sa-btn-gen-gh').addEventListener('click', async (ev) => {
+            const btn = ev.currentTarget;
+            const res = await askConfirm({
+                title: '轮换 GitHub Webhook Secret？',
+                message: '生成新 Secret 后，旧 Secret 将立即失效。',
+                confirmText: '确认轮换',
+            });
+            if (!res.confirmed)
+                return;
+            void saveAdminSuperAgentSettings({ githubWebhookSecretAction: 'generate' }, btn);
+        });
+        byId('drawer-sa-btn-gen-gl').addEventListener('click', async (ev) => {
+            const btn = ev.currentTarget;
+            const res = await askConfirm({
+                title: '轮换 GitLab Webhook Token？',
+                message: '生成新 Token 后，旧 Token 将立即失效。',
+                confirmText: '确认轮换',
+            });
+            if (!res.confirmed)
+                return;
+            void saveAdminSuperAgentSettings({ gitlabWebhookSecretAction: 'generate' }, btn);
+        });
+        byId('drawer-sa-btn-clear-all').addEventListener('click', async (ev) => {
+            const btn = ev.currentTarget;
+            const res = await askConfirm({
+                title: '清空该租户全部 Webhook 凭据？',
+                message: '将清除 GitHub Secret、GitLab Token、飞书 Verification Token 与 Encrypt Key。',
+                confirmText: '确认清空',
+            });
+            if (!res.confirmed)
+                return;
+            void saveAdminSuperAgentSettings({
+                githubWebhookSecretAction: 'clear',
+                gitlabWebhookSecretAction: 'clear',
+                feishuVerificationTokenAction: 'clear',
+                feishuEncryptKeyAction: 'clear',
+            }, btn);
+        });
+        byId('drawer-sa-btn-copy-secret').addEventListener('click', async () => {
+            if (!lastGeneratedAdminSecret)
+                return;
+            const ok = await copyText(lastGeneratedAdminSecret);
+            notify(ok ? '已复制新生成的凭据' : '复制失败，请手动选中复制', ok);
+        });
+        byId('drawer-sa-btn-add-collab').addEventListener('click', async (ev) => {
+            if (!selectedTenantId || selectedAgent !== 'superagent')
+                return;
+            const tenantId = selectedTenantId;
+            const btn = ev.currentTarget;
+            const userInput = byId('drawer-sa-collab-user');
+            const roleSel = byId('drawer-sa-collab-role');
+            const username = userInput.value.trim().toLowerCase();
+            if (!username) {
+                notify('请输入协作者用户名', false);
+                return;
+            }
+            btn.disabled = true;
+            try {
+                await fetchJSON(`/cloud-api/v1/admin/instances/${encodeURIComponent(tenantId)}/superagent/collaborators`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, role: roleSel.value }),
+                });
+                userInput.value = '';
+                notify(`已更新协作者 ${username} (${roleSel.value})`, true);
+                await loadSuperAgentSection(tenantId);
+                await deps.onReloadList({ silent: true });
+            }
+            catch (err) {
+                notify(`更新协作者失败：${errorMessage(err)}`, false);
+            }
+            finally {
+                btn.disabled = false;
+            }
         });
         // Quota editor dirty tracking
         [dqTokenInput, dqDiskNumInput, dqDiskUnitSelect].forEach((el) => {
@@ -424,6 +643,7 @@ export function createInstanceDrawer(deps) {
         invalidateDiskCache(tenantId) {
             diskCache.delete(instanceKey(tenantId, 'dsh'));
             diskCache.delete(instanceKey(tenantId, 'pi'));
+            diskCache.delete(instanceKey(tenantId, 'superagent'));
         },
         notify,
     };

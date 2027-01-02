@@ -234,7 +234,9 @@
     }
 
     let idleText;
-    if (status.activeTasks) {
+    if (status.keepAlive) {
+      idleText = '常驻模式（免空闲休眠）';
+    } else if (status.activeTasks) {
       idleText = '存在活跃任务（暂缓休眠）';
     } else {
       const timeoutSec = Number(status.idleTimeoutSeconds || 0);

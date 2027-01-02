@@ -26,28 +26,32 @@ var ErrTenantMaintenanceBusy = errors.New("tenant maintenance operation already 
 
 // AdminInstanceView merges durable SQLite tenant/instance metadata with live runtime state and guest telemetry.
 type AdminInstanceView struct {
-	TenantID        string              `json:"tenantId"`
-	AgentType       store.AgentType     `json:"agentType"`
-	State           store.InstanceState `json:"state"`
-	Driver          string              `json:"driver"`
-	NodeID          string              `json:"nodeId"`
-	RuntimeID       string              `json:"runtimeId,omitempty"`
-	Endpoint        string              `json:"endpoint,omitempty"`
-	VolumePath      string              `json:"volumePath"`
-	DiskQuotaBytes  int64               `json:"diskQuotaBytes"`
-	LLMTokenQuota   int64               `json:"llmTokenQuota"`
-	LLMTokensUsed   int64               `json:"llmTokensUsed"`
-	StartedAt       *time.Time          `json:"startedAt,omitempty"`
-	LastTrafficAt   time.Time           `json:"lastTrafficAt"`
-	MinAwakeUntil   *time.Time          `json:"minAwakeUntil,omitempty"`
-	NextScheduledAt *time.Time          `json:"nextScheduledAt,omitempty"`
-	CreatedAt       time.Time           `json:"createdAt"`
-	UpdatedAt       time.Time           `json:"updatedAt"`
-	ActiveTasks     bool                `json:"activeTasks"`
-	Activity        *GuestActivity      `json:"activity,omitempty"`
-	ProbeOK         *bool               `json:"probeOk,omitempty"`
-	Quiesced        bool                `json:"quiesced,omitempty"`
-	LastError       string              `json:"lastError,omitempty"`
+	TenantID          string              `json:"tenantId"`
+	AgentType         store.AgentType     `json:"agentType"`
+	State             store.InstanceState `json:"state"`
+	Driver            string              `json:"driver"`
+	NodeID            string              `json:"nodeId"`
+	RuntimeID         string              `json:"runtimeId,omitempty"`
+	Endpoint          string              `json:"endpoint,omitempty"`
+	VolumePath        string              `json:"volumePath"`
+	DiskQuotaBytes    int64               `json:"diskQuotaBytes"`
+	LLMTokenQuota     int64               `json:"llmTokenQuota"`
+	LLMTokensUsed     int64               `json:"llmTokensUsed"`
+	StartedAt         *time.Time          `json:"startedAt,omitempty"`
+	LastTrafficAt     time.Time           `json:"lastTrafficAt"`
+	MinAwakeUntil     *time.Time          `json:"minAwakeUntil,omitempty"`
+	NextScheduledAt   *time.Time          `json:"nextScheduledAt,omitempty"`
+	CreatedAt         time.Time           `json:"createdAt"`
+	UpdatedAt         time.Time           `json:"updatedAt"`
+	ActiveTasks       bool                `json:"activeTasks"`
+	Activity          *GuestActivity      `json:"activity,omitempty"`
+	ProbeOK           *bool               `json:"probeOk,omitempty"`
+	Quiesced          bool                `json:"quiesced,omitempty"`
+	KeepAlive         bool                `json:"keepAlive,omitempty"`
+	WebhookEnabled    bool                `json:"webhookEnabled,omitempty"`
+	LastWebhookAt     *time.Time          `json:"lastWebhookAt,omitempty"`
+	CollaboratorCount int                 `json:"collaboratorCount,omitempty"`
+	LastError         string              `json:"lastError,omitempty"`
 }
 
 // DiskUsageView reports on-demand disk consumption for a tenant's persistent volume.
@@ -102,10 +106,20 @@ func (m *Manager) ListInstances(ctx context.Context) ([]AdminInstanceView, error
 
 	views := make([]AdminInstanceView, len(records))
 	targets := make([]liveProbeTarget, 0)
+	saSettingsByTenant, _ := m.store.ListAllSuperAgentSettings(ctx)
+	saCollabCounts, _ := m.store.CountSuperAgentCollaboratorsByTenant(ctx)
 
 	m.mu.Lock()
 	for i, rec := range records {
 		view, target := m.buildAdminViewLocked(rec)
+		if view.AgentType == store.AgentSuperAgent {
+			if st, ok := saSettingsByTenant[view.TenantID]; ok {
+				view.KeepAlive = st.KeepAlive
+				view.WebhookEnabled = st.WebhookEnabled
+				view.LastWebhookAt = st.LastWebhookAt
+			}
+			view.CollaboratorCount = saCollabCounts[view.TenantID]
+		}
 		views[i] = view
 		if target != nil {
 			target.index = i
@@ -159,6 +173,16 @@ func (m *Manager) GetInstanceDetailForAgent(ctx context.Context, tenantID string
 	m.mu.Lock()
 	view, target := m.buildAdminViewLocked(rec)
 	m.mu.Unlock()
+	if agent == store.AgentSuperAgent {
+		if st, sErr := m.store.GetSuperAgentSettings(ctx, tenantID); sErr == nil {
+			view.KeepAlive = st.KeepAlive
+			view.WebhookEnabled = st.WebhookEnabled
+			view.LastWebhookAt = st.LastWebhookAt
+		}
+		if collabs, cErr := m.store.ListSuperAgentCollaborators(ctx, tenantID); cErr == nil {
+			view.CollaboratorCount = len(collabs)
+		}
+	}
 
 	if target != nil {
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -238,6 +262,15 @@ func (m *Manager) ProvisionTenantForAgent(ctx context.Context, tenantID string, 
 			return AdminInstanceView{}, ErrPiUnsupportedByDriver
 		}
 	}
+	if agent == store.AgentSuperAgent {
+		cfg := m.config()
+		if !cfg.SuperAgentEnabled {
+			return AdminInstanceView{}, ErrSuperAgentDisabled
+		}
+		if m.driver != nil && !m.driverSupportsAgent(store.AgentSuperAgent) {
+			return AdminInstanceView{}, ErrSuperAgentUnsupportedByDriver
+		}
+	}
 
 	tenantExists := false
 	existingTenant, err := m.store.GetTenant(ctx, tenantID)
@@ -253,8 +286,8 @@ func (m *Manager) ProvisionTenantForAgent(ctx context.Context, tenantID string, 
 	}
 
 	if tenantExists {
-		if agent == store.AgentPi && m.driver != nil {
-			if _, err := m.ensureAgentVolume(ctx, tenantID, store.AgentPi, existingTenant.DiskQuotaBytes); err != nil {
+		if (agent == store.AgentPi || agent == store.AgentSuperAgent) && m.driver != nil {
+			if _, err := m.ensureAgentVolume(ctx, tenantID, agent, existingTenant.DiskQuotaBytes); err != nil {
 				return AdminInstanceView{}, err
 			}
 		}
@@ -266,8 +299,8 @@ func (m *Manager) ProvisionTenantForAgent(ctx context.Context, tenantID string, 
 		if err != nil {
 			return AdminInstanceView{}, err
 		}
-		if agent == store.AgentPi && m.driver != nil {
-			if _, err := m.ensureAgentVolume(ctx, tenantID, store.AgentPi, tenantRec.DiskQuotaBytes); err != nil {
+		if (agent == store.AgentPi || agent == store.AgentSuperAgent) && m.driver != nil {
+			if _, err := m.ensureAgentVolume(ctx, tenantID, agent, tenantRec.DiskQuotaBytes); err != nil {
 				return AdminInstanceView{}, err
 			}
 		}
@@ -377,12 +410,14 @@ func (m *Manager) UpdateTenantQuotasForAgent(ctx context.Context, tenantID strin
 	}
 	agent := store.NormalizeAgentTypeOrDefault(string(agentType))
 	if _, instErr := m.store.GetInstanceForAgent(ctx, tenantID, agent); errors.Is(instErr, sql.ErrNoRows) {
-		alt := store.AgentPi
-		if agent == store.AgentPi {
-			alt = store.AgentDSH
-		}
-		if _, altErr := m.store.GetInstanceForAgent(ctx, tenantID, alt); altErr == nil {
-			agent = alt
+		for _, alt := range []store.AgentType{store.AgentDSH, store.AgentPi, store.AgentSuperAgent} {
+			if alt == agent {
+				continue
+			}
+			if _, altErr := m.store.GetInstanceForAgent(ctx, tenantID, alt); altErr == nil {
+				agent = alt
+				break
+			}
 		}
 	}
 	return m.GetInstanceDetailForAgent(ctx, tenantID, agent)
@@ -408,11 +443,19 @@ func (m *Manager) DeleteTenant(ctx context.Context, tenantID string, force bool,
 		return err
 	}
 	defer releasePi()
+	qSA, releaseSA, err := m.acquireQuiesce(instanceKey(tenantID, store.AgentSuperAgent))
+	if err != nil {
+		return err
+	}
+	defer releaseSA()
 
 	if err := m.StopInstanceForAgent(ctx, tenantID, store.AgentDSH, force); err != nil {
 		return err
 	}
 	if err := m.StopInstanceForAgent(ctx, tenantID, store.AgentPi, force); err != nil {
+		return err
+	}
+	if err := m.StopInstanceForAgent(ctx, tenantID, store.AgentSuperAgent, force); err != nil {
 		return err
 	}
 	if m.llmProxy != nil {
@@ -423,10 +466,12 @@ func (m *Manager) DeleteTenant(ctx context.Context, tenantID string, force bool,
 	}
 	qDSH.deleted = true
 	qPi.deleted = true
+	qSA.deleted = true
 
 	m.mu.Lock()
 	delete(m.lastError, instanceKey(tenantID, store.AgentDSH))
 	delete(m.lastError, instanceKey(tenantID, store.AgentPi))
+	delete(m.lastError, instanceKey(tenantID, store.AgentSuperAgent))
 	m.mu.Unlock()
 
 	if cleaner, ok := m.driver.(interface{ ClearLogs(string) }); ok {
@@ -456,7 +501,8 @@ func (m *Manager) ComputeDiskUsage(ctx context.Context, tenantID string) (DiskUs
 }
 
 // ComputeDiskUsageForAgent calculates disk consumption for "dsh" (home + shared workspaces),
-// "pi" (pi-home + shared workspaces), or "all" (home + pi-home + shared workspaces).
+// "pi" (pi-home + shared workspaces), "superagent" (superagent-home + shared workspaces),
+// or "all" (home + pi-home + superagent-home + shared workspaces).
 func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string, agentScope string) (DiskUsageView, error) {
 	if err := auth.ValidateTenantID(tenantID); err != nil {
 		return DiskUsageView{}, err
@@ -479,7 +525,7 @@ func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string,
 		ComputedAt: time.Now().UTC(),
 	}
 
-	if reader, ok := m.driver.(runtime.DiskUsageReader); ok && scope != "pi" {
+	if reader, ok := m.driver.(runtime.DiskUsageReader); ok && scope != "pi" && scope != "superagent" {
 		usage, uErr := reader.ComputeDiskUsage(ctx, tenantID)
 		if uErr != nil {
 			return DiskUsageView{}, fmt.Errorf("orchestrator: compute driver disk usage: %w", uErr)
@@ -494,6 +540,7 @@ func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string,
 	cfg := m.config()
 	dshHomePath := resolveLocalTenantHomePath(cfg, tenantID, rec.VolumePath)
 	piPath := filepath.Join(cfg.DataDir, "tenants", tenantID, "pi-home")
+	saPath := filepath.Join(cfg.DataDir, "tenants", tenantID, "superagent-home")
 	wsPath := filepath.Join(cfg.DataDir, "tenants", tenantID, "workspaces")
 	var roots []string
 	appendUnique := func(p string) {
@@ -513,6 +560,10 @@ func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string,
 		out.VolumePath = piPath
 		appendUnique(piPath)
 		appendUnique(wsPath)
+	case "superagent":
+		out.VolumePath = saPath
+		appendUnique(saPath)
+		appendUnique(wsPath)
 	case "dsh":
 		out.VolumePath = dshHomePath
 		appendUnique(dshHomePath)
@@ -521,6 +572,7 @@ func (m *Manager) ComputeDiskUsageForAgent(ctx context.Context, tenantID string,
 		out.VolumePath = dshHomePath
 		appendUnique(dshHomePath)
 		appendUnique(piPath)
+		appendUnique(saPath)
 		appendUnique(wsPath)
 	}
 
@@ -672,6 +724,8 @@ func (m *Manager) buildAdminViewLocked(rec store.TenantInstanceRecord) (AdminIns
 	volumePath := resolveLocalTenantHomePath(cfg, tenantID, rec.Tenant.VolumePath)
 	if agent == store.AgentPi {
 		volumePath = filepath.Join(cfg.DataDir, "tenants", tenantID, "pi-home")
+	} else if agent == store.AgentSuperAgent {
+		volumePath = filepath.Join(cfg.DataDir, "tenants", tenantID, "superagent-home")
 	}
 
 	view := AdminInstanceView{

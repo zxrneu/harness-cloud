@@ -144,6 +144,7 @@ func run(progName string, args []string) error {
 		SecureCookie:          effective.IsPublicHTTPS(),
 		AllowSelfRegistration: effective.AllowSelfRegistration,
 		PiEnabled:             manager.PiAvailable(),
+		SuperAgentEnabled:     manager.SuperAgentAvailable(),
 		DefaultWorkspace:      effective.DefaultWorkspace,
 		SessionTTL:            effective.SessionTTL,
 		RememberSessionTTL:    effective.RememberSessionTTL,
@@ -193,7 +194,14 @@ func parseFlags(fs *flag.FlagSet, cfg *config.Config, args []string) error {
 	fs.StringVar(&cfg.PiContainerImage, "pi-image", cfg.PiContainerImage, "OCI container image running Pi Agent (pi-web + Pi Roam)")
 	fs.BoolVar(&cfg.PiEnabled, "enable-pi", cfg.PiEnabled, "Enable Pi Agent workspaces (Pi Web & Pi Roam) when supported by the runtime driver")
 	fs.BoolVar(&cfg.PiRoamSharingEnabled, "pi-roam-sharing", cfg.PiRoamSharingEnabled, "Allow single-domain Pi Roam invite collaboration (/r/<tenant>/*) including external anonymous guests")
-	fs.StringVar(&cfg.DefaultWorkspace, "default-workspace", cfg.DefaultWorkspace, "Default workspace for new users: dsh, pi-web, or pi-roam")
+	fs.BoolVar(&cfg.SuperAgentEnabled, "enable-superagent", cfg.SuperAgentEnabled, "Enable DeepSeek Super-agent workspaces (/s/<tenant>/) when supported by the runtime driver (podman or local)")
+	fs.StringVar(&cfg.SuperAgentContainerImage, "superagent-image", cfg.SuperAgentContainerImage, "OCI container image running dsh --profile superagent")
+	fs.StringVar(&cfg.SuperAgentRepoRoot, "superagent-repo", cfg.SuperAgentRepoRoot, "Optional local path to built dsh-superagent plugin checkout for --driver local")
+	fs.IntVar(&cfg.SuperAgentCPUMilli, "superagent-cpu-milli", cfg.SuperAgentCPUMilli, "Optional CPU milli-core override for Super-agent containers (0 = inherit default)")
+	fs.Int64Var(&cfg.SuperAgentMemoryBytes, "superagent-memory-bytes", cfg.SuperAgentMemoryBytes, "Optional memory byte cap override for Super-agent containers (0 = inherit default)")
+	fs.IntVar(&cfg.SuperAgentMaxKeepAlive, "superagent-max-keep-alive", cfg.SuperAgentMaxKeepAlive, "Optional global cap on keep-alive Super-agent instances (0 = unlimited)")
+	fs.DurationVar(&cfg.SuperAgentWebhookMinAwake, "superagent-webhook-min-awake", cfg.SuperAgentWebhookMinAwake, "Minimum awake window after a Super-agent webhook wake event")
+	fs.StringVar(&cfg.DefaultWorkspace, "default-workspace", cfg.DefaultWorkspace, "Default workspace for new users: dsh, pi-web, pi-roam, or superagent")
 	fs.StringVar(&cfg.CubeSandboxAPIURL, "cube-api-url", cfg.CubeSandboxAPIURL, "CubeSandbox CubeAPI base URL (e.g. http://192.168.110.20:13000)")
 	fs.StringVar(&cfg.CubeSandboxProxyURL, "cube-proxy-url", cfg.CubeSandboxProxyURL, "CubeSandbox CubeProxy base URL (e.g. http://192.168.110.20:18080)")
 	fs.StringVar(&cfg.CubeSandboxTemplateID, "cube-template-id", cfg.CubeSandboxTemplateID, "CubeSandbox template ID for tenant dsh MicroVMs")
@@ -233,6 +241,7 @@ func initDriver(cfg config.Config) (runtime.RuntimeDriver, *cubesandbox.Driver, 
 			Binary:           cfg.PodmanBinary,
 			Image:            cfg.ContainerImage,
 			PiImage:          cfg.PiContainerImage,
+			SuperAgentImage:  cfg.SuperAgentContainerImage,
 			NodeID:           cfg.NodeID,
 			DataDir:          cfg.DataDir,
 			HostDataDir:      cfg.HostDataDir,
@@ -277,9 +286,10 @@ func initDriver(cfg config.Config) (runtime.RuntimeDriver, *cubesandbox.Driver, 
 			repoRoot = resolveDefaultRepoRoot(cloudRoot)
 		}
 		return runtime.NewLocalProcessDriver(runtime.LocalConfig{
-			DataDir:   cfg.DataDir,
-			RepoRoot:  repoRoot,
-			CloudRoot: cloudRoot,
+			DataDir:            cfg.DataDir,
+			RepoRoot:           repoRoot,
+			CloudRoot:          cloudRoot,
+			SuperAgentRepoRoot: cfg.SuperAgentRepoRoot,
 		}), nil, nil
 	default:
 		return nil, nil, fmt.Errorf("unsupported driver %q", cfg.Driver)
@@ -337,7 +347,10 @@ func subscribeRuntimeConfig(
 		portalHandler.SetAllowUserLogs(newCfg.AllowUserLogs)
 		authenticator.UpdateDynamicAuth(newCfg.AllowSelfRegistration, newCfg.SessionTTL, newCfg.RememberSessionTTL, newCfg.OIDCIssuer, newCfg.OIDCJWKSURL)
 		authenticator.UpdateOIDCAudience(newCfg.OIDCAudience)
-		authenticator.UpdateWorkspaceSettings(manager.PiAvailable(), newCfg.DefaultWorkspace)
+		authenticator.UpdateAllWorkspaceSettings(manager.PiAvailable(), manager.SuperAgentAvailable(), newCfg.DefaultWorkspace)
+		if !oldCfg.SuperAgentEnabled && newCfg.SuperAgentEnabled && manager.SuperAgentAvailable() {
+			go manager.RestoreKeepAliveSuperAgents(context.Background())
+		}
 		llmProxy.SetAllowAllPaths(newCfg.LLMProxyAllowAllPaths)
 		if oldCfg.UpstreamLLMBaseURL != newCfg.UpstreamLLMBaseURL || oldCfg.MasterDeepSeekAPIKey != newCfg.MasterDeepSeekAPIKey {
 			if err := llmProxy.UpdateLegacyUpstream(newCfg.UpstreamLLMBaseURL, newCfg.MasterDeepSeekAPIKey); err != nil {
@@ -365,11 +378,15 @@ func buildPublicMux(
 	proxy.RegisterAssets(mux)
 	mux.HandleFunc("GET /preview/open", proxy.ServePreviewOpen)
 	mux.HandleFunc("/u/", proxy.ServeTenant)
+	mux.HandleFunc("GET /s/{tenant}/_status", proxy.ServeSuperAgentGuestStatus)
+	mux.HandleFunc("/s/", proxy.ServeSuperAgent)
+	mux.HandleFunc("POST /webhooks/superagent/{tenant}/{source}", proxy.ServeSuperAgentWebhook)
 	mux.HandleFunc("GET /r/{tenant}/_status", proxy.ServeRoamGuestStatus)
 	mux.HandleFunc("/r/", proxy.ServeRoamCollaborateEntry)
 	mux.HandleFunc("GET /w/dsh", proxy.ServeWorkspaceSwitch)
 	mux.HandleFunc("GET /w/pi-web", proxy.ServeWorkspaceSwitch)
 	mux.HandleFunc("GET /w/pi-roam", proxy.ServeWorkspaceSwitch)
+	mux.HandleFunc("GET /w/superagent", proxy.ServeWorkspaceSwitch)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if match, ok := proxy.MatchPreviewSubdomain(r.Host); ok {
 			proxy.ServePreviewSubdomain(w, r, match)
@@ -384,7 +401,7 @@ func buildPublicMux(
 }
 
 func isReservedPlatformPath(p string) bool {
-	if p == "/healthz" || p == "/w/dsh" || p == "/w/pi-web" || p == "/w/pi-roam" {
+	if p == "/healthz" || p == "/w/dsh" || p == "/w/pi-web" || p == "/w/pi-roam" || p == "/w/superagent" {
 		return true
 	}
 	for _, prefix := range []string{
@@ -396,7 +413,9 @@ func isReservedPlatformPath(p string) bool {
 		"/cloud-api",
 		"/cloud-assets",
 		"/u",
+		"/s",
 		"/r",
+		"/webhooks",
 	} {
 		if p == prefix || strings.HasPrefix(p, prefix+"/") {
 			return true

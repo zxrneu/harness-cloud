@@ -130,6 +130,13 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 			"LOG_LEVEL",
 			"OIDC_AUDIENCE",
 			"LLM_PROXY_ALLOW_ALL_PATHS",
+			"SUPERAGENT_ENABLED",
+			"SUPERAGENT_IMAGE",
+			"SUPERAGENT_REPO",
+			"SUPERAGENT_CPU_MILLI",
+			"SUPERAGENT_MEMORY_BYTES",
+			"SUPERAGENT_MAX_KEEP_ALIVE",
+			"SUPERAGENT_WEBHOOK_MIN_AWAKE",
 		} {
 			t.Setenv("HARNESS_CLOUD_"+suffix, "")
 			t.Setenv("DSH_CLOUD_"+suffix, "")
@@ -148,7 +155,10 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 
 		expectedNames := []string{
 			"listen", "llm-proxy-listen", "public-url", "data-dir", "host-data-dir",
-			"container-network", "driver", "image", "pi-image", "enable-pi", "pi-roam-sharing", "default-workspace",
+			"container-network", "driver", "image", "pi-image", "enable-pi", "pi-roam-sharing",
+			"enable-superagent", "superagent-image", "superagent-repo", "superagent-cpu-milli",
+			"superagent-memory-bytes", "superagent-max-keep-alive", "superagent-webhook-min-awake",
+			"default-workspace",
 			"cube-api-url", "cube-proxy-url",
 			"cube-template-id", "max-running-instances", "cloud-root", "dev-repo-mount",
 			"idle-timeout", "allow-self-registration", "workspace-shell", "allow-user-logs",
@@ -160,8 +170,8 @@ func TestParseFlagsAll21FlagsAndDefaults(t *testing.T) {
 		fs.VisitAll(func(f *flag.Flag) {
 			seen[f.Name] = true
 		})
-		if len(seen) != 32 {
-			t.Fatalf("expected 32 registered CLI flags, got %d", len(seen))
+		if len(seen) != 39 {
+			t.Fatalf("expected 39 registered CLI flags, got %d", len(seen))
 		}
 		for _, name := range expectedNames {
 			if !seen[name] {

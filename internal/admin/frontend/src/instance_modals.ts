@@ -7,6 +7,7 @@ import type { AdminInstanceView, AgentType, ByteUnit } from './types';
 export interface InstanceModalsDeps {
   getDefaults: () => { tokenQuota: number; diskQuotaBytes: number };
   isPiAvailable: () => boolean;
+  isSuperAgentAvailable: () => boolean;
   onMutated: () => Promise<void>;
   onTenantDeleted: (tenantId: string) => void;
   onDialogClosed: () => void;
@@ -48,7 +49,12 @@ export function createInstanceModals(deps: InstanceModalsDeps): InstanceModalsCo
     createForm.reset();
     ctErrorEl.hidden = true;
     const piAvailable = deps.isPiAvailable();
-    ctAgentWrap.hidden = !piAvailable;
+    const saAvailable = deps.isSuperAgentAvailable();
+    ctAgentWrap.hidden = !(piAvailable || saAvailable);
+    const piOpt = ctAgentSelect.querySelector<HTMLOptionElement>('option[value="pi"]');
+    const saOpt = ctAgentSelect.querySelector<HTMLOptionElement>('option[value="superagent"]');
+    if (piOpt) piOpt.hidden = !piAvailable;
+    if (saOpt) saOpt.hidden = !saAvailable;
     ctAgentSelect.value = 'dsh';
     ctTokenInput.placeholder =
       tokenQuota > 0 ? `默认：${tokenQuota.toLocaleString('en-US')}` : '默认：0（不限）';
@@ -104,7 +110,7 @@ export function createInstanceModals(deps: InstanceModalsDeps): InstanceModalsCo
       ctErrorEl.hidden = true;
       const checked = validateCreateTenantInput({
         tenantId: ctIdInput.value,
-        agentType: deps.isPiAvailable() ? (ctAgentSelect.value as AgentType) : undefined,
+        agentType: deps.isPiAvailable() || deps.isSuperAgentAvailable() ? (ctAgentSelect.value as AgentType) : undefined,
         tokenQuotaRaw: ctTokenInput.value,
         diskNumRaw: ctDiskNumInput.value,
         diskUnit: ctDiskUnitSelect.value as ByteUnit,

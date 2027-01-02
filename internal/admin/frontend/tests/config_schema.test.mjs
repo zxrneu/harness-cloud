@@ -43,6 +43,12 @@ function makeDynamicConfig(overrides = {}) {
     piEnabled: true,
     piRoamSharingEnabled: false,
     piContainerImage: 'localhost/dsh-cloud-pi:latest',
+    superAgentEnabled: false,
+    superAgentContainerImage: 'localhost/harness-cloud-superagent:latest',
+    superAgentCpuMilli: 0,
+    superAgentMemoryBytes: 0,
+    superAgentMaxKeepAlive: 0,
+    superAgentWebhookMinAwake: '5m',
     defaultWorkspace: 'dsh',
     cubeSandboxTemplateId: '',
     llmProxyContainerHost: 'host.containers.internal',
@@ -77,13 +83,13 @@ function makeConfigResponse(overrides = {}) {
 }
 
 describe('CONFIG_FIELDS catalog integrity', () => {
-  it('contains exactly 37 unique fields across 4 groups with 13 essential fields', () => {
-    assert.equal(CONFIG_FIELDS.length, 37);
-    assert.equal(Object.keys(FIELD_BY_KEY).length, 37);
+  it('contains exactly 43 unique fields across 4 groups with 13 essential fields', () => {
+    assert.equal(CONFIG_FIELDS.length, 43);
+    assert.equal(Object.keys(FIELD_BY_KEY).length, 43);
     assert.deepEqual(CONFIG_GROUPS, ['lifecycle', 'quotas', 'network', 'auth']);
 
     const byGroup = CONFIG_GROUPS.map((g) => CONFIG_FIELDS.filter((f) => f.group === g).length);
-    assert.deepEqual(byGroup, [7, 8, 11, 11]);
+    assert.deepEqual(byGroup, [8, 11, 13, 11]);
     assert.equal(CONFIG_FIELDS.filter((f) => f.essential).length, 13);
 
     for (const f of CONFIG_FIELDS) {
@@ -251,7 +257,13 @@ describe('display, unit conversion, and filter helpers', () => {
 
   it('converts vCPU and bytes inputs safely and rejects blank bytes strings', () => {
     assert.equal(parseCpuVcpuToMilli('2.5'), 2500);
-    assert.equal(parseCpuVcpuToMilli('abc'), 0);
+    assert.equal(parseCpuVcpuToMilli('0'), 0);
+    assert.equal(parseCpuVcpuToMilli(''), -1);
+    assert.equal(parseCpuVcpuToMilli('abc'), -1);
+    assert.notEqual(
+      validateFieldValue(FIELD_BY_KEY.superAgentCpuMilli, parseCpuVcpuToMilli('')),
+      '',
+    );
     assert.equal(parseBytesInput('2', 'GiB'), 2 * GIB);
     assert.equal(parseBytesInput('128', 'MiB'), 128 * MIB);
     assert.equal(parseBytesInput('0', 'GiB'), 0);

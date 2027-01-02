@@ -10,6 +10,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,13 +22,17 @@ import (
 )
 
 const (
-	// WorkspaceCookieName stores the active root-path workspace selection (dsh | pi-web | pi-roam).
+	// WorkspaceCookieName stores the active root-path workspace selection (dsh | pi-web | pi-roam | superagent).
 	WorkspaceCookieName = "dsh_cloud_workspace"
 	// PiUIHeader tells pi-guest-shim which inner Pi web UI (pi-web | pi-roam) should handle the request.
 	PiUIHeader = "x-dsh-cloud-pi-ui"
+	// CloudActorHeader carries the gateway-asserted logged-in username to @deepseek-ai/dsh-cloud-guest.
+	CloudActorHeader = "x-dsh-cloud-actor"
+	// CloudRoleHeader carries the gateway-asserted access tier ("owner" | "collaborator-view" | "collaborator-write").
+	CloudRoleHeader = "x-dsh-cloud-role"
 )
 
-// Proxy handles authenticated /u/{tenant}/..., /w/{workspace}, /r/{tenant}/..., preview subdomains, and root-mounted Pi HTTP and WebSocket routing.
+// Proxy handles authenticated /u/{tenant}/..., /s/{tenant}/..., /w/{workspace}, /r/{tenant}/..., /webhooks/superagent/..., preview subdomains, and root-mounted Pi HTTP and WebSocket routing.
 type Proxy struct {
 	auth                  *auth.Authenticator
 	manager               *orchestrator.Manager
@@ -36,6 +41,10 @@ type Proxy struct {
 	workspaceShellEnabled atomic.Bool
 	guestWakeLimiter      *guestWakeLimiter
 	bridgeLimiter         *auth.RateLimiter
+	webhookLimiter        *auth.RateLimiter
+
+	webhookDedupMu sync.Mutex
+	webhookDedup   map[string]time.Time
 
 	previewMu           sync.Mutex
 	previewTickets      map[[32]byte]previewTicket
@@ -53,6 +62,8 @@ func NewProxy(a *auth.Authenticator, m *orchestrator.Manager, isPublicHTTPS bool
 		isPublicHTTPS:       isPublicHTTPS,
 		guestWakeLimiter:    newGuestWakeLimiter(guestWakeWindow, guestWakeLimit),
 		bridgeLimiter:       auth.NewRateLimiter(60, time.Minute, 4096),
+		webhookLimiter:      auth.NewRateLimiter(60, time.Minute, 4096),
+		webhookDedup:        make(map[string]time.Time),
 		previewTickets:      make(map[[32]byte]previewTicket),
 		previewShareTouched: make(map[string]time.Time),
 	}
@@ -253,6 +264,24 @@ func (p *Proxy) proxyHTTPWithShell(
 	shellTenant string,
 	collabTarget string,
 ) {
+	p.proxyHTTPWithIdentity(w, r, tenantID, agentType, workspaceKind, strippedPath, inst, touchTraffic, preserveAuth, shellTenant, collabTarget, "", "")
+}
+
+func (p *Proxy) proxyHTTPWithIdentity(
+	w http.ResponseWriter,
+	r *http.Request,
+	tenantID string,
+	agentType store.AgentType,
+	workspaceKind store.WorkspaceKind,
+	strippedPath string,
+	inst *orchestrator.ActiveInstance,
+	touchTraffic bool,
+	preserveAuth bool,
+	shellTenant string,
+	collabTarget string,
+	cloudActor string,
+	cloudRole string,
+) {
 	targetURL, err := url.Parse(inst.Handle.Endpoint)
 	if err != nil {
 		http.Error(w, "invalid upstream endpoint", http.StatusBadGateway)
@@ -265,8 +294,11 @@ func (p *Proxy) proxyHTTPWithShell(
 		return
 	}
 	prefix := "/"
-	if agentType == store.AgentDSH {
+	switch agentType {
+	case store.AgentDSH:
 		prefix = "/u/" + tenantID + "/"
+	case store.AgentSuperAgent:
+		prefix = "/s/" + tenantID + "/"
 	}
 	injectShell := p.workspaceShellEnabled.Load() && shellTenant != "" && shouldAttemptShellInjection(r, strippedPath)
 	injectCryptoPolyfill := !p.isPublicHTTPS && workspaceKind == store.WorkspacePiRoam && shouldAttemptCryptoPolyfill(r, strippedPath)
@@ -288,11 +320,33 @@ func (p *Proxy) proxyHTTPWithShell(
 					}
 					out.Header.Set("Origin", scheme+"://"+inst.Handle.UpstreamHost)
 				}
+			} else if agentType == store.AgentSuperAgent && (strippedPath == "/orchestrator/api" || strings.HasPrefix(strippedPath, "/orchestrator/api/")) {
+				// dsh-superagent's management API enforces Host == 127.0.0.1:<guestPort> and matching Origin.
+				// Outer gateway authentication + cross-origin checks already ran in ServeSuperAgent.
+				port := ""
+				if inst.Handle.GuestPort > 0 {
+					port = strconv.Itoa(inst.Handle.GuestPort)
+				} else if p := targetURL.Port(); p != "" {
+					port = p
+				} else {
+					port = "3080"
+				}
+				loopbackHost := "127.0.0.1:" + port
+				out.Host = loopbackHost
+				if out.Header.Get("Origin") != "" {
+					out.Header.Set("Origin", "http://"+loopbackHost)
+				}
 			} else {
 				// Preserve browser-facing Host so DSH Connection trustedHosts & Pi Web Host/Origin validation pass.
 				out.Host = r.Host
 			}
 			prepareUpstreamHeaders(out.Header, inst.GatewaySecret, preserveAuth)
+			if cloudActor != "" {
+				out.Header.Set(CloudActorHeader, cloudActor)
+			}
+			if cloudRole != "" {
+				out.Header.Set(CloudRoleHeader, cloudRole)
+			}
 			if agentType == store.AgentPi {
 				out.Header.Set(PiUIHeader, string(workspaceKind))
 				if p.isPublicHTTPS {
@@ -310,7 +364,7 @@ func (p *Proxy) proxyHTTPWithShell(
 				p.manager.TouchTrafficForAgent(tenantID, agentType)
 			}
 			rewriteSetCookies(resp.Header, prefix, p.isPublicHTTPS)
-			if agentType == store.AgentDSH {
+			if agentType == store.AgentDSH || agentType == store.AgentSuperAgent {
 				rewriteLocationHeader(resp.Header, prefix)
 			}
 			if injectShell || injectCryptoPolyfill {
@@ -343,6 +397,21 @@ func (p *Proxy) proxyWebSocket(
 	inst *orchestrator.ActiveInstance,
 	preserveAuth bool,
 ) {
+	p.proxyWebSocketWithIdentity(w, r, tenantID, agentType, workspaceKind, strippedPath, inst, preserveAuth, "", "")
+}
+
+func (p *Proxy) proxyWebSocketWithIdentity(
+	w http.ResponseWriter,
+	r *http.Request,
+	tenantID string,
+	agentType store.AgentType,
+	workspaceKind store.WorkspaceKind,
+	strippedPath string,
+	inst *orchestrator.ActiveInstance,
+	preserveAuth bool,
+	cloudActor string,
+	cloudRole string,
+) {
 	upstreamConn, err := inst.Handle.DialRaw(r.Context())
 	if err != nil {
 		if r.Context().Err() == nil {
@@ -366,8 +435,11 @@ func (p *Proxy) proxyWebSocket(
 	defer clientConn.Close()
 
 	prefix := "/"
-	if agentType == store.AgentDSH {
+	switch agentType {
+	case store.AgentDSH:
 		prefix = "/u/" + tenantID + "/"
+	case store.AgentSuperAgent:
+		prefix = "/s/" + tenantID + "/"
 	}
 
 	outReq := r.Clone(r.Context())
@@ -393,6 +465,12 @@ func (p *Proxy) proxyWebSocket(
 	outReq.Header.Del("Content-Length")
 	outReq.Header.Del("Transfer-Encoding")
 	prepareUpstreamHeaders(outReq.Header, inst.GatewaySecret, preserveAuth)
+	if cloudActor != "" {
+		outReq.Header.Set(CloudActorHeader, cloudActor)
+	}
+	if cloudRole != "" {
+		outReq.Header.Set(CloudRoleHeader, cloudRole)
+	}
 	if agentType == store.AgentPi {
 		outReq.Header.Set(PiUIHeader, string(workspaceKind))
 		if p.isPublicHTTPS {
@@ -881,14 +959,24 @@ func isWebSocketUpgrade(r *http.Request) bool {
 }
 
 // isPassiveBackgroundPoll reports whether an HTTP request is a known client background polling
-// endpoint emitted automatically by an open idle DSH browser tab. Such requests are still proxied
-// normally when the tenant instance is running, but they do not refresh LastTrafficAt, do not slide
-// login session expiry, and do not wake a stopped instance — preventing idle tabs (especially with
-// the experimental-inspector bundle enabled) from defeating scale-to-zero.
+// endpoint emitted automatically by an open idle DSH/Super-agent browser tab. Such requests are
+// still proxied normally when the tenant instance is running, but they do not refresh
+// LastTrafficAt, do not slide login session expiry, and do not wake a stopped instance — preventing
+// idle tabs (especially with the experimental-inspector or Super-agent dashboard) from defeating
+// scale-to-zero.
 func isPassiveBackgroundPoll(r *http.Request, strippedPath string) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if strippedPath == "/api/experimental-inspector/bootstrap" {
+			return true
+		}
+		if strippedPath == "/orchestrator/api" || strings.HasPrefix(strippedPath, "/orchestrator/api/") {
+			// Active user navigation, search, and manual reloads in the Super-agent UI set
+			// X-Orchestrator-Interactive: 1 so browsing refreshes LastTrafficAt, while periodic
+			// background polls (and older clients omitting the header) remain passive.
+			return strings.TrimSpace(r.Header.Get("X-Orchestrator-Interactive")) != "1"
+		}
+	}
 	switch strippedPath {
-	case "/api/experimental-inspector/bootstrap":
-		return r.Method == http.MethodGet || r.Method == http.MethodHead
 	case "/api/account/getNotifications",
 		"/api/remoteConnection/pairingRequests",
 		"/api/remoteConnection/status":
@@ -906,6 +994,23 @@ func isUnsafeBrowserCrossOrigin(r *http.Request) bool {
 		return false
 	}
 	if auth.IsCrossSiteRequest(r) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-site")
+}
+
+// isUnsafeBrowserCrossOriginForRequest honors the Authenticator's trusted proxy configuration when
+// validating state-changing browser requests behind reverse proxies.
+func (p *Proxy) isUnsafeBrowserCrossOriginForRequest(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	if p != nil && p.auth != nil {
+		if p.auth.IsCrossSiteRequest(r) {
+			return true
+		}
+	} else if auth.IsCrossSiteRequest(r) {
 		return true
 	}
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-site")

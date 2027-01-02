@@ -241,6 +241,10 @@ func (p *Proxy) ServePreviewOpen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "pi agent is unavailable on this node", http.StatusServiceUnavailable)
 		return
 	}
+	if agent == store.AgentSuperAgent && !p.manager.SuperAgentAvailable() {
+		http.Error(w, "super-agent is unavailable on this node", http.StatusServiceUnavailable)
+		return
+	}
 
 	port, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("port")))
 	if err != nil || orchestrator.ValidatePreviewPort(port) != nil {
@@ -297,6 +301,10 @@ func (p *Proxy) ServePreviewSubdomain(w http.ResponseWriter, r *http.Request, ma
 	}
 	if match.AgentType == store.AgentPi && !p.manager.PiAvailable() {
 		servePreviewStatusPage(w, http.StatusServiceUnavailable, "Pi 引擎不可用", "当前节点未启用 Pi Agent 引擎。")
+		return
+	}
+	if match.AgentType == store.AgentSuperAgent && !p.manager.SuperAgentAvailable() {
+		servePreviewStatusPage(w, http.StatusServiceUnavailable, "SuperAgent 引擎不可用", "当前节点未启用 SuperAgent 引擎。")
 		return
 	}
 
@@ -391,8 +399,8 @@ func (p *Proxy) ServePreviewSubdomain(w http.ResponseWriter, r *http.Request, ma
 	p.forwardPreviewTraffic(w, r, tenant.TenantID, match.AgentType, match.Port, r.URL.RequestURI(), "", isOwner, wsUpgrade)
 }
 
-// tryServePathFallbackPreview checks if a `/u/<tenant>/*` request matches `/p/<port>(/*)` (DSH)
-// or `/p/pi/<port>(/*)` (Pi). Returns true when the request was handled as a path-fallback preview.
+// tryServePathFallbackPreview checks if a `/u/<tenant>/*` request matches `/p/<port>(/*)` (DSH),
+// `/p/pi/<port>(/*)` (Pi), or `/p/superagent/<port>(/*)` (SuperAgent). Returns true when handled.
 func (p *Proxy) tryServePathFallbackPreview(w http.ResponseWriter, r *http.Request, tenantID, strippedPath string, wsUpgrade bool) bool {
 	if !strings.HasPrefix(strippedPath, "/p/") {
 		return false
@@ -402,6 +410,9 @@ func (p *Proxy) tryServePathFallbackPreview(w http.ResponseWriter, r *http.Reque
 	if strings.HasPrefix(rest, "pi/") {
 		agent = store.AgentPi
 		rest = strings.TrimPrefix(rest, "pi/")
+	} else if strings.HasPrefix(rest, "superagent/") {
+		agent = store.AgentSuperAgent
+		rest = strings.TrimPrefix(rest, "superagent/")
 	}
 	slash := strings.IndexByte(rest, '/')
 	var portStr, subPath string
@@ -429,10 +440,16 @@ func (p *Proxy) tryServePathFallbackPreview(w http.ResponseWriter, r *http.Reque
 		servePreviewStatusPage(w, http.StatusServiceUnavailable, "Pi 引擎不可用", "当前节点未启用 Pi Agent 引擎。")
 		return true
 	}
+	if agent == store.AgentSuperAgent && !p.manager.SuperAgentAvailable() {
+		servePreviewStatusPage(w, http.StatusServiceUnavailable, "SuperAgent 引擎不可用", "当前节点未启用 SuperAgent 引擎。")
+		return true
+	}
 
 	mountPrefix := fmt.Sprintf("/u/%s/p/%d", tenantID, port)
 	if agent == store.AgentPi {
 		mountPrefix = fmt.Sprintf("/u/%s/p/pi/%d", tenantID, port)
+	} else if agent == store.AgentSuperAgent {
+		mountPrefix = fmt.Sprintf("/u/%s/p/superagent/%d", tenantID, port)
 	}
 	if slash < 0 {
 		target := mountPrefix + "/"

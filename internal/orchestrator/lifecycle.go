@@ -54,6 +54,15 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 			return nil, ErrPiUnsupportedByDriver
 		}
 	}
+	if key.AgentType == store.AgentSuperAgent {
+		cfg := m.config()
+		if !cfg.SuperAgentEnabled {
+			return nil, ErrSuperAgentDisabled
+		}
+		if !m.driverSupportsAgent(store.AgentSuperAgent) {
+			return nil, ErrSuperAgentUnsupportedByDriver
+		}
+	}
 
 	maxRunning := m.config().MaxRunningInstances
 
@@ -103,6 +112,9 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 	}
 
 	if flight, ok := m.booting[key]; ok {
+		if minAwake > flight.minAwake {
+			flight.minAwake = minAwake
+		}
 		m.mu.Unlock()
 		select {
 		case <-flight.done:
@@ -121,7 +133,7 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 	}
 
 	delete(m.lastError, key)
-	flight := &bootFlight{done: make(chan struct{})}
+	flight := &bootFlight{done: make(chan struct{}), minAwake: minAwake}
 	m.booting[key] = flight
 	m.mu.Unlock()
 
@@ -133,6 +145,12 @@ func (m *Manager) ensureRunningWithAwakeWindow(ctx context.Context, tenantID str
 	m.mu.Lock()
 	delete(m.booting, key)
 	if err == nil {
+		if flight.minAwake > 0 {
+			until := time.Now().UTC().Add(flight.minAwake)
+			if until.After(inst.MinAwakeUntil) {
+				inst.MinAwakeUntil = until
+			}
+		}
 		m.active[key] = inst
 		delete(m.lastError, key)
 	} else {
@@ -172,6 +190,20 @@ func (m *Manager) StartWakeAsyncForAgent(tenantID string, agentType store.AgentT
 		if !m.driverSupportsAgent(store.AgentPi) {
 			m.mu.Lock()
 			m.lastError[key] = ErrPiUnsupportedByDriver.Error()
+			m.mu.Unlock()
+			return
+		}
+	}
+	if key.AgentType == store.AgentSuperAgent {
+		if !cfg.SuperAgentEnabled {
+			m.mu.Lock()
+			m.lastError[key] = ErrSuperAgentDisabled.Error()
+			m.mu.Unlock()
+			return
+		}
+		if !m.driverSupportsAgent(store.AgentSuperAgent) {
+			m.mu.Lock()
+			m.lastError[key] = ErrSuperAgentUnsupportedByDriver.Error()
 			m.mu.Unlock()
 			return
 		}
@@ -225,6 +257,9 @@ func (m *Manager) ensureAgentVolume(ctx context.Context, tenantID string, agentT
 	if agentType == store.AgentPi {
 		return "", ErrPiUnsupportedByDriver
 	}
+	if agentType == store.AgentSuperAgent {
+		return "", ErrSuperAgentUnsupportedByDriver
+	}
 	return m.driver.EnsureVolume(ctx, tenantID, diskQuota)
 }
 
@@ -242,8 +277,8 @@ func (m *Manager) bootInstance(ctx context.Context, key store.InstanceKey, minAw
 		return nil, err
 	}
 	volumePath := dshVolumePath
-	if agentType == store.AgentPi {
-		volumePath, err = m.ensureAgentVolume(ctx, tenantID, store.AgentPi, diskQuota)
+	if agentType == store.AgentPi || agentType == store.AgentSuperAgent {
+		volumePath, err = m.ensureAgentVolume(ctx, tenantID, agentType, diskQuota)
 		if err != nil {
 			return nil, err
 		}
@@ -305,7 +340,7 @@ func (m *Manager) bootInstance(ctx context.Context, key store.InstanceKey, minAw
 			return nil, err
 		}
 	} else {
-		llmPatchFile, err = m.prepareLLMPatchFile(ctx, cfg.DataDir, tenantID, llmProxyURL)
+		llmPatchFile, err = m.prepareLLMPatchFileForAgent(ctx, cfg.DataDir, tenantID, agentType, llmProxyURL)
 		if err != nil {
 			return nil, err
 		}
@@ -315,6 +350,8 @@ func (m *Manager) bootInstance(ctx context.Context, key store.InstanceKey, minAw
 	publicURL := cfg.PublicBaseURL + "/u/" + tenantID + "/"
 	ownerDisplayName := tenantID
 	piRoamPublicBase := ""
+	cpuMilli := cfg.DefaultCPUMilli
+	memoryBytes := cfg.DefaultMemoryBytes
 	if agentType == store.AgentPi {
 		containerImage = cfg.PiContainerImage
 		publicURL = cfg.PublicBaseURL + "/"
@@ -323,6 +360,15 @@ func (m *Manager) bootInstance(ctx context.Context, key store.InstanceKey, minAw
 		}
 		if cfg.PiRoamSharingEnabled && strings.TrimSpace(cfg.PublicBaseURL) != "" {
 			piRoamPublicBase = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/") + "/r/" + tenantID
+		}
+	} else if agentType == store.AgentSuperAgent {
+		containerImage = cfg.SuperAgentContainerImage
+		publicURL = cfg.PublicBaseURL + "/s/" + tenantID + "/"
+		if cfg.SuperAgentCPUMilli > 0 {
+			cpuMilli = cfg.SuperAgentCPUMilli
+		}
+		if cfg.SuperAgentMemoryBytes > 0 {
+			memoryBytes = cfg.SuperAgentMemoryBytes
 		}
 	}
 
@@ -346,9 +392,9 @@ func (m *Manager) bootInstance(ctx context.Context, key store.InstanceKey, minAw
 		Network:            runtime.DefaultNetworkPolicy(llmPort, cfg.OutboundHTTPProxy),
 		ContainerImage:     containerImage,
 		CubeTemplateID:     cfg.CubeSandboxTemplateID,
-		CPUMilli:           cfg.DefaultCPUMilli,
-		MemoryBytes:        cfg.DefaultMemoryBytes,
-		NodeMaxOldSpaceMB:  runtime.ComputeNodeMaxOldSpaceMB(cfg.DefaultMemoryBytes, cfg.NodeMaxOldSpacePercent),
+		CPUMilli:           cpuMilli,
+		MemoryBytes:        memoryBytes,
+		NodeMaxOldSpaceMB:  runtime.ComputeNodeMaxOldSpaceMB(memoryBytes, cfg.NodeMaxOldSpacePercent),
 		DiskQuotaBytes:     tenantRec.DiskQuotaBytes,
 	})
 	if err != nil {
@@ -383,9 +429,12 @@ func (m *Manager) bootInstance(ctx context.Context, key store.InstanceKey, minAw
 	return inst, nil
 }
 
-func (m *Manager) prepareLLMPatchFile(ctx context.Context, dataDir, tenantID, llmProxyURL string) (string, error) {
-	// Wipe only DSH-owned files (not the sibling pi/ subdir) before writing fresh boot artifacts.
+func (m *Manager) prepareLLMPatchFileForAgent(ctx context.Context, dataDir, tenantID string, agentType store.AgentType, llmProxyURL string) (string, error) {
+	// Keep DSH and Super-agent boot artifacts isolated so concurrent starts never clobber sibling secrets.
 	tenantSecrets := filepath.Join(dataDir, "runtime-secrets", tenantID)
+	if agentType == store.AgentSuperAgent {
+		tenantSecrets = filepath.Join(tenantSecrets, "superagent")
+	}
 	_ = os.RemoveAll(filepath.Join(tenantSecrets, "secret"))
 	_ = os.RemoveAll(filepath.Join(tenantSecrets, "llm"))
 	_ = os.RemoveAll(filepath.Join(tenantSecrets, "cloud-llm.patch.yml"))
@@ -539,8 +588,8 @@ func (m *Manager) stopInstance(ctx context.Context, tenantID string, agentType s
 			}
 			continue
 		}
-		// If fresh traffic arrived while the status probe was in flight, abort idle reaping.
-		if requireIdle > 0 && time.Since(inst.LastTrafficAt) < requireIdle {
+		// If fresh traffic or a webhook/schedule awake window arrived while the status probe was in flight, abort idle reaping.
+		if requireIdle > 0 && (time.Since(inst.LastTrafficAt) < requireIdle || time.Now().UTC().Before(inst.MinAwakeUntil)) {
 			inst.idleProbeFailures = 0
 			m.mu.Unlock()
 			return nil
@@ -782,8 +831,8 @@ func (m *Manager) WithQuiescedTenantForAgent(ctx context.Context, tenantID strin
 		return err
 	}
 	volumePath := dshVol
-	if key.AgentType == store.AgentPi {
-		volumePath, err = m.ensureAgentVolume(ctx, tenantID, store.AgentPi, cfg.DefaultDiskQuotaBytes)
+	if key.AgentType == store.AgentPi || key.AgentType == store.AgentSuperAgent {
+		volumePath, err = m.ensureAgentVolume(ctx, tenantID, key.AgentType, cfg.DefaultDiskQuotaBytes)
 		if err != nil {
 			return err
 		}
