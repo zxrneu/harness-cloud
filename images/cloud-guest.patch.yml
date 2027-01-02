@@ -49,7 +49,7 @@
         secretFile: !!js process.env.DSH_CLOUD_SECRET_FILE ?? '/run/dsh-cloud/gateway-secret'
         unlinkSecretFile: !!js process.env.DSH_CLOUD_KEEP_SECRET_FILE !== '1'
     - id: browser-bridge
-      name: '@deepseek-ai/dsh-browser-bridge'
+      name: 'dsh-browser-bridge'
       disabled: !!js process.env.DSH_CLOUD_BROWSER_BRIDGE_DISABLED === '1'
       config:
         mode: !!js "process.env.DSH_CLOUD_BROWSER_BRIDGE_MODE === 'cdp-relay' ? 'cdp-relay' : 'native'"

@@ -32,7 +32,7 @@
 ├── guest-plugin/           # @deepseek-ai/dsh-cloud-guest Cordis 插件（鉴权 + 多 Principal 协作者隔离 + /_dsh_cloud/status + 端口代理）
 ├── superagent-bundle/      # 自包含多源 Super-agent Cordis 插件套件（GitHub / GitLab gitlab-watch / 飞书平级可选）
 ├── pi-guest-shim/          # Pi Agent 容器内轻量网关层（:3080 鉴权、懒启动 pi-web/pi-roam、Roam SSO、端口探测/代理、models.json 合并）
-├── dsh-browser-bridge/     # Chrome 扩展 + DSH Cordis 插件（本地浏览器安全桥接）
+├── dsh-browser-bridge/     # Git Submodule：Chrome 扩展 + DSH Cordis 插件（本地浏览器安全桥接）
 ├── images/                 # DSH Containerfile、Pi Containerfile.pi、控制面 Containerfile.cloud 与入口脚本
 ├── deploy/                 # Compose 部署模板（podman-socket / docker-socket）与环境变量样例
 ├── third_party/
@@ -45,7 +45,7 @@
 在 macOS 或 Linux 上开发调试 DSH 时，可直接以每租户独立宿主机 Node.js 子进程运行标准 `dsh --profile web`，免去构建容器镜像的等待：
 
 ```sh
-# 1. 初始化并构建 deepseek-harness 子模块（首次运行）
+# 1. 初始化子模块并构建 deepseek-harness（首次运行）
 git submodule update --init --recursive
 cd third_party/deepseek-harness && pnpm install && pnpm run build
 cd ../..
